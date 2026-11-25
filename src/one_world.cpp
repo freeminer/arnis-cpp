@@ -53,7 +53,37 @@ ElevationAffine from_elevation_affine(const elevation::ElevationAffine &affine)
 									  affine.soft_top->width_blocks})
 							: std::nullopt};
 }
+
+std::pair<double, double> new_origin(
+		const geographic::LLBBox &requested, const Args &args)
+{
+	if (args.origin)
+		return *args.origin;
+	return {(requested.min().lat() + requested.max().lat()) * 0.5,
+			(requested.min().lng() + requested.max().lng()) * 0.5};
+}
 } // namespace
+
+cartesian::XZBBoxRect piece_build_rect(
+		const cartesian::XZBBoxRect &rect, const cartesian::XZBBoxRect &selection)
+{
+	const auto owned_min = rect.min();
+	const auto owned_max = rect.max();
+	const auto selected_min = selection.min();
+	const auto selected_max = selection.max();
+	const auto min_x = std::max<std::int64_t>(
+			std::int64_t(owned_min.x) - PIECE_HALO_BLOCKS, selected_min.x);
+	const auto min_z = std::max<std::int64_t>(
+			std::int64_t(owned_min.z) - PIECE_HALO_BLOCKS, selected_min.z);
+	const auto max_x = std::min<std::int64_t>(
+			std::int64_t(owned_max.x) + PIECE_HALO_BLOCKS, selected_max.x);
+	const auto max_z = std::min<std::int64_t>(
+			std::int64_t(owned_max.z) + PIECE_HALO_BLOCKS, selected_max.z);
+	if (min_x > max_x || min_z > max_z)
+		return rect;
+	return {{static_cast<std::int32_t>(min_x), static_cast<std::int32_t>(min_z)},
+			{static_cast<std::int32_t>(max_x), static_cast<std::int32_t>(max_z)}};
+}
 
 Manifest Manifest::create(const ::arnis::Args &args, double origin_lat, double origin_lon,
 		const std::string &version)
@@ -290,6 +320,23 @@ projection::WebMercatorProjection Manifest::projection() const
 	return {origin_lat, origin_lon, scale};
 }
 
+std::optional<projection::WebMercatorProjection> frame_for(
+		const std::filesystem::path &world_dir, const geographic::LLBBox &requested,
+		const Args &args, std::string *error)
+{
+	std::string load_error;
+	auto manifest = Manifest::load(world_dir, &load_error);
+	if (!load_error.empty()) {
+		if (error)
+			*error = std::move(load_error);
+		return std::nullopt;
+	}
+	if (manifest)
+		return manifest->projection();
+	const auto [lat, lon] = new_origin(requested, args);
+	return Manifest::create(args, lat, lon, "").projection();
+}
+
 bool Manifest::valid(std::string *error) const
 {
 	if (!std::isfinite(origin_lat) || std::abs(origin_lat) > 85.0 ||
@@ -451,6 +498,15 @@ std::optional<Session> prepare(const std::filesystem::path &world_dir,
 					<< manifest->height_multiplier << "x).\n";
 			args.height_multiplier = manifest->height_multiplier;
 		}
+		if (args.origin &&
+				(stable(args.origin->first, 7) != manifest->origin_lat ||
+						stable(args.origin->second, 7) != manifest->origin_lon)) {
+			std::cout
+					<< "Note: --origin " << args.origin->first << ','
+					<< args.origin->second
+					<< " is ignored; the One World keeps the origin it was created with ("
+					<< manifest->origin_lat << ',' << manifest->origin_lon << ").\n";
+		}
 		if (manifest->aws_only_elevation != args.aws_only_elevation) {
 			std::cout
 					<< "Note: One World keeps the elevation source it was created with ("
@@ -465,9 +521,8 @@ std::optional<Session> prepare(const std::filesystem::path &world_dir,
 					"A new One World always has the extended build height, so any place on Earth fits. Leave out --vanilla-height.");
 		// The first area must not limit the vertical range of future locations.
 		args.disable_height_limit = true;
-		manifest = Manifest::create(args,
-				(requested.min().lat() + requested.max().lat()) * 0.5,
-				(requested.min().lng() + requested.max().lng()) * 0.5, arnis_version);
+		const auto [origin_lat, origin_lon] = new_origin(requested, args);
+		manifest = Manifest::create(args, origin_lat, origin_lon, arnis_version);
 	}
 	if (manifest->version < 2) {
 		std::string repair_error;

@@ -159,6 +159,8 @@ void scatter_one(WorldEditor &editor, const Ground &ground, const Args &args,
 	if (cover != land_cover::LC_CROPLAND && cover != land_cover::LC_GRASSLAND &&
 			!(rock_hit && woods))
 		return;
+	if (editor.is_lawn(ax, az))
+		return;
 	for (int dz = -TOWN_REACH; dz <= TOWN_REACH; dz += 8)
 		for (int dx = -TOWN_REACH; dx <= TOWN_REACH; dx += 8)
 			if (ground.cover_class({ax + dx - bbox.min_x(), az + dz - bbox.min_z()}) ==

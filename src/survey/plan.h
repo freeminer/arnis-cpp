@@ -2,6 +2,7 @@
 
 #include "source.h"
 
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <vector>
@@ -24,6 +25,7 @@ struct Plan
 	bool too_large() const;
 	std::vector<bool> want(source::Tile tile) const;
 	void recount(const std::filesystem::path &root);
+	std::uint64_t photo_bytes(const std::filesystem::path &root) const;
 	std::uint32_t need_mb(const std::filesystem::path &root, Features features) const;
 };
 

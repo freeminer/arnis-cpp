@@ -35,7 +35,20 @@ struct TrackEnd
 	bool meets_surface = false;
 };
 
+// Network-wide tunnel profile for one OSM way.  Keeping this in the shared rail
+// graph makes a tunnel split over ways or generation tiles use one continuous grade.
+struct TunnelBore
+{
+	std::vector<int> floors;
+	std::vector<bool> open;
+	std::vector<bool> shut;
+	std::array<std::optional<int>, 2> beyond{};
+};
+
 std::optional<TrackLevel> track_level(const ProcessedWay &way);
+// True only for tracks rendered at the terrain surface (not bridge decks or
+// implicit/explicit rail tunnels). Shared by level-crossing planning.
+bool is_at_grade_track(const ProcessedWay &way);
 // Smoothed world-space raster of a way's rail centreline.
 struct TrackCells
 {
@@ -67,15 +80,30 @@ public:
 	static RailJoins build(
 			const std::vector<ProcessedElement> &elements, const LevelFn &level);
 	std::array<TrackEnd, 2> ends(std::uint64_t way) const;
+	void set_tunnels(std::unordered_map<std::uint64_t, TunnelBore> tunnels)
+	{
+		tunnels_ = std::move(tunnels);
+	}
+	const TunnelBore *tunnel(std::uint64_t way) const
+	{
+		const auto it = tunnels_.find(way);
+		return it == tunnels_.end() ? nullptr : &it->second;
+	}
 	void meet_at_edge_of(cartesian::XZBBox area) { area_ = std::move(area); }
+	const cartesian::XZBBox *area() const { return area_ ? &*area_ : nullptr; }
 	std::vector<std::array<std::size_t, 2>> edge_crossings(
 			const std::vector<std::pair<int, int>> &cells) const;
 
 private:
 	std::unordered_map<std::uint64_t, std::array<TrackEnd, 2>> ends_;
+	std::unordered_map<std::uint64_t, TunnelBore> tunnels_;
 	// The One World area whose independently generated neighbors must share
 	// track levels across its boundary.
 	std::optional<cartesian::XZBBox> area_;
 };
+
+std::unordered_map<std::uint64_t, TunnelBore> plan_rail_tunnels(
+		const std::vector<ProcessedElement> &elements, const WorldEditor &editor,
+		const RailJoins &joins);
 
 } // namespace arnis::railways

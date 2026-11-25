@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -13,6 +14,11 @@
 namespace arnis
 {
 struct ProcessedNode;
+struct ProcessedWay;
+namespace element_processing::area_layout
+{
+struct Frame;
+}
 namespace world_editor
 {
 struct WorldEditor;
@@ -21,6 +27,10 @@ struct WorldEditor;
 
 namespace arnis::field_texture
 {
+
+inline constexpr char FRAME_TAG[] = "arnis:field_frame";
+std::optional<std::pair<std::string, std::string>> frame_tag(
+		const std::vector<ProcessedNode> &nodes);
 
 enum class FieldPreset : std::uint8_t
 {
@@ -72,6 +82,8 @@ class FieldLayout
 public:
 	static std::optional<FieldLayout> make(FieldPreset preset, double scale,
 			std::uint64_t id, const std::vector<ProcessedNode> &nodes);
+	static std::optional<FieldLayout> make_for_way(
+			FieldPreset preset, double scale, const ProcessedWay &way);
 	Plot plot_at(int x, int z) const;
 
 private:
@@ -87,6 +99,8 @@ private:
 	mutable std::optional<std::pair<std::int64_t, double>> last_strip_;
 	mutable std::optional<std::pair<std::pair<std::int64_t, std::int64_t>, Plot>>
 			last_plot_;
+	static std::optional<FieldLayout> make_with_frame(FieldPreset preset, double scale,
+			std::uint64_t id, const element_processing::area_layout::Frame &frame);
 };
 
 class CroplandGrid

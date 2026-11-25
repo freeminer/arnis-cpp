@@ -402,13 +402,45 @@ void filter_tags_impl(tags_t &tags)
 	const bool building = tags.contains("building") || tags.contains("building:part");
 	for (auto it = tags.begin(); it != tags.end();) {
 		const auto &k = it->first;
+		if (k == "start_date") {
+			if (building) {
+				++it;
+			} else {
+				it = tags.erase(it);
+			}
+			continue;
+		}
+		// Keep cadastral/source metadata for building geometry and facade selection,
+		// although these keys are normally discarded to reduce OSM tag memory.
+		if (building && (k == "source" || k == "source:geometry" ||
+								k == "source:outline" || k == "ref:bag")) {
+			++it;
+			continue;
+		}
+		if (building && (k == "ref:ruian:building" || k == "ref:bygningsnr")) {
+			it->second.clear();
+			++it;
+			continue;
+		}
+		if (building && k == "source:geometry:ref") {
+			const auto first = it->second.find_first_not_of(" \t\n\r\f\v");
+			if (first != std::string::npos &&
+					(it->second.compare(first, 4, "Gbg/") == 0 ||
+							it->second.compare(first, 4, "Gba/") == 0)) {
+				it->second = it->second.compare(first, 4, "Gbg/") == 0 ? "Gbg/" : "Gba/";
+				++it;
+			} else {
+				it = tags.erase(it);
+			}
+			continue;
+		}
 		if (k == "wikipedia") {
 			// Discoveries only need the article marker, not a language/title string.
 			it->second.clear();
 			++it;
 			continue;
 		}
-		bool remove = k == "start_date" ? !building : false;
+		bool remove = false;
 		for (const auto *name : ignored)
 			remove = remove || k == name;
 		if (k != "addr:housenumber") {

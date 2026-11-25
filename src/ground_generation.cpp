@@ -23,6 +23,8 @@
 #include "progress.h"
 #include "water_depth.h"
 #include "rust_numeric.h"
+#include "fm_garden_land.h"
+#include "one_world.h"
 
 #include <algorithm>
 #include <array>
@@ -47,6 +49,9 @@ constexpr std::uint32_t SALT_SHRUB_DIRT = 0x5B7BD127u;
 constexpr std::uint32_t SALT_BARE_EARTH = 0xBA4EEA27u;
 constexpr std::uint32_t SALT_PAVING_WEAR = 0xBA7E3EA1u;
 constexpr std::uint32_t SALT_PAVING_KIND = 0xBA7E3EA2u;
+constexpr std::uint32_t SALT_GARDEN = 0x6A2DE001u;
+constexpr std::uint32_t SALT_GARDEN_SWARD = 0x6A2DE002u;
+constexpr std::uint32_t SALT_PATIO = 0x6A2DE003u;
 
 int chunk_index(int coordinate)
 {
@@ -57,6 +62,111 @@ int chunk_index(int coordinate)
 int chunk_origin(int chunk)
 {
 	return chunk * CHUNK_SIZE;
+}
+
+std::pair<int, int> garden_seam_window(int cell, int reach)
+{
+	constexpr int region = 512 / CoarseMask::CELL;
+	constexpr int halo = one_world::PIECE_HALO_BLOCKS / CoarseMask::CELL;
+	const int into = ((cell % region) + region) % region;
+	const int before_next = region - 1 - into;
+	int low = cell - reach;
+	int high = cell + reach;
+	if (into < halo)
+		high = std::min(high, cell + halo - 1 - into);
+	if (before_next < halo)
+		low = std::max(low, cell - (halo - 1 - before_next));
+	return {low, high};
+}
+
+class LocalGridSums
+{
+public:
+	LocalGridSums(int side, int x0, int z0, const CoordinateBitmap *mask) :
+			side_(side), sums_(static_cast<std::size_t>(side + 1) * (side + 1))
+	{
+		const int width = side_ + 1;
+		for (int z = 0; z < side_; ++z)
+			for (int x = 0; x < side_; ++x) {
+				const auto i = static_cast<std::size_t>(z + 1) * width + x + 1;
+				const std::uint32_t set = mask && mask->contains(x0 + x, z0 + z);
+				sums_[i] = set + sums_[i - width] + sums_[i - 1] - sums_[i - width - 1];
+			}
+	}
+
+	bool any_around(int x, int z, int radius) const
+	{
+		const int x0 = x - radius, z0 = z - radius;
+		const int x1 = x + radius + 1, z1 = z + radius + 1;
+		const int width = side_ + 1;
+		const auto at = [&](int px, int pz) {
+			return sums_[static_cast<std::size_t>(pz) * width + px];
+		};
+		return at(x1, z1) + at(x0, z0) > at(x1, z0) + at(x0, z1);
+	}
+
+private:
+	int side_;
+	std::vector<std::uint32_t> sums_;
+};
+
+std::array<bool, 256> garden_columns(const WorldEditor &editor,
+		const BuildingFootprintBitmap &footprints, int chunk_x, int chunk_z, double scale)
+{
+	std::array<bool, 256> result{};
+	if (!editor.ground_marks)
+		return result;
+	const int cells = std::clamp(
+			static_cast<int>(std::ceil(12.0 * scale / CoarseMask::CELL)), 1, 7);
+	const int street = std::max(1, static_cast<int>(std::lround(3.0 * scale)));
+	const int path = std::max(0, static_cast<int>(std::lround(scale)));
+	const int wall = std::max(1, static_cast<int>(std::lround(scale)));
+	const int margin = std::max({street, path, wall});
+	const int side = CHUNK_SIZE + 2 * margin;
+	const int x0 = chunk_origin(chunk_x) - margin;
+	const int z0 = chunk_origin(chunk_z) - margin;
+	const auto &marks = *editor.ground_marks;
+	std::vector<std::pair<int, int>> open;
+	for (int cz = 0; cz < CHUNK_SIZE; cz += CoarseMask::CELL)
+		for (int cx = 0; cx < CHUNK_SIZE; cx += CoarseMask::CELL) {
+			const int world_x = chunk_origin(chunk_x) + cx;
+			const int world_z = chunk_origin(chunk_z) + cz;
+			const auto [cell_x0, cell_x1] =
+					garden_seam_window(CoarseMask::cell_index(world_x), cells);
+			const auto [cell_z0, cell_z1] =
+					garden_seam_window(CoarseMask::cell_index(world_z), cells);
+			if (!marks.any_in(GroundMark::Dwelling, cell_x0, cell_x1, cell_z0, cell_z1) ||
+					marks.any_in(GroundMark::Tall, cell_x0, cell_x1, cell_z0, cell_z1) ||
+					(editor.garden_land &&
+							editor.garden_land->grounds.contains(world_x, world_z) &&
+							!marks.any_in(GroundMark::House, cell_x0, cell_x1, cell_z0,
+									cell_z1)))
+				continue;
+			open.emplace_back(cx, cz);
+		}
+	if (open.empty())
+		return result;
+	const auto *street_mask = editor.garden_land ? editor.garden_land->streets.get()
+												 : editor.sealed_surface.get();
+	const LocalGridSums streets(side, x0, z0, street_mask);
+	const LocalGridSums sealed(side, x0, z0, editor.sealed_surface.get());
+	const LocalGridSums built(side, x0, z0, &footprints);
+	for (const auto &[cx, cz] : open)
+		for (int dz = cz; dz < cz + CoarseMask::CELL; ++dz)
+			for (int dx = cx; dx < cx + CoarseMask::CELL; ++dx) {
+				const int gx = dx + margin, gz = dz + margin;
+				if (built.any_around(gx, gz, 0))
+					continue;
+				const bool paved_near = streets.any_around(gx, gz, street) ||
+										sealed.any_around(gx, gz, path);
+				const int x = chunk_origin(chunk_x) + dx;
+				const int z = chunk_origin(chunk_z) + dz;
+				const bool patio = built.any_around(gx, gz, wall) &&
+								   ground_noise(x, z, 9, SALT_PATIO) < .5;
+				if (!paved_near && !patio)
+					result[dz * CHUNK_SIZE + dx] = true;
+			}
+	return result;
 }
 
 enum class ForestFloor
@@ -146,7 +256,7 @@ const std::optional<std::vector<Block>> &protected_surfaces()
 	static const std::optional<std::vector<Block>> blocks{
 			std::vector<Block>{BLACK_CONCRETE, GRAY_CONCRETE_POWDER, CYAN_TERRACOTTA,
 					GRAY_CONCRETE, LIGHT_GRAY_CONCRETE, WHITE_CONCRETE, YELLOW_CONCRETE,
-					DIRT_PATH, SMOOTH_STONE, WATER}};
+					DIRT_PATH, POLISHED_ANDESITE, SMOOTH_STONE, WATER}};
 	return blocks;
 }
 
@@ -184,11 +294,11 @@ const std::optional<std::vector<Block>> &bedrock_only()
 
 const std::optional<std::vector<Block>> &steep_replacements()
 {
-	static const std::optional<std::vector<Block>> blocks{
-			std::vector<Block>{WATER, BEDROCK, GRAY_CONCRETE_POWDER, CYAN_TERRACOTTA,
-					GRAY_CONCRETE, LIGHT_GRAY_CONCRETE, WHITE_CONCRETE, YELLOW_CONCRETE,
-					DIRT_PATH, STONE_BRICKS, BRICK, OAK_PLANKS, BLACK_CONCRETE,
-					swimming_pools::COPING, swimming_pools::LINING}};
+	static const std::optional<std::vector<Block>> blocks{std::vector<Block>{WATER,
+			BEDROCK, GRAY_CONCRETE_POWDER, CYAN_TERRACOTTA, GRAY_CONCRETE,
+			LIGHT_GRAY_CONCRETE, WHITE_CONCRETE, YELLOW_CONCRETE, DIRT_PATH,
+			POLISHED_ANDESITE, SMOOTH_STONE, STONE_BRICKS, BRICK, OAK_PLANKS,
+			BLACK_CONCRETE, swimming_pools::COPING, swimming_pools::LINING}};
 	return blocks;
 }
 
@@ -445,6 +555,16 @@ std::pair<Block, Block> natural_surface_palette(WorldEditor &editor, int x, int 
 	return {GRASS_BLOCK, DIRT};
 }
 
+std::pair<Block, Block> garden_surface(
+		int x, int z, biome::Climate climate_type, terrain_surface::Rock rock)
+{
+	if (const auto palette = climate::surface_palette(climate_type,
+				land_cover::LC_GRASSLAND, x, z, rock == terrain_surface::Rock::Red))
+		return *palette;
+	return ground_noise(x, z, 6, SALT_GARDEN) < .07 ? std::pair{COARSE_DIRT, DIRT}
+													: std::pair{GRASS_BLOCK, DIRT};
+}
+
 std::pair<bool, bool> canopy_verdict(WorldEditor &editor, int x, int z, int origin_x,
 		int origin_z, int spacing, bool schematic_trees, double scale)
 {
@@ -480,17 +600,25 @@ void maybe_place_vegetation(WorldEditor &editor, int x, int ground_y, int z,
 		const CoordinateBitmap *tunnel_footprint,
 		const bridges::BridgeSurfaceMap *bridge_surface, double scale, int slope,
 		double forest_fern_share, bool floored, int tree_spacing, bool schematic_trees,
-		bool cropland_enabled, const field_texture::Plot *cropland_plot)
+		bool cropland_enabled, const field_texture::Plot *cropland_plot, bool garden_laid,
+		const survey::Cell *survey_owned)
 {
 	const bool sealed = editor.surface_is_sealed(x, z);
 	if (editor.check_for_block_absolute(x, ground_y + 1, z))
 		return;
 	const auto ground_block = editor.get_block_absolute(x, ground_y, z);
 	const bool ground_is_natural =
-			!sealed && ground_block && surface::takes_wild_plants(*ground_block);
-	const bool ground_allows_trees =
-			ground_is_natural ||
-			(!sealed && ground_block && surface::takes_wild_trees(*ground_block));
+			!sealed && ground_block &&
+			(*ground_block == GRASS_BLOCK || *ground_block == COARSE_DIRT ||
+					*ground_block == DIRT || *ground_block == MUD ||
+					*ground_block == FARMLAND || *ground_block == PODZOL ||
+					*ground_block == MOSS_BLOCK);
+	const bool garden_tree_surface =
+			ground_block &&
+			(*ground_block == SMOOTH_STONE || *ground_block == STONE_BRICKS ||
+					*ground_block == CRACKED_STONE_BRICKS);
+	const bool ground_allows_trees = ground_is_natural || (garden_laid && !sealed) ||
+									 (!sealed && garden_tree_surface);
 
 	const auto cover =
 			editor.ground ? editor.ground->cover_class(editor.ground_point(x, z)) : 0;
@@ -510,12 +638,27 @@ void maybe_place_vegetation(WorldEditor &editor, int x, int ground_y, int z,
 	// Rust's canopy verdict is always gated at slope <= 4 and requires the
 	// same tree-supporting surface as land-cover trees; dryland cliff rules do
 	// not widen this independent canopy pass.
-	if (canopy_tree && slope <= 4 && ground_allows_trees &&
+	bool survey_allows_tree = survey_owned == nullptr;
+	if (survey_owned) {
+		survey_allows_tree = survey_owned->kind == survey::Kind::Tree;
+		for (int dx = -1; dx <= 1 && !survey_allows_tree; ++dx)
+			for (int dz = -1; dz <= 1 && !survey_allows_tree; ++dz) {
+				const auto neighbor =
+						editor.ground->survey_cell(editor.ground_point(x + dx, z + dz));
+				survey_allows_tree = neighbor && neighbor->kind == survey::Kind::Tree;
+			}
+	}
+	if (canopy_tree && survey_allows_tree && slope <= 4 && ground_allows_trees &&
 			!(tunnel_footprint && tunnel_footprint->contains(x, z)) &&
 			!editor.check_for_block_absolute(x, ground_y + 1, z) &&
 			!editor.under_mapped_crown(x, z))
 		Tree::create_from_canopy(
 				editor, Coord{x, 1, z}, &building_footprints, bridge_surface);
+	// Surveyed cells own their surface decoration. A measured tree may receive
+	// the independently sampled canopy tree above, but must not also receive a
+	// procedural land-cover tree, crop, grass tuft, or bush.
+	if (survey_owned)
+		return;
 	// Rust runs its land-cover decoration after canopy trees. A placed canopy
 	// trunk now occupies this column; otherwise the same open-column gate applies.
 	if (sealed || editor.check_for_block_absolute(x, ground_y + 1, z))
@@ -523,7 +666,8 @@ void maybe_place_vegetation(WorldEditor &editor, int x, int ground_y, int z,
 	const double sward =
 			climate_sward(climate) *
 			(editor.check_for_block_type_absolute(x, ground_y, z, COARSE_DIRT) ? .5
-																			   : 1.0);
+																			   : 1.0) *
+			(editor.is_lawn(x, z) ? .25 : 1.0);
 	const bool litter = floored && editor.check_for_block_absolute(x, ground_y, z,
 										   ground_generation::forest_litter_blocks());
 	const double floor_mean = litter ? .08 : floored ? .15 : .4;
@@ -606,7 +750,7 @@ void maybe_place_vegetation(WorldEditor &editor, int x, int ground_y, int z,
 		else if (undergrowth_roll(x, z, floor_mean * sward, SALT_FOREST_FLOOR))
 			place_decoration(forest_fern(x, z) ? FERN : GRASS, ground_y + 1);
 	} else if (cover == land_cover::LC_SHRUBLAND && ground_is_natural) {
-		if (rng.uniform(100) < 2) {
+		if (rng.uniform(100) < 2 && !editor.is_lawn(x, z)) {
 			bush::place(editor, x, z, bush::Kind::Wild);
 		} else if (undergrowth_roll(x, z, .28 * sward, SALT_SHRUB_FLOOR)) {
 			place_decoration(GRASS, ground_y + 1);
@@ -614,7 +758,7 @@ void maybe_place_vegetation(WorldEditor &editor, int x, int ground_y, int z,
 	} else if (cover == land_cover::LC_GRASSLAND && ground_is_natural) {
 		if (undergrowth_roll(x, z, .55 * sward, SALT_SWARD)) {
 			const bool stand = patch_noise(x, z, 9, SALT_TALL_SWARD) > .8;
-			const auto tall_share = stand ? 35u : 4u;
+			const auto tall_share = editor.is_lawn(x, z) ? 0u : stand ? 35u : 4u;
 			if (rng.uniform(100) < tall_share) {
 				place_decoration(TALL_GRASS_BOTTOM, ground_y + 1);
 				editor.set_block_absolute(TALL_GRASS_TOP, x, ground_y + 2, z);
@@ -622,6 +766,16 @@ void maybe_place_vegetation(WorldEditor &editor, int x, int ground_y, int z,
 				place_decoration(GRASS, ground_y + 1);
 			}
 		}
+	} else if (cover == land_cover::LC_BUILT_UP && garden_laid && ground_is_natural &&
+			   !editor.is_lawn(x, z)) {
+		const auto roll = rng.uniform(1000);
+		if (roll < 8)
+			ground_decoration::place_scattered_flower(
+					editor, x, z, ground_decoration::FlowerSetting::Garden);
+		else if (roll < 12)
+			bush::place(editor, x, z, bush::Kind::Garden);
+		else if (undergrowth_roll(x, z, .06 * sward, SALT_GARDEN_SWARD))
+			place_decoration(GRASS, ground_y + 1);
 	}
 }
 
@@ -765,8 +919,8 @@ void generate_ground_region(WorldEditor &editor, const Args &args, const XZBBox 
 	if (min_x > max_x || min_z > max_z)
 		return;
 	const bool shaped = static_cast<bool>(xzbbox.outline());
-	const bool filler_outside =
-			shaped && args.world_type == WorldType::Flat && !args.bedrock && !args.luanti;
+	const bool filler_outside = shaped && args.world_type == WorldType::Flat &&
+								editor.get_generation_format() == 0;
 	// Rust binds every tile editor's land-cover frame to the shared world bbox.
 	// Keep this entry point self-contained as it is also called directly by
 	// library users and must not inherit a stale host editor origin.
@@ -832,6 +986,8 @@ void generate_ground_region(WorldEditor &editor, const Args &args, const XZBBox 
 		for (int chunk_z = chunk_index(min_z); chunk_z <= chunk_index(max_z); ++chunk_z) {
 			const int chunk_min_z = std::max(min_z, chunk_z * 16);
 			const int chunk_max_z = std::min(max_z, chunk_z * 16 + 15);
+			const auto gardens = garden_columns(
+					editor, building_footprints, chunk_x, chunk_z, args.scale);
 			if (shaped &&
 					!xzbbox.touches(chunk_min_x, chunk_min_z, chunk_max_x, chunk_max_z)) {
 				for (int x = chunk_min_x; x <= chunk_max_x; ++x)
@@ -1112,6 +1268,7 @@ void generate_ground_region(WorldEditor &editor, const Args &args, const XZBBox 
 													  rock == terrain_surface::Rock::Red)
 											: std::nullopt;
 							bool floored = false;
+							bool gardened = false;
 							auto palette =
 									planetary	  ? planetary_palette
 									: talus_block ? *talus_block
@@ -1146,6 +1303,18 @@ void generate_ground_region(WorldEditor &editor, const Args &args, const XZBBox 
 								cropland_plot = std::pair{std::move(plot), top};
 								palette = {top, DIRT};
 							}
+							// Rust gardens only replace ordinary built-up ground: surveyed,
+							// steep, icy and climate-authored palettes keep their precedence.
+							const bool garden_here =
+									gardens[(z - chunk_origin(chunk_z)) * CHUNK_SIZE +
+											(x - chunk_origin(chunk_x))];
+							if (has_cover && cover_here == land_cover::LC_BUILT_UP &&
+									!planetary && !talus_block && slope <= slope_t27 &&
+									!glacier && !climate_palette && garden_here) {
+								palette = garden_surface(
+										x, z, editor.ground->climate_at(relative), rock);
+								gardened = true;
+							}
 							Block surface = palette.first;
 							std::optional<Block> climate_under = palette.second;
 							if (surface == SAND && !climate_under)
@@ -1171,12 +1340,19 @@ void generate_ground_region(WorldEditor &editor, const Args &args, const XZBBox 
 									survey_owned.reset();
 							}
 							if (survey_owned) {
-								auto measured = survey::ground_blocks(
-										*survey_owned, x, z, cover_here);
+								std::optional<std::pair<Block, Block>> measured;
+								if ((survey_owned->kind == survey::Kind::Paved ||
+											survey_owned->kind == survey::Kind::Bare) &&
+										editor.on_rail_bed(x, z))
+									measured = std::pair{GRAVEL, STONE};
+								else
+									measured = survey::ground_blocks(
+											*survey_owned, x, z, cover_here);
 								if (measured) {
 									surface = measured->first;
 									climate_under = measured->second;
 									cropland_plot.reset();
+									gardened = false;
 								}
 							}
 							// Select snow before the protected/absent-only surface write, so
@@ -1186,6 +1362,10 @@ void generate_ground_region(WorldEditor &editor, const Args &args, const XZBBox 
 												terrain_surface::is_ice(surface))) &&
 									!blend_is_water && surface != WATER)
 								surface = SNOW_BLOCK;
+							const bool garden_laid =
+									gardened && surface != SNOW_BLOCK &&
+									(steep_override || !editor.block_exists_absolute(
+															   x, ground_y, z));
 							if (cropland_plot && cropland_plot->second != surface)
 								cropland_plot.reset();
 							natural_snow_surface = surface;
@@ -1317,28 +1497,37 @@ void generate_ground_region(WorldEditor &editor, const Args &args, const XZBBox 
 								if (!mapped_beside)
 									survey::place_objects(
 											editor, *survey_owned, x, ground_y, z);
-								if (survey_owned->kind == survey::Kind::Lawn &&
-										!editor.surface_is_sealed(x, z) &&
-										surface::takes_wild_plants(surface) &&
-										!editor.block_exists_absolute(
-												x, ground_y + 1, z) &&
-										survey::lawn_tuft(x, z))
-									editor.set_block_absolute(GRASS, x, ground_y + 1, z,
-											std::nullopt, std::nullopt);
 							}
 							if (!place_esa_water && has_cover &&
 									!editor.check_for_block_type_absolute(
 											x, ground_y, z, WATER))
-								if (!survey_owned ||
-										survey_owned->kind == survey::Kind::Tree)
-									maybe_place_vegetation(editor, x, ground_y, z,
-											building_footprints, xzbbox.min_x(),
-											xzbbox.min_z(), tunnel_footprint,
-											bridge_surface, args.scale, slope,
-											forest_fern_share, floored, tree_spacing,
-											schematic_trees, cropland.has_value(),
-											cropland_plot ? &cropland_plot->first
-														  : nullptr);
+								maybe_place_vegetation(editor, x, ground_y, z,
+										building_footprints, xzbbox.min_x(),
+										xzbbox.min_z(), tunnel_footprint, bridge_surface,
+										args.scale, slope, forest_fern_share, floored,
+										tree_spacing, schematic_trees,
+										cropland.has_value(),
+										cropland_plot ? &cropland_plot->first : nullptr,
+										garden_laid,
+										survey_owned ? &*survey_owned : nullptr);
+							if (survey_owned &&
+									survey_owned->kind == survey::Kind::Lawn &&
+									!editor.surface_is_sealed(x, z) &&
+									!editor.block_exists_absolute(x, ground_y + 1, z) &&
+									survey::lawn_tuft(x, z)) {
+								const auto placed_ground =
+										editor.get_block_absolute(x, ground_y, z);
+								if (placed_ground &&
+										(*placed_ground == GRASS_BLOCK ||
+												*placed_ground == COARSE_DIRT ||
+												*placed_ground == DIRT ||
+												*placed_ground == MUD ||
+												*placed_ground == FARMLAND ||
+												*placed_ground == PODZOL ||
+												*placed_ground == MOSS_BLOCK))
+									editor.set_block_absolute(GRASS, x, ground_y + 1, z,
+											std::nullopt, std::nullopt);
+							}
 						}
 					}
 

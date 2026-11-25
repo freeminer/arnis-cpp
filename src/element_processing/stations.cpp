@@ -131,6 +131,110 @@ std::pair<int, int> bbox_of(const std::vector<Xz> &cells)
 	return {min_x, max_x};
 }
 
+struct CellBounds
+{
+	int min_x{std::numeric_limits<int>::max()};
+	int min_z{std::numeric_limits<int>::max()};
+	int max_x{std::numeric_limits<int>::min()};
+	int max_z{std::numeric_limits<int>::min()};
+	void add(int x, int z)
+	{
+		min_x = std::min(min_x, x);
+		min_z = std::min(min_z, z);
+		max_x = std::max(max_x, x);
+		max_z = std::max(max_z, z);
+	}
+	bool valid() const { return min_x <= max_x && min_z <= max_z; }
+	bool overlaps(const CellBounds &other) const
+	{
+		return valid() && other.valid() && min_x <= other.max_x && other.min_x <= max_x &&
+			   min_z <= other.max_z && other.min_z <= max_z;
+	}
+};
+
+using CellSet = std::unordered_set<Xz, XzHash>;
+
+std::vector<std::vector<Xz>> connected_cell_pieces(const CellSet &cells)
+{
+	std::vector<Xz> sorted(cells.begin(), cells.end());
+	std::sort(sorted.begin(), sorted.end());
+	CellSet seen;
+	std::vector<std::vector<Xz>> result;
+	constexpr std::array<Xz, 4> neighbours{{{-1, 0}, {0, -1}, {0, 1}, {1, 0}}};
+	for (const auto &start : sorted) {
+		if (!seen.insert(start).second)
+			continue;
+		std::vector<Xz> piece{start};
+		for (std::size_t i = 0; i < piece.size(); ++i) {
+			const auto [x, z] = piece[i];
+			for (const auto &[dx, dz] : neighbours) {
+				const Xz next{x + dx, z + dz};
+				if (cells.contains(next) && seen.insert(next).second)
+					piece.push_back(next);
+			}
+		}
+		std::sort(piece.begin(), piece.end());
+		result.push_back(std::move(piece));
+	}
+	return result;
+}
+
+std::vector<Xz> trace_cell_ring(const std::vector<Xz> &piece)
+{
+	constexpr std::array<Xz, 8> around{
+			{{-1, 0}, {-1, -1}, {0, -1}, {1, -1}, {1, 0}, {1, 1}, {0, 1}, {-1, 1}}};
+	CellSet cells(piece.begin(), piece.end());
+	if (cells.empty())
+		return {};
+	const auto start =
+			*std::min_element(piece.begin(), piece.end(), [](const Xz &a, const Xz &b) {
+				return std::tie(a.second, a.first) < std::tie(b.second, b.first);
+			});
+	auto step = [&](const Xz &at, std::size_t direction) {
+		return Xz{
+				at.first + around[direction].first, at.second + around[direction].second};
+	};
+	std::vector<Xz> ring{start};
+	Xz at = start;
+	std::size_t back = 0;
+	for (std::size_t i = 0; i < piece.size() * 4 + 8; ++i) {
+		std::optional<std::size_t> direction;
+		for (std::size_t j = 1; j <= 8; ++j) {
+			const auto candidate = (back + j) % 8;
+			if (cells.contains(step(at, candidate))) {
+				direction = candidate;
+				break;
+			}
+		}
+		if (!direction)
+			break;
+		const auto next = step(at, *direction);
+		const auto passed = step(at, (*direction + 7) % 8);
+		back = 0;
+		for (std::size_t b = 0; b < 8; ++b)
+			if (step(next, b) == passed) {
+				back = b;
+				break;
+			}
+		at = next;
+		if (at == start)
+			break;
+		ring.push_back(at);
+	}
+	ring.push_back(start);
+	std::vector<Xz> corners{ring.front()};
+	for (std::size_t i = 1; i + 1 < ring.size(); ++i) {
+		const Xz before{
+				ring[i].first - ring[i - 1].first, ring[i].second - ring[i - 1].second};
+		const Xz after{
+				ring[i + 1].first - ring[i].first, ring[i + 1].second - ring[i].second};
+		if (before != after)
+			corners.push_back(ring[i]);
+	}
+	corners.push_back(start);
+	return corners;
+}
+
 std::vector<Xz> boundary_cells(const std::vector<Xz> &ring)
 {
 	std::vector<Xz> cells;
@@ -546,7 +650,12 @@ std::vector<Platform> collect_platforms(
 		}
 		platform.low = is_low(tags);
 		platform.covered = yes(tags, "covered");
+		platform.partial = tag(tags, "covered") == "partial";
 		platform.shelter = yes(tags, "shelter");
+		platform.bare =
+				!platform.shelter &&
+				(tag(tags, "covered") == "no" ||
+						(tag(tags, "shelter") == "no" && tag(tags, "covered").empty()));
 		if (const auto name = tags.find("name"); name != tags.end())
 			platform.name = name->second;
 		if (const auto colour = tags.find("colour"); colour != tags.end())
@@ -557,6 +666,689 @@ std::vector<Platform> collect_platforms(
 		platforms.push_back(std::move(platform));
 	}
 	return platforms;
+}
+
+std::vector<MappedCover> collect_mapped_covers(
+		const std::vector<ProcessedElement> &elements,
+		const std::vector<Platform> &platforms,
+		const std::unordered_set<std::uint64_t> &skipped_buildings,
+		const StationTimeout &timeout)
+{
+	constexpr std::size_t shed_min_cells = 300;
+	constexpr double shed_min_span = 16.0;
+	std::unordered_set<Xz, XzHash> platform_tiles;
+	std::unordered_set<Xz, XzHash> platform_area;
+	std::unordered_map<Xz, std::uint64_t, XzHash> platform_owner;
+	for (const auto &platform : platforms) {
+		if (platform.underground || platform.low)
+			continue;
+		for (const auto &[x, z] : platform.cells) {
+			platform_area.emplace(x, z);
+			platform_owner.try_emplace(Xz{x, z}, platform.id);
+			for (int dx = -1; dx <= 1; ++dx)
+				for (int dz = -1; dz <= 1; ++dz)
+					platform_tiles.emplace((x >> 4) + dx, (z >> 4) + dz);
+		}
+	}
+	if (platform_area.empty())
+		return {};
+
+	auto number = [](const tags_t &tags, std::string_view key) {
+		return tag_number(tag(tags, key));
+	};
+	std::vector<MappedCover> result;
+	for (const auto &element : elements) {
+		if (!element.is_way())
+			continue;
+		const auto &way = element.as_way();
+		if ((!way.tags.contains("building") && !way.tags.contains("building:part")) ||
+				skipped_buildings.contains(way.id))
+			continue;
+		if (way.tags.contains("3dmr") || tag(way.tags, "location") == "underground" ||
+				(number(way.tags, "layer").value_or(0.0) < 0.0))
+			continue;
+		auto is = [&](std::string_view value) {
+			return tag(way.tags, "building") == value ||
+				   tag(way.tags, "building:part") == value;
+		};
+		const bool roof = is("roof");
+		const bool raised = number(way.tags, "building:min_level").value_or(0.0) > 0.0 ||
+							number(way.tags, "min_height").value_or(0.0) > 0.0 ||
+							(number(way.tags, "layer").value_or(-1.0) >= 2.0);
+		const bool hall = number(way.tags, "building:levels").value_or(0.0) <= 1.0 ||
+						  roof || is("hangar");
+		const bool low_roof = roof && number(way.tags, "height").value_or(0.0) <= 8.0 &&
+							  number(way.tags, "min_height").value_or(0.0) <= 7.0 &&
+							  number(way.tags, "building:min_level").value_or(0.0) <= 0.0;
+		const auto roof_shape = tag(way.tags, "roof:shape");
+		const bool arched = roof_shape == "round" || roof_shape == "barrel" ||
+							roof_shape == "vault" || roof_shape == "vaulted";
+		const bool flat_or_low = roof_shape.empty() || roof_shape == "flat" ||
+								 roof_shape == "butterfly" || roof_shape == "skillion";
+		const bool shed = arched && !raised && hall;
+		const bool canopy = low_roof && (arched || flat_or_low);
+		if (!shed && !canopy)
+			continue;
+		std::vector<Xz> points;
+		points.reserve(way.nodes.size());
+		for (const auto &node : way.nodes)
+			points.emplace_back(node.x, node.z);
+		if (points.size() < 4 || points.front() != points.back() ||
+				std::none_of(points.begin(), points.end(), [&](const Xz &p) {
+					return platform_tiles.contains({p.first >> 4, p.second >> 4});
+				}))
+			continue;
+		auto cells = ring_cells(points, timeout);
+		std::sort(cells.begin(), cells.end());
+		cells.erase(std::unique(cells.begin(), cells.end()), cells.end());
+		if (cells.empty() || cells.size() > MAX_PLATFORM_CELLS * 4)
+			continue;
+		std::size_t overlap = 0;
+		std::unordered_map<std::uint64_t, std::size_t> group_overlaps;
+		for (const auto &cell : cells)
+			if (platform_area.contains(cell)) {
+				++overlap;
+				++group_overlaps[platform_owner.at(cell)];
+			}
+		std::uint64_t platform_id = 0;
+		std::size_t best_overlap = 0;
+		for (const auto &platform : platforms) {
+			if (platform.underground || platform.low)
+				continue;
+			const auto found = group_overlaps.find(platform.id);
+			const auto count = found == group_overlaps.end() ? 0 : found->second;
+			if (count > best_overlap) {
+				best_overlap = count;
+				platform_id = platform.id;
+			}
+		}
+		if (!platform_id || best_overlap == 0)
+			continue;
+		const auto frame = cell_frame(cells);
+		double across_min = std::numeric_limits<double>::infinity();
+		double across_max = -across_min;
+		for (const auto &[x, z] : cells) {
+			const double across = frame.across(x, z);
+			across_min = std::min(across_min, across);
+			across_max = std::max(across_max, across);
+		}
+		const double span = across_max - across_min + 1.0;
+		const bool selected_shed = shed && cells.size() >= shed_min_cells &&
+								   overlap * 100 >= cells.size() * 15 &&
+								   span >= shed_min_span;
+		const bool selected_canopy =
+				!selected_shed && canopy && overlap >= 8 && overlap * 5 >= cells.size();
+		if (!selected_shed && !selected_canopy)
+			continue;
+		result.push_back({way.id, platform_id, std::move(cells), selected_shed,
+				selected_canopy, number(way.tags, "height"),
+				number(way.tags, "roof:height"), number(way.tags, "min_height")});
+	}
+	return result;
+}
+
+std::vector<std::pair<ProcessedElement, std::optional<std::uint64_t>>> station_buildings(
+		const std::vector<ProcessedElement> &elements,
+		const std::vector<MappedCover> &covers, const std::vector<Platform> &platforms,
+		const std::unordered_set<std::uint64_t> &replaced_ways,
+		const std::unordered_set<std::uint64_t> &taken_ways,
+		const std::unordered_set<std::uint64_t> &taken_relations,
+		const StationTimeout &timeout)
+{
+	constexpr std::size_t shed_min_cells = 300;
+	constexpr std::size_t station_piece_min = 150;
+	CellSet shed_cells;
+	for (const auto &cover : covers)
+		if (cover.shed && cover.cells.size() >= shed_min_cells)
+			shed_cells.insert(cover.cells.begin(), cover.cells.end());
+	if (shed_cells.empty())
+		return {};
+
+	CellSet platform_cells_set;
+	CellSet near_platform_tiles;
+	for (const auto &platform : platforms)
+		for (const auto &[x, z] : platform.cells) {
+			platform_cells_set.emplace(x, z);
+			const int block_x = x >> 4;
+			const int block_z = z >> 4;
+			for (int dx = -1; dx <= 1; ++dx)
+				for (int dz = -1; dz <= 1; ++dz)
+					near_platform_tiles.emplace(block_x + dx, block_z + dz);
+		}
+
+	auto is_closed = [](const ProcessedWay &way) {
+		return way.nodes.size() >= 4 && way.nodes.front().x == way.nodes.back().x &&
+			   way.nodes.front().z == way.nodes.back().z;
+	};
+	auto points_of = [](const ProcessedWay &way) {
+		std::vector<Xz> points;
+		points.reserve(way.nodes.size());
+		for (const auto &node : way.nodes)
+			points.emplace_back(node.x, node.z);
+		return points;
+	};
+	auto bounds_of_element = [&](const ProcessedElement &element) {
+		CellBounds bounds;
+		if (element.is_way()) {
+			for (const auto &node : element.as_way().nodes)
+				bounds.add(node.x, node.z);
+		} else if (element.is_relation()) {
+			for (const auto &member : element.as_relation().members)
+				if (member.way)
+					for (const auto &node : member.way->nodes)
+						bounds.add(node.x, node.z);
+		}
+		return bounds;
+	};
+	auto cells_of_element = [&](const ProcessedElement &element) {
+		CellSet cells;
+		if (element.is_way()) {
+			const auto &way = element.as_way();
+			if (is_closed(way)) {
+				const auto raster = ring_cells(points_of(way), timeout);
+				cells.insert(raster.begin(), raster.end());
+			}
+		} else if (element.is_relation() && tag(element.tags(), "type") != "building") {
+			const auto &relation = element.as_relation();
+			for (const auto &ring :
+					relation_rings(relation, ProcessedMemberRole::Outer)) {
+				std::vector<Xz> points;
+				points.reserve(ring.size());
+				for (const auto &node : ring)
+					points.emplace_back(node.x, node.z);
+				for (const auto &cell : ring_cells(points, timeout))
+					cells.insert(cell);
+			}
+			for (const auto &ring :
+					relation_rings(relation, ProcessedMemberRole::Inner)) {
+				std::vector<Xz> points;
+				points.reserve(ring.size());
+				for (const auto &node : ring)
+					points.emplace_back(node.x, node.z);
+				for (const auto &cell : ring_cells(points, timeout))
+					cells.erase(cell);
+			}
+		}
+		return cells;
+	};
+	auto floats = [](const tags_t &tags) {
+		const auto number = [&](std::string_view key) {
+			return tag_number(tag(tags, key));
+		};
+		const auto layer = number("layer");
+		const auto level = number("level");
+		const auto min_height = number("min_height");
+		const auto min_level = number("building:min_level");
+		return tag(tags, "location") == "underground" || (layer && *layer < 0.0) ||
+			   (level && *level < 0.0) || (min_height && *min_height > 0.0) ||
+			   (min_level && *min_level > 0.0);
+	};
+	auto named_key = [](const std::string &key) {
+		return key == "name" || key.starts_with("name:") || key.ends_with("_name") ||
+			   key.starts_with("addr:") || key.starts_with("wikidata") ||
+			   key.starts_with("wikipedia") || key == "website";
+	};
+
+	std::vector<std::pair<ProcessedElement, std::optional<std::uint64_t>>> result;
+	for (const auto &element : elements) {
+		if (!element.is_way())
+			continue;
+		const auto &way = element.as_way();
+		const auto building = tag(way.tags, "building");
+		if ((building != "train_station" && building != "transportation") ||
+				!replaced_ways.contains(way.id) || taken_ways.contains(way.id) ||
+				!is_closed(way))
+			continue;
+
+		const auto outline_cells = ring_cells(points_of(way), timeout);
+		CellSet outline(outline_cells.begin(), outline_cells.end());
+		const auto shed_overlap = std::count_if(outline.begin(), outline.end(),
+				[&](const Xz &cell) { return shed_cells.contains(cell); });
+		if (static_cast<std::size_t>(shed_overlap) < shed_min_cells)
+			continue;
+		CellSet remaining = outline;
+		CellBounds outline_bounds;
+		for (const auto &[x, z] : outline)
+			outline_bounds.add(x, z);
+		CellSet rail_clearance;
+		CellBounds rail_search_bounds = outline_bounds;
+		rail_search_bounds.min_x -= 2;
+		rail_search_bounds.min_z -= 2;
+		rail_search_bounds.max_x += 2;
+		rail_search_bounds.max_z += 2;
+		for (const auto &track_element : elements) {
+			if (!track_element.is_way())
+				continue;
+			const auto &track = track_element.as_way();
+			if (railways::track_level(track) != railways::TrackLevel::Surface ||
+					!rail_search_bounds.overlaps(bounds_of_element(track_element)))
+				continue;
+			for (const auto &[x, z] : railways::track_cells(track).cells)
+				if (near_platform_tiles.contains({x >> 4, z >> 4}) &&
+						x >= rail_search_bounds.min_x && x <= rail_search_bounds.max_x &&
+						z >= rail_search_bounds.min_z && z <= rail_search_bounds.max_z)
+					for (int dx = -2; dx <= 2; ++dx)
+						for (int dz = -2; dz <= 2; ++dz)
+							rail_clearance.emplace(x + dx, z + dz);
+		}
+
+		std::optional<std::pair<std::size_t, std::uint64_t>> best_part;
+		for (const auto &other : elements) {
+			const auto &other_tags = other.tags();
+			const bool is_relation = other.is_relation();
+			const bool suppressed = is_relation
+											? taken_relations.contains(other.id())
+											: (replaced_ways.contains(other.id()) ||
+													  taken_ways.contains(other.id()));
+			if (other.id() == way.id ||
+					(!other_tags.contains("building") &&
+							!other_tags.contains("building:part")) ||
+					suppressed || floats(other_tags) ||
+					!outline_bounds.overlaps(bounds_of_element(other)))
+				continue;
+			if (is_relation && tag(other_tags, "type") == "building")
+				continue;
+			auto other_cells = cells_of_element(other);
+			std::size_t within = 0;
+			for (const auto &cell : other_cells) {
+				remaining.erase(cell);
+				within += outline.contains(cell);
+			}
+			if (within > (best_part ? best_part->first : 0) && other.is_way() &&
+					other_tags.contains("building:part"))
+				best_part = std::pair{within, other.id()};
+		}
+
+		for (auto it = remaining.begin(); it != remaining.end();) {
+			if (shed_cells.contains(*it) || platform_cells_set.contains(*it) ||
+					rail_clearance.contains(*it))
+				it = remaining.erase(it);
+			else
+				++it;
+		}
+
+		constexpr std::array<Xz, 4> neighbours{{{-1, 0}, {1, 0}, {0, -1}, {0, 1}}};
+		CellSet core;
+		for (const auto &[x, z] : remaining)
+			if (std::all_of(neighbours.begin(), neighbours.end(), [&](const Xz &delta) {
+					return remaining.contains({x + delta.first, z + delta.second});
+				}))
+				core.emplace(x, z);
+		CellSet opened;
+		for (const auto &[x, z] : remaining) {
+			bool near_core = false;
+			for (int dx = -1; dx <= 1 && !near_core; ++dx)
+				for (int dz = -1; dz <= 1; ++dz)
+					if (core.contains({x + dx, z + dz})) {
+						near_core = true;
+						break;
+					}
+			if (near_core)
+				opened.emplace(x, z);
+		}
+
+		std::vector<std::pair<std::size_t, std::vector<Xz>>> rings;
+		std::size_t kept_pieces = 0;
+		for (const auto &piece : connected_cell_pieces(opened)) {
+			if (piece.size() < station_piece_min || kept_pieces >= 16)
+				continue;
+			auto ring = trace_cell_ring(piece);
+			if (ring.size() < 4 || ring.size() >= (1u << 14))
+				continue;
+			const auto filled = ring_cells(ring, timeout);
+			CellSet fill(filled.begin(), filled.end());
+			if (fill.size() > piece.size() * 21 / 20 + 8 ||
+					std::any_of(fill.begin(), fill.end(),
+							[&](const Xz &cell) { return shed_cells.contains(cell); }))
+				continue;
+			rings.emplace_back(piece.size(), std::move(ring));
+			++kept_pieces;
+		}
+		if (rings.empty())
+			continue;
+
+		auto tags = way.tags;
+		const bool shed_outline =
+				std::any_of(covers.begin(), covers.end(), [&](const MappedCover &cover) {
+					return cover.id == way.id && cover.shed;
+				});
+		for (auto it = tags.begin(); it != tags.end();) {
+			const auto &key = it->first;
+			if (key == "roof:shape" || key == "roof:height" || key == "roof:angle" ||
+					key == "roof:direction" || key == "roof:orientation" ||
+					(shed_outline && (key == "height" || key == "min_height")))
+				it = tags.erase(it);
+			else
+				++it;
+		}
+		const auto largest = std::max_element(rings.begin(), rings.end(),
+				[](const auto &a, const auto &b) { return a.first < b.first; });
+		for (std::size_t k = 0; k < rings.size(); ++k) {
+			auto piece_tags = tags;
+			if (&rings[k] != &*largest)
+				for (auto it = piece_tags.begin(); it != piece_tags.end();) {
+					if (named_key(it->first))
+						it = piece_tags.erase(it);
+					else
+						++it;
+				}
+			const std::uint64_t node_base = (std::uint64_t{1} << 59) | (way.id << 18) |
+											(static_cast<std::uint64_t>(k) << 14);
+			std::vector<ProcessedNode> nodes;
+			nodes.reserve(rings[k].second.size());
+			for (std::size_t i = 0; i < rings[k].second.size(); ++i) {
+				const auto [x, z] = rings[k].second[i];
+				nodes.push_back({node_base | static_cast<std::uint64_t>(i), {}, x, z});
+			}
+			ProcessedWay piece{(std::uint64_t{1} << 59) | (way.id << 4) |
+									   static_cast<std::uint64_t>(k),
+					std::move(nodes), std::move(piece_tags)};
+			result.emplace_back(ProcessedElement(piece),
+					best_part ? std::optional<std::uint64_t>(best_part->second)
+							  : std::nullopt);
+		}
+	}
+	return result;
+}
+
+void render_mapped_covers(WorldEditor &editor, const std::vector<MappedCover> &covers,
+		const std::vector<Platform> &platforms,
+		const std::vector<ProcessedElement> &elements, const CoordinateBitmap &road_mask,
+		const CoordinateBitmap &rail_mask, int min_x, int min_z, int max_x, int max_z,
+		double scale)
+{
+	const auto beside_track = [&](int x, int z) {
+		return rail_mask.contains(x, z) || rail_mask.contains(x - 1, z) ||
+			   rail_mask.contains(x + 1, z) || rail_mask.contains(x, z - 1) ||
+			   rail_mask.contains(x, z + 1);
+	};
+	std::unordered_map<Xz, std::vector<std::pair<double, double>>, XzHash>
+			track_directions;
+	std::unordered_map<Xz, std::size_t, XzHash> shed_owner;
+	std::unordered_set<Xz, XzHash> relevant_track_cells;
+	for (std::size_t i = 0; i < covers.size(); ++i) {
+		if (!covers[i].shed)
+			continue;
+		for (const auto &cell : covers[i].cells) {
+			shed_owner.try_emplace(cell, i);
+			if (cell.first >= min_x && cell.first <= max_x && cell.second >= min_z &&
+					cell.second <= max_z)
+				relevant_track_cells.insert(cell);
+		}
+	}
+	for (const auto &element : elements) {
+		if (!element.is_way())
+			continue;
+		const auto &way = element.as_way();
+		const auto level = railways::track_level(way);
+		if (!level || *level == railways::TrackLevel::Tunnel)
+			continue;
+		const auto cells = railways::track_cells(way).cells;
+		for (std::size_t i = 0; i < cells.size(); ++i) {
+			if (!relevant_track_cells.contains(cells[i]))
+				continue;
+			const auto &a = cells[i > HEADING_CELLS ? i - HEADING_CELLS : 0];
+			const auto &b = cells[std::min(i + HEADING_CELLS, cells.size() - 1)];
+			const double dx = b.first - a.first;
+			const double dz = b.second - a.second;
+			const double length = std::hypot(dx, dz);
+			if (length < 1e-6)
+				continue;
+			const std::pair<double, double> direction{dx / length, dz / length};
+			track_directions[cells[i]].push_back(direction);
+		}
+	}
+	for (std::size_t cover_index = 0; cover_index < covers.size(); ++cover_index) {
+		const auto &cover = covers[cover_index];
+		if (std::none_of(cover.cells.begin(), cover.cells.end(), [&](const Xz &cell) {
+				return cell.first >= min_x && cell.first <= max_x &&
+					   cell.second >= min_z && cell.second <= max_z;
+			}))
+			continue;
+		std::vector<Xz> footprint;
+		footprint.reserve(cover.cells.size());
+		for (const auto &cell : cover.cells) {
+			if (!cover.shed || shed_owner.at(cell) == cover_index)
+				footprint.push_back(cell);
+		}
+		if (footprint.empty())
+			continue;
+		const std::unordered_set<Xz, XzHash> inside(footprint.begin(), footprint.end());
+		std::unordered_set<Xz, XzHash> platform_cells;
+		for (const auto &platform : platforms)
+			if (platform.id == cover.platform_id && !platform.underground &&
+					!platform.low)
+				platform_cells.insert(platform.cells.begin(), platform.cells.end());
+		std::vector<int> deck_levels;
+		std::vector<std::pair<double, double>> deck_samples;
+		auto frame = cell_frame(footprint);
+		if (cover.canopy)
+			for (const auto &platform : platforms)
+				if (platform.id == cover.platform_id && !platform.cells.empty()) {
+					frame = cell_frame(platform.cells);
+					break;
+				}
+		double direction_cos = 0.0, direction_sin = 0.0;
+		for (const auto &[x, z] : footprint) {
+			const auto found = track_directions.find({x, z});
+			if (found == track_directions.end())
+				continue;
+			for (const auto &[dx, dz] : found->second) {
+				const double angle = 2.0 * std::atan2(dz, dx);
+				direction_cos += std::cos(angle);
+				direction_sin += std::sin(angle);
+			}
+		}
+		if (cover.shed && std::hypot(direction_cos, direction_sin) > 8.0) {
+			const double angle = 0.5 * std::atan2(direction_sin, direction_cos);
+			frame.ux = std::cos(angle);
+			frame.uz = std::sin(angle);
+		}
+		const auto add_deck_sample = [&](int x, int z) {
+			if (!editor.in_bounds(x, z))
+				return;
+			const int y = editor.surface_override(x, z).value_or(
+					editor.terrain_level(x, z).value_or(editor.get_ground_level(x, z)) +
+					1);
+			deck_levels.push_back(y);
+			deck_samples.emplace_back(frame.along(x, z), y);
+		};
+		if (cover.canopy) {
+			for (const auto &platform : platforms)
+				if (platform.id == cover.platform_id && !platform.underground &&
+						!platform.low)
+					for (const auto &[x, z] : platform.cells)
+						add_deck_sample(x, z);
+		} else {
+			for (const auto &[x, z] : footprint)
+				if (platform_cells.contains({x, z}))
+					add_deck_sample(x, z);
+		}
+		if (deck_levels.empty())
+			continue;
+		std::nth_element(deck_levels.begin(),
+				deck_levels.begin() + deck_levels.size() / 2, deck_levels.end());
+		const int deck = deck_levels[deck_levels.size() / 2];
+		const double mean_t =
+				std::accumulate(deck_samples.begin(), deck_samples.end(), 0.0,
+						[](double sum, const auto &sample) {
+							return sum + sample.first;
+						}) /
+				deck_samples.size();
+		const double mean_y =
+				std::accumulate(deck_samples.begin(), deck_samples.end(), 0.0,
+						[](double sum, const auto &sample) {
+							return sum + sample.second;
+						}) /
+				deck_samples.size();
+		double variance = 0.0, covariance = 0.0, min_y = mean_y, max_y = mean_y;
+		for (const auto &[t, y] : deck_samples) {
+			variance += (t - mean_t) * (t - mean_t);
+			covariance += (t - mean_t) * (y - mean_y);
+			min_y = std::min(min_y, y);
+			max_y = std::max(max_y, y);
+		}
+		const double slope =
+				max_y - min_y <= 2.0
+						? 0.0
+						: std::clamp(covariance / std::max(variance, 1.0), -0.12, 0.12);
+		const auto deck_at = [&](int x, int z) {
+			return static_cast<int>(
+					std::lround(mean_y + slope * (frame.along(x, z) - mean_t)));
+		};
+		double across_min = std::numeric_limits<double>::infinity();
+		double across_max = -across_min;
+		double along_min = across_min;
+		for (const auto &[x, z] : footprint) {
+			along_min = std::min(along_min, frame.along(x, z));
+		}
+		std::unordered_map<int, std::pair<double, double>> slice_extents;
+		for (const auto &[x, z] : footprint) {
+			const double across = frame.across(x, z);
+			const int slice =
+					static_cast<int>(std::lround(frame.along(x, z) - along_min));
+			auto [it, inserted] = slice_extents.try_emplace(slice, across, across);
+			if (!inserted) {
+				it->second.first = std::min(it->second.first, across);
+				it->second.second = std::max(it->second.second, across);
+			}
+			across_min = std::min(across_min, across);
+			across_max = std::max(across_max, across);
+		}
+		int first_slice = std::numeric_limits<int>::max();
+		int last_slice = std::numeric_limits<int>::min();
+		for (const auto &[slice, _] : slice_extents) {
+			first_slice = std::min(first_slice, slice);
+			last_slice = std::max(last_slice, slice);
+		}
+		const double width = std::max(1.0, across_max - across_min + 1.0);
+		const int lift = cover.min_height
+								 ? std::clamp(static_cast<int>(std::lround(
+													  *cover.min_height * scale)),
+										   5, 10)
+								 : 5;
+		int spring = 8;
+		int rise = 5;
+		if (cover.shed) {
+			const auto total = cover.height ? std::optional<int>(static_cast<int>(
+													  std::lround(*cover.height * scale)))
+											: std::nullopt;
+			const auto roof = cover.roof_height
+									  ? std::optional<int>(static_cast<int>(
+												std::lround(*cover.roof_height * scale)))
+									  : std::nullopt;
+			spring = total && roof ? *total - *roof
+					 : total	   ? *total - static_cast<int>(width * 0.35)
+								   : 8;
+			spring = std::max(7, spring);
+			rise = total ? std::max(4, *total - spring)
+						 : std::clamp(static_cast<int>(width * 0.35), 5, 24);
+		}
+		for (const auto &[x, z] : footprint) {
+			if (x < min_x || x > max_x || z < min_z || z > max_z ||
+					!editor.in_bounds(x, z))
+				continue;
+			int roof_y = deck_at(x, z) + lift;
+			const int slice =
+					static_cast<int>(std::lround(frame.along(x, z) - along_min));
+			const auto span = slice_extents.find(slice);
+			const auto [slice_min, slice_max] =
+					span == slice_extents.end()
+							? std::pair<double, double>{across_min, across_max}
+							: span->second;
+			const double half = std::max(1.0, (slice_max - slice_min) / 2.0 + 0.5);
+			const double u = std::clamp(
+					(frame.across(x, z) - (slice_min + slice_max) / 2.0) / half, -1.0,
+					1.0);
+			if (cover.shed) {
+				roof_y = deck - 1 + spring +
+						 static_cast<int>(std::lround(
+								 rise * std::sqrt(std::max(0.0, 1.0 - u * u))));
+			}
+			const bool end = slice <= first_slice + 1 || slice >= last_slice - 1;
+			const int bay = ((slice % 8) + 8) % 8;
+			const std::array<Xz, 4> neighbors{
+					Xz{x - 1, z}, Xz{x + 1, z}, Xz{x, z - 1}, Xz{x, z + 1}};
+			const Block skin = cover.shed && (bay == 0 || end)	 ? POLISHED_DEEPSLATE
+							   : cover.shed && std::abs(u) > 0.7 ? LIGHT_GRAY_CONCRETE
+																 : GLASS;
+			if (!cover.shed) {
+				const int terrain = editor.terrain_level(x, z).value_or(
+						editor.get_ground_level(x, z));
+				if (!platform_cells.contains({x, z}) && !beside_track(x, z) &&
+						terrain + 2 < roof_y) {
+					BlockWithProperties roof{SMOOTH_STONE_SLAB,
+							BlockWithProperties::Properties{{"type", "bottom"}}};
+					editor.set_block_with_properties_absolute(roof, x, roof_y, z);
+				}
+				continue;
+			}
+			const auto arch_height = [&](int ax, int az) {
+				const int adjacent_slice =
+						static_cast<int>(std::lround(frame.along(ax, az) - along_min));
+				const auto adjacent_span = slice_extents.find(adjacent_slice);
+				const auto [adj_min, adj_max] =
+						adjacent_span == slice_extents.end()
+								? std::pair<double, double>{across_min, across_max}
+								: adjacent_span->second;
+				const double adj_half = std::max(1.0, (adj_max - adj_min) / 2.0 + 0.5);
+				const double adj_u = std::clamp(
+						(frame.across(ax, az) - (adj_min + adj_max) / 2.0) / adj_half,
+						-1.0, 1.0);
+				return deck - 1 + spring +
+					   static_cast<int>(std::lround(
+							   rise * std::sqrt(std::max(0.0, 1.0 - adj_u * adj_u))));
+			};
+			const auto outward = std::find_if(neighbors.begin(), neighbors.end(),
+					[&](const Xz &p) { return !inside.contains(p); });
+			const bool has_outward = outward != neighbors.end();
+			int underside = roof_y;
+			if (!has_outward || end) {
+				for (const auto &neighbor : neighbors)
+					if (inside.contains(neighbor))
+						underside = std::min(underside,
+								arch_height(neighbor.first, neighbor.second) + 1);
+				underside = std::max(underside, deck - 1 + spring);
+			} else {
+				underside = deck - 1 + spring;
+			}
+			for (int y = underside; y <= roof_y; ++y)
+				editor.set_block_absolute(skin, x, y, z);
+			const bool beside_rail = beside_track(x, z);
+			if (end && has_outward) {
+				const int base = deck - 1 + std::max(spring - 1, 7);
+				const int mullion = static_cast<int>(std::lround(frame.across(x, z)));
+				for (int y = base; y < underside; ++y)
+					editor.set_block_absolute(
+							((mullion % 4) + 4) % 4 == 0 ? POLISHED_DEEPSLATE : GLASS, x,
+							y, z);
+			} else if (!end && has_outward && !beside_rail) {
+				const int terrain = editor.terrain_level(x, z).value_or(
+						editor.get_ground_level(x, z));
+				const int low_ground = std::min(terrain, deck - 1);
+				const auto platform_level = editor.surface_override(x, z);
+				const auto next_owner = shed_owner.find(*outward);
+				const bool previous_shed = next_owner != shed_owner.end() &&
+										   next_owner->second < cover_index;
+				const bool support =
+						next_owner != shed_owner.end() || platform_level.has_value() ||
+						road_mask.contains(x, z) || low_ground + 2 < deck - 1;
+				if (!previous_shed && support) {
+					if (bay == 0) {
+						const int foot = platform_level.value_or(low_ground + 1);
+						for (int y = foot; y < underside; ++y)
+							editor.set_block_absolute(POLISHED_DEEPSLATE_WALL, x, y, z);
+					}
+				} else if (!previous_shed) {
+					for (int y = deck; y < underside; ++y) {
+						const bool window = bay >= 2 && bay <= 6 && y >= deck + 2 &&
+											y < underside - 1;
+						editor.set_block_absolute(window ? GLASS : STONE_BRICKS, x, y, z);
+					}
+				}
+			}
+		}
+	}
 }
 
 TrackBedIndex register_surface_platform_levels(WorldEditor &editor,
@@ -723,8 +1515,14 @@ TrackBedIndex register_surface_platform_levels(WorldEditor &editor,
 			group.low = low;
 			group.covered = std::any_of(members.begin(), members.end(),
 					[&](const auto i) { return platforms[i].covered; });
-			group.shelter = std::any_of(members.begin(), members.end(),
-					[&](const auto i) { return platforms[i].shelter; });
+			group.partial = !group.covered &&
+							std::any_of(members.begin(), members.end(),
+									[&](const auto i) { return platforms[i].partial; });
+			group.shelter = !group.covered && !group.partial &&
+							std::any_of(members.begin(), members.end(),
+									[&](const auto i) { return platforms[i].shelter; });
+			group.bare = std::all_of(members.begin(), members.end(),
+					[&](const auto i) { return platforms[i].bare; });
 			group.name = first.name;
 			group.colour = first.colour;
 			group.depth = first.depth;
@@ -819,9 +1617,10 @@ TrackBedIndex register_surface_platform_levels(WorldEditor &editor,
 
 void render_surface_platforms(WorldEditor &editor, const std::vector<Platform> &platforms,
 		const std::vector<ProcessedElement> &elements,
+		const std::vector<MappedCover> &mapped_covers,
 		const bridges::BridgeStructureMap &bridge_structures,
 		const CoordinateBitmap &road_mask, const CoordinateBitmap &building_footprints,
-		int min_x, int min_z, int max_x, int max_z)
+		int min_x, int min_z, int max_x, int max_z, double scale)
 {
 	static const std::vector<Block> rails{RAIL, RAIL_NORTH_SOUTH, RAIL_EAST_WEST,
 			RAIL_ASCENDING_EAST, RAIL_ASCENDING_WEST, RAIL_ASCENDING_NORTH,
@@ -885,7 +1684,28 @@ void render_surface_platforms(WorldEditor &editor, const std::vector<Platform> &
 		if (platform.cells.empty() || platform.min_x > max_x || platform.max_x < min_x ||
 				platform.min_z > max_z || platform.max_z < min_z)
 			continue;
+		std::unordered_map<Xz, int, XzHash> mapped_canopy_lifts;
+		for (const auto &cover : mapped_covers) {
+			if (!cover.canopy || cover.platform_id != platform.id)
+				continue;
+			const int lift = cover.min_height
+									 ? std::clamp(static_cast<int>(std::lround(
+														  *cover.min_height * scale)),
+											   5, 10)
+									 : 5;
+			for (const auto &cell : cover.cells) {
+				auto [it, inserted] = mapped_canopy_lifts.try_emplace(cell, lift);
+				if (!inserted)
+					it->second = std::max(it->second, lift);
+			}
+		}
 		const auto frame = frame_of(platform.cells);
+		const auto mapped_cells = std::count_if(platform.cells.begin(),
+				platform.cells.end(),
+				[&](const Xz &cell) { return mapped_canopy_lifts.contains(cell); });
+		const bool mapped_canopy_covers_platform =
+				!platform.cells.empty() &&
+				mapped_cells * 10 >= static_cast<std::ptrdiff_t>(platform.cells.size());
 		double along_lo = std::numeric_limits<double>::infinity(), along_hi = -along_lo;
 		double across_lo = std::numeric_limits<double>::infinity(),
 			   across_hi = -across_lo;
@@ -1081,6 +1901,71 @@ void render_surface_platforms(WorldEditor &editor, const std::vector<Platform> &
 			deck_kinds.emplace(Xz{x, z}, kind);
 			slices[static_cast<int>(std::lround(t - t_min))].emplace_back(x, z);
 		}
+		// Rust distinguishes full, partial and sheltered platform canopies. Keep
+		// their common open-span selection here so partial coverage doesn't turn
+		// into either a full roof or a single narrow shelter in the C++ renderer.
+		std::unordered_set<int> roof_slices;
+		std::unordered_set<int> indoor_slices;
+		std::vector<int> open_slices;
+		const int last_slice = slices.empty() ? 0 : slices.rbegin()->first;
+		for (const auto &[slice, slice_cells] : slices) {
+			const auto indoors = std::count_if(
+					slice_cells.begin(), slice_cells.end(), [&](const Xz &cell) {
+						return building_footprints.contains(cell.first, cell.second);
+					});
+			if (indoors * 2 > static_cast<std::ptrdiff_t>(slice_cells.size())) {
+				indoor_slices.insert(slice);
+				continue;
+			}
+			if (slice <= 3 || last_slice - slice <= 3)
+				continue;
+			open_slices.push_back(slice);
+		}
+		if (!roofed_by_building && !mapped_canopy_covers_platform &&
+				!open_slices.empty()) {
+			if (covered) {
+				roof_slices.insert(open_slices.begin(), open_slices.end());
+			} else if (platform.partial || platform.shelter) {
+				// Use the longest contiguous open run, allowing the same two-cell
+				// gaps as Rust's canopy_slices. Partial covers two thirds (at least
+				// 24 slices); a shelter covers one third (at least 20).
+				std::vector<std::pair<std::size_t, std::size_t>> runs;
+				std::size_t begin = 0;
+				for (std::size_t i = 1; i <= open_slices.size(); ++i) {
+					if (i < open_slices.size() &&
+							open_slices[i] - open_slices[i - 1] <= 2)
+						continue;
+					runs.emplace_back(begin, i);
+					begin = i;
+				}
+				const auto longest = *std::max_element(
+						runs.begin(), runs.end(), [&](const auto &a, const auto &b) {
+							return open_slices[a.second - 1] - open_slices[a.first] <
+								   open_slices[b.second - 1] - open_slices[b.first];
+						});
+				const int first = open_slices[longest.first];
+				const int last = open_slices[longest.second - 1];
+				const int length = last - first + 1;
+				const int share_num = platform.partial ? 2 : 1;
+				constexpr int share_den = 3;
+				const int minimum = platform.partial ? 24 : 20;
+				const int wanted = std::min(
+						length, std::max(minimum, length * share_num / share_den));
+				const auto indoors_near = [&](int lo, int hi) {
+					for (int slice = lo; slice <= hi; ++slice)
+						if (indoor_slices.contains(slice))
+							return true;
+					return false;
+				};
+				const int start = indoors_near(first - 4, first - 1) ? first
+								  : indoors_near(last + 1, last + 4)
+										  ? last - wanted + 1
+										  : first + (length - wanted) / 2;
+				for (const int slice : open_slices)
+					if (slice >= start && slice < start + wanted)
+						roof_slices.insert(slice);
+			}
+		}
 		std::unordered_map<int, Xz> slice_centres;
 		for (const auto &[slice, slice_cells] : slices) {
 			double across_lo = std::numeric_limits<double>::infinity();
@@ -1139,11 +2024,13 @@ void render_surface_platforms(WorldEditor &editor, const std::vector<Platform> &
 			const int y =
 					platform.low ? floor_ground(x, z) + 1
 								 : editor.surface_override(x, z).value_or(level_at(x, z));
-			const bool roof =
-					covered ? t - t_min > 3.0 && t_max - t > 3.0
-							: platform.shelter && !roofed_by_building &&
-									  std::abs(t - t_mid) <= (platform.low ? 2.5 : 10.0);
 			const auto slice = static_cast<int>(std::lround(t - t_min));
+			const auto mapped_roof = platform.low ? mapped_canopy_lifts.end()
+												  : mapped_canopy_lifts.find({x, z});
+			const bool roof = mapped_roof != mapped_canopy_lifts.end() ||
+							  roof_slices.contains(slice);
+			const int roof_lift =
+					mapped_roof != mapped_canopy_lifts.end() ? mapped_roof->second : 5;
 			const bool centre =
 					slice_centres.contains(slice) && slice_centres.at(slice) == Xz{x, z};
 			if (!platform.low)
@@ -1172,8 +2059,8 @@ void render_surface_platforms(WorldEditor &editor, const std::vector<Platform> &
 			put(top, x, y, z);
 			for (int dy = 1; dy <= 3; ++dy)
 				editor.set_block_absolute(AIR, x, y + dy, z, std::nullopt, loose);
-			if (roof && !edge && !end)
-				put_slab(SMOOTH_STONE_SLAB, "bottom", x, y + 5, z);
+			if (roof && (mapped_roof != mapped_canopy_lifts.end() || (!edge && !end)))
+				put_slab(SMOOTH_STONE_SLAB, "bottom", x, y + roof_lift, z);
 			if (elevated) {
 				put_slab(STONE_BRICK_SLAB, "top", x, y - 1, z);
 				if (centre && slice % 6 == 3)
@@ -1210,10 +2097,12 @@ void render_surface_platforms(WorldEditor &editor, const std::vector<Platform> &
 				continue;
 			const int width = static_cast<int>(slices.at(slice).size());
 			const double t = t_min + slice;
-			const bool roof =
-					covered ? t - t_min > 3.0 && t_max - t > 3.0
-							: platform.shelter && !roofed_by_building &&
-									  std::abs(t - t_mid) <= (platform.low ? 2.5 : 10.0);
+			const auto mapped_roof = platform.low ? mapped_canopy_lifts.end()
+												  : mapped_canopy_lifts.find(centre);
+			const bool roof = mapped_roof != mapped_canopy_lifts.end() ||
+							  roof_slices.contains(slice);
+			const int roof_lift =
+					mapped_roof != mapped_canopy_lifts.end() ? mapped_roof->second : 5;
 			const bool near_board =
 					!platform.low && platform.name && std::abs(slice - board_slice) <= 1;
 			const int surface_y =
@@ -1234,12 +2123,14 @@ void render_surface_platforms(WorldEditor &editor, const std::vector<Platform> &
 						editor.set_block_absolute(STONE_BRICK_WALL, x, surface_y + dy, z);
 				}
 			} else if (roof && slice % 8 == 0) {
-				for (int dy = 0; dy < (platform.low ? 3 : 4); ++dy)
+				const int post_height = platform.low ? 3 : std::max(0, roof_lift - 1);
+				for (int dy = 0; dy < post_height; ++dy)
 					editor.set_block_absolute(ANDESITE_WALL, x, surface_y + dy, z);
 			} else if (roof && !platform.low && slice % 8 == 4) {
 				BlockWithProperties lantern{
 						LANTERN, BlockWithProperties::Properties{{"hanging", "true"}}};
-				editor.set_block_with_properties_absolute(lantern, x, surface_y + 3, z);
+				editor.set_block_with_properties_absolute(
+						lantern, x, surface_y + roof_lift - 2, z);
 			} else if (!roof && !platform.low && slice % 14 == 7) {
 				for (int dy = 0; dy < 3; ++dy)
 					editor.set_block_absolute(ANDESITE_WALL, x, surface_y + dy, z);

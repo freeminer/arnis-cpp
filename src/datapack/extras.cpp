@@ -8,6 +8,7 @@
 #include "../data_processing.h"
 #include "../element_processing/cars.h"
 #include "../element_processing/trains.h"
+#include "../landmarks.h"
 #include "../world_utils.h"
 #include "../world_editor/floor_state.h"
 
@@ -245,6 +246,18 @@ std::vector<std::string> credit_lines(const Args &args)
 	if (args.mapillary_facades_on())
 		lines.emplace_back(
 				"Street-level imagery © Mapillary contributors (CC BY-SA 4.0).");
+	if (landmarks::placed(args))
+		lines.emplace_back(
+				"Bundled landmark models are built by Arnis from open survey data: "
+				"Bavarian laser scans and DOP20 aerial photos (Olympiapark München), "
+				"© Bayerische Vermessungsverwaltung (CC BY 4.0); IGN LiDAR HD "
+				"(Eiffel Tower, Arc de Triomphe), Licence Ouverte 2.0; USGS 3DEP "
+				"scans (Gateway Arch, Space Needle, Mount Rushmore), public domain; "
+				"Environment Agency LiDAR (Elizabeth Tower, Stonehenge), Open Government "
+				"Licence v3.0; Hamburg surface model (Elbphilharmonie), dl-de/by-2-0; "
+				"Geoportal Berlin surface model and LoD2 buildings (Reichstagsgebäude). "
+				"Outlines and positions © OpenStreetMap contributors. Cristo Redentor is "
+				"voxelized from a mesh by louis-e (CC BY 4.0).");
 	lines.emplace_back(
 			"Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.");
 	return lines;

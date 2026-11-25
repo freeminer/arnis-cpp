@@ -509,12 +509,61 @@ std::span<const crate::block_definitions::Block> pedestrian_paving_palette(
 			crate::block_definitions::GRAY_CONCRETE};
 	static const std::vector<crate::block_definitions::Block> smooth_stone{
 			crate::block_definitions::SMOOTH_STONE};
+	if (!tags.contains("surface") && tags.get("footway") == "sidewalk")
+		return smooth_stone;
 	if (surface == "concrete" || surface == "concrete:plates" ||
 			surface == "concrete:lanes" || surface == "paving_stones" ||
 			surface == "sett" || surface == "paved" || surface == "cement")
 		return smooth_stone;
 	if (surface == "asphalt" || surface == "chipseal" || surface == "bitmac")
 		return gray_concrete;
+	return {};
+}
+
+bool is_walkway(const std::string &highway)
+{
+	return highway == "footway" || highway == "path" || highway == "cycleway" ||
+		   highway == "bridleway" || highway == "pedestrian" || highway == "steps";
+}
+
+bool paves_like_road(const std::string &highway, const crate::tags_t &tags)
+{
+	if (highway == "pedestrian")
+		return true;
+	const auto crossing = tags.get("crossing");
+	if (tags.contains("crossing") && crossing != "no")
+		return true;
+	for (const auto key : {"footway", "cycleway", "path"})
+		if (tags.get(key) == "crossing")
+			return true;
+	return tags.get("footway") == "access_aisle";
+}
+
+std::span<const crate::block_definitions::Block> car_free_paving(
+		const std::string &highway, const crate::tags_t &tags)
+{
+	using namespace crate::block_definitions;
+	if (!is_walkway(highway) || paves_like_road(highway, tags) ||
+			tags.get("area") == "yes")
+		return {};
+	std::string surface = tags.get("surface");
+	if (!tags.contains("surface")) {
+		if (highway == "cycleway")
+			surface = "asphalt";
+		else if ((highway == "footway" || highway == "steps") &&
+				 tags.get("footway") != "sidewalk")
+			surface = "asphalt";
+		else
+			return {};
+	}
+	static const std::vector<Block> path_asphalt{POLISHED_ANDESITE};
+	static const std::vector<Block> smooth_stone{SMOOTH_STONE};
+	if (surface == "asphalt" || surface == "chipseal" || surface == "bitmac")
+		return path_asphalt;
+	if (surface == "concrete" || surface == "concrete:plates" ||
+			surface == "concrete:lanes" || surface == "paving_stones" ||
+			surface == "sett" || surface == "paved" || surface == "cement")
+		return smooth_stone;
 	return {};
 }
 
@@ -530,6 +579,8 @@ std::span<const crate::block_definitions::Block> surface_palette_view(
 	if (highway == "cycleway")
 		if (const auto blocks = crate::surfaces::cycleway_palette(tags); !blocks.empty())
 			return blocks;
+	if (const auto blocks = car_free_paving(highway, tags); !blocks.empty())
+		return blocks;
 	if (const auto blocks = pedestrian_paving_palette(tags); !blocks.empty())
 		return blocks;
 	const auto surface = tags.get("surface");
@@ -545,7 +596,7 @@ std::span<const crate::block_definitions::Block> surface_palette_view(
 				crate::block_definitions::GRAY_CONCRETE};
 		return gray_concrete;
 	}
-	if (highway == "path") {
+	if (highway == "path" || highway == "bridleway") {
 		static const std::vector<crate::block_definitions::Block> dirt_path{
 				crate::block_definitions::DIRT_PATH};
 		return dirt_path;
@@ -1410,6 +1461,57 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 		place_way_lamps(editor, way, block_range, road_mask);
 
 	const auto block_types = surface_palette_view(highway_type, way.tags);
+	auto way_surface_protection = protected_surfaces;
+	const bool walkway_uses_red_cycleway_palette =
+			highway_type == "cycleway" && !crate::surfaces::cycleway_palette(way).empty();
+	if (is_walkway(highway_type) && !paves_like_road(highway_type, way.tags) &&
+			!walkway_uses_red_cycleway_palette) {
+		auto walkway_protection = road_protected_surfaces();
+		walkway_protection.push_back(crate::block_definitions::POLISHED_ANDESITE);
+		if (block_types.size() == 1 &&
+				block_types.front() == crate::block_definitions::POLISHED_ANDESITE)
+			walkway_protection.push_back(crate::block_definitions::GRAY_CONCRETE);
+		way_surface_protection = std::move(walkway_protection);
+	}
+	const int lane_range =
+			road_width::road_halves(highway_type, way.tags, scale_factor).lanes;
+	const bool is_sidewalk = way.tags.get("footway") == "sidewalk" ||
+							 way.tags.get("footway") == "crossing";
+	const bool bridge_area =
+			bridges::is_bridge_way(way) && way.tags.get("area") != "yes" &&
+			!((way.tags.get("highway") == "platform" ||
+					  way.tags.get("highway") == "bus_stop") &&
+					way.nodes.size() > 2 && way.nodes.front().x == way.nodes.back().x &&
+					way.nodes.front().z == way.nodes.back().z);
+	const auto append_protected =
+			[](std::vector<crate::block_definitions::Block> &into,
+					const std::vector<crate::block_definitions::Block> &from) {
+				for (const auto &block : from)
+					if (std::find(into.begin(), into.end(), block) == into.end())
+						into.push_back(block);
+			};
+	std::optional<std::vector<crate::block_definitions::Block>> parking_row_protection;
+	if (lane_range < block_range && is_carriageway(highway_type)) {
+		parking_row_protection = road_protected_surfaces();
+		append_protected(*parking_row_protection,
+				{crate::block_definitions::SMOOTH_STONE,
+						crate::block_definitions::GRAY_CONCRETE,
+						crate::block_definitions::POLISHED_ANDESITE});
+	}
+	std::optional<std::vector<crate::block_definitions::Block>> sidewalk_protection;
+	if (is_sidewalk) {
+		sidewalk_protection = cycleway_protected_surfaces();
+		if (paves_like_road(highway_type, way.tags)) {
+			sidewalk_protection = over_asphalt_protected_surfaces;
+		} else if (block_types.size() == 1 &&
+				   block_types.front() == crate::block_definitions::POLISHED_ANDESITE) {
+			append_protected(
+					*sidewalk_protection, {crate::block_definitions::GRAY_CONCRETE});
+		} else {
+			append_protected(
+					*sidewalk_protection, {crate::block_definitions::POLISHED_ANDESITE});
+		}
+	}
 	const int race_deck = highway_type == "raceway" ? raceways::deck(way.tags) : 0;
 	const bool pedestrian = is_pedestrian_way_tags(way.tags);
 	const auto crossing_paint =
@@ -1895,9 +1997,20 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 									highway_type == "raceway"
 											? markings.raceway_at(race_deck, set_x, set_z)
 											: std::nullopt;
+							const bool parking_row =
+									!bridge_area && lane_range < block_range &&
+									dx * dx + dz * dz >
+											lane_range * lane_range + lane_range;
 							const auto &surface_protection =
 									race_mark ? over_asphalt_protected_surfaces
-											  : protected_surfaces;
+									: parking_row && parking_row_protection
+											? parking_row_protection
+									: is_sidewalk &&
+													!editor.on_carriageway(
+															set_x, set_z) &&
+													sidewalk_protection
+											? sidewalk_protection
+											: way_surface_protection;
 							const auto road_block = race_mark.value_or(
 									crate::surfaces::semirandom_surface(set_x, set_z,
 											crossed_road ? crossed_road->palette()
@@ -2685,8 +2798,9 @@ crate::CoordinateBitmap collect_road_surface_coords(
 			if (!element.is_way())
 				continue;
 			const auto &way = element.as_way();
-			const auto bridge = way.tags.get("bridge");
-			if (bridge.empty() || bridge == "no")
+			if (way.tags.get("indoor") == "yes" ||
+					way.tags.get("aeroway") == "jet_bridge" ||
+					way.tags.get("bridge").empty() || way.tags.get("bridge") == "no")
 				continue;
 			for (const auto &node : way.nodes)
 				bridge_nodes.insert(point_key(node.x, node.z));
@@ -2745,6 +2859,162 @@ crate::CoordinateBitmap collect_road_surface_coords(
 		}
 	}
 	return bitmap;
+}
+
+crate::CoordinateBitmap collect_mapped_path_coords(
+		const std::vector<crate::osm_parser::ProcessedElement> &elements,
+		const crate::world_editor::WorldEditor &editor, const ::XZBBox &xzbbox,
+		double scale, WaterDetail detail)
+{
+	const bool roads_widen = std::any_of(
+			elements.begin(), elements.end(), [&](const ProcessedElement &element) {
+				if (!element.is_way())
+					return false;
+				const auto &way = element.as_way();
+				const auto type = surface_highway_type(way);
+				return type && road_width::wall_half(*type, way.tags, scale) <
+									   highway_block_range(*type, way.tags, scale);
+			});
+	if (!roads_widen)
+		return CoordinateBitmap::new_empty();
+
+	std::vector<ProcessedElement> path_elements;
+	path_elements.reserve(elements.size() / 4);
+	for (const auto &element : elements) {
+		if (!element.is_way())
+			continue;
+		const auto &way = element.as_way();
+		const auto type = surface_highway_type(way);
+		if (type && !is_carriageway(*type))
+			path_elements.push_back(element);
+	}
+	return path_elements.empty() ? CoordinateBitmap::new_empty()
+								 : collect_road_surface_coords(
+										   path_elements, editor, xzbbox, scale, detail);
+}
+
+crate::CoordinateBitmap collect_garden_streets(
+		const std::vector<crate::osm_parser::ProcessedElement> &elements,
+		const crate::world_editor::WorldEditor &editor, const ::XZBBox &xzbbox,
+		double scale, WaterDetail detail, const FloodFillCache &flood_fill_cache)
+{
+	crate::CoordinateBitmap streets(xzbbox);
+	const auto point_key = [](int x, int z) {
+		return (std::uint64_t(static_cast<std::uint32_t>(x)) << 32) |
+			   static_cast<std::uint32_t>(z);
+	};
+	std::unordered_set<std::uint64_t> bridge_nodes;
+	if (water_detail::drowns_crossing(detail, scale, {})) {
+		for (const auto &element : elements) {
+			if (!element.is_way())
+				continue;
+			const auto &way = element.as_way();
+			const auto bridge = way.tags.get("bridge");
+			if (bridge.empty() || bridge == "no" || way.tags.get("indoor") == "yes" ||
+					way.tags.get("aeroway") == "jet_bridge")
+				continue;
+			for (const auto &node : way.nodes)
+				bridge_nodes.insert(point_key(node.x, node.z));
+		}
+	}
+	for (const auto &element : elements) {
+		if (!element.is_way())
+			continue;
+		const auto &way = element.as_way();
+		const auto type = surface_highway_type(way);
+		if (type && way.tags.get("service") != "driveway" &&
+				(type == "pedestrian" || is_carriageway(*type)) &&
+				tunnel_renders_at_surface(way, &editor, scale)) {
+			const bool carriageway = is_carriageway(*type);
+			const int half = highway_block_range(*type, way.tags, scale);
+			const int lane_half = road_width::road_halves(*type, way.tags, scale).lanes;
+			const auto sides = road_width::kerb_sides(*type, way.tags, scale);
+			const bool bridge_way = way.tags.get("bridge") != "" &&
+									way.tags.get("bridge") != "no" &&
+									way.tags.get("indoor") != "yes" &&
+									way.tags.get("aeroway") != "jet_bridge";
+			const bool ring = way.nodes.size() > 2 &&
+							  way.nodes.front().x == way.nodes.back().x &&
+							  way.nodes.front().z == way.nodes.back().z;
+			const auto highway_tag = way.tags.get("highway");
+			const bool stop_ring =
+					ring && (highway_tag == "platform" || highway_tag == "bus_stop");
+			const bool square = bridge_way && !stop_ring && way.tags.get("area") != "yes";
+			const bool can_drown =
+					water_detail::drowns_crossing(detail, scale, way.tags) &&
+					std::none_of(
+							way.nodes.begin(), way.nodes.end(), [&](const auto &node) {
+								return bridge_nodes.contains(point_key(node.x, node.z));
+							});
+			std::vector<std::pair<int, int>> centres;
+			std::vector<std::optional<std::pair<float, float>>> directions;
+			for (std::size_t i = 1; i < way.nodes.size(); ++i) {
+				const auto &a = way.nodes[i - 1];
+				const auto &b = way.nodes[i];
+				const float vx = static_cast<float>(b.x - a.x);
+				const float vz = static_cast<float>(b.z - a.z);
+				const float length = std::hypot(vx, vz);
+				const auto direction =
+						length > 0.0f ? std::optional<std::pair<float, float>>(
+												std::make_pair(vx / length, vz / length))
+									  : std::nullopt;
+				for (const auto &point :
+						crate::bresenham::bresenham_line(a.x, 0, a.z, b.x, 0, b.z)) {
+					centres.emplace_back(std::get<0>(point), std::get<2>(point));
+					directions.push_back(direction);
+				}
+			}
+			std::vector<bool> drowned(centres.size(), false);
+			if (can_drown)
+				drowned = water_detail::drowned_points(centres, half, [&](int x, int z) {
+					return editor.is_lc_water(x, z) &&
+						   editor.carved_bed(x, z).has_value();
+				});
+			for (std::size_t index = 0; index < centres.size(); ++index) {
+				const auto &[x, z] = centres[index];
+				const bool skip_water = index < drowned.size() && drowned[index];
+				const auto direction =
+						index < directions.size() ? directions[index] : std::nullopt;
+				for (int dx = -half; dx <= half; ++dx)
+					for (int dz = -half; dz <= half; ++dz) {
+						if (!square) {
+							int side_half = std::max(sides.first, sides.second);
+							if (direction && sides.first != sides.second) {
+								const float right =
+										dx * -direction->second + dz * direction->first;
+								if (right > 0.01f)
+									side_half = sides.second;
+								else if (right < -0.01f)
+									side_half = sides.first;
+							}
+							if (dx * dx + dz * dz > side_half * side_half + side_half)
+								continue;
+						}
+						if (carriageway &&
+								(square ? (std::abs(dx) > lane_half ||
+												  std::abs(dz) > lane_half)
+										: dx * dx + dz * dz > lane_half * lane_half +
+																	  lane_half))
+							continue;
+						const int sx = x + dx, sz = z + dz;
+						if (skip_water && editor.is_lc_water(sx, sz) &&
+								editor.carved_bed(sx, sz).has_value())
+							continue;
+						streets.set(sx, sz);
+					}
+			}
+		}
+		const auto amenity = way.tags.get("amenity");
+		const auto parking = way.tags.get("parking");
+		if (amenity == "parking" && !way.tags.contains("building") &&
+				parking != "multi-storey" && parking != "underground" &&
+				parking != "rooftop") {
+			const auto fill = flood_fill_cache.get_or_compute(way, std::nullopt);
+			for (const auto &[x, z] : *fill)
+				streets.set(x, z);
+		}
+	}
+	return streets;
 }
 
 crate::CoordinateBitmap collect_roads_at_grade(
@@ -2886,6 +3156,41 @@ crate::CoordinateBitmap collect_roads_at_grade(
 					}
 					roads.set(sx, sz);
 				});
+			}
+		}
+	}
+	// A bridge's own way is not part of the at-grade road pass. Clear the
+	// footprint of an actual deck after stamping the ground roads beneath it,
+	// matching Rust's final `deck` pass: channels remain open under the bridge,
+	// while the deck surface itself is handled by bridge generation.
+	for (const auto &element : elements) {
+		if (!element.is_way())
+			continue;
+		const auto &way = element.as_way();
+		if (!bridges::is_bridge_way(way) || way.tags.get("area") == "yes")
+			continue;
+		if (renders_as_highway_tunnel(way))
+			continue;
+		const auto highway = surface_highway_type(way);
+		if (!highway)
+			continue;
+		const auto type = way.tags.get("highway");
+		const bool closed_ring = way.nodes.size() > 2 &&
+								 way.nodes.front().x == way.nodes.back().x &&
+								 way.nodes.front().z == way.nodes.back().z;
+		if (closed_ring && (type == "platform" || type == "bus_stop"))
+			continue;
+		const int half = highway_block_range(*highway, way.tags, scale);
+		for (std::size_t i = 1; i < way.nodes.size(); ++i) {
+			const auto &a = way.nodes[i - 1];
+			const auto &b = way.nodes[i];
+			for (const auto &point :
+					crate::bresenham::bresenham_line(a.x, 0, a.z, b.x, 0, b.z)) {
+				const int x = std::get<0>(point);
+				const int z = std::get<2>(point);
+				for (int dx = -half; dx <= half; ++dx)
+					for (int dz = -half; dz <= half; ++dz)
+						roads.clear(x + dx, z + dz);
 			}
 		}
 	}

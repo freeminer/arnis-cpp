@@ -31,7 +31,8 @@ namespace leisure
 static void generate_leisure_area(WorldEditor &editor, const ProcessedWay &element,
 		const Args &args, FloodFillCache const &flood_fill_cache,
 		BuildingFootprintBitmap const &building_footprints,
-		const bridges::BridgeSurfaceMap &bridge_surface, const Holes *holes)
+		const bridges::BridgeSurfaceMap &bridge_surface, const RoadMaskBitmap &road_mask,
+		const Holes *holes)
 {
 	auto leisure_it = element.tags.find(std::string("leisure"));
 	if (leisure_it != element.tags.end()) {
@@ -103,13 +104,18 @@ static void generate_leisure_area(WorldEditor &editor, const ProcessedWay &eleme
 				for (const std::tuple<int, int, int> &t : bresenham_points) {
 					int bx = std::get<0>(t);
 					int bz = std::get<2>(t);
+					// On a mapped road or path only grass is replaceable; other edges
+					// can use the normal paved-surface whitelist.
 					if (edge_in_hole(holes, bx, bz))
 						continue;
+					static const std::vector<Block> road_edge_over{GRASS_BLOCK};
+					static const std::vector<Block> normal_edge_over{GRASS_BLOCK,
+							STONE_BRICKS, SMOOTH_STONE, LIGHT_GRAY_CONCRETE, COBBLESTONE,
+							GRAY_CONCRETE};
+					const auto &edge_over = road_mask.contains(bx, bz) ? road_edge_over
+																	   : normal_edge_over;
 					editor.set_block(block_type, bx, 0, bz,
-							std::optional<std::vector<Block>>({GRASS_BLOCK, STONE_BRICKS,
-									SMOOTH_STONE, LIGHT_GRAY_CONCRETE, COBBLESTONE,
-									GRAY_CONCRETE}),
-							std::nullopt);
+							std::optional<std::vector<Block>>(edge_over), std::nullopt);
 				}
 
 				current_leisure.push_back(std::make_pair(node.x, node.z));
@@ -153,6 +159,14 @@ static void generate_leisure_area(WorldEditor &editor, const ProcessedWay &eleme
 						editor.check_for_block(x, 0, z,
 								std::optional<std::vector<Block>>({GRASS_BLOCK})) &&
 						!editor.surface_is_sealed(x, z) && !editor.is_lc_water(x, z)) {
+					const bool has_cover =
+							editor.ground && editor.ground->has_land_cover();
+					const auto cover = has_cover ? editor.cover_class(x, z) : 0;
+					if (editor.in_bounds(x, z) &&
+							(!has_cover || cover == land_cover::LC_GRASSLAND ||
+									cover == land_cover::LC_BUILT_UP ||
+									cover == land_cover::LC_CROPLAND))
+						editor.mark_ground(GroundMark::Lawn, x, z);
 
 					int random_choice = static_cast<int>(rng.uniform(1000));
 
@@ -204,16 +218,16 @@ static void generate_leisure_area(WorldEditor &editor, const ProcessedWay &eleme
 void generate_leisure(WorldEditor &editor, const ProcessedWay &element, const Args &args,
 		FloodFillCache const &flood_fill_cache,
 		BuildingFootprintBitmap const &building_footprints,
-		const bridges::BridgeSurfaceMap &bridge_surface)
+		const bridges::BridgeSurfaceMap &bridge_surface, const RoadMaskBitmap &road_mask)
 {
 	generate_leisure_area(editor, element, args, flood_fill_cache, building_footprints,
-			bridge_surface, nullptr);
+			bridge_surface, road_mask, nullptr);
 }
 
 void generate_leisure_from_relation(WorldEditor &editor, const ProcessedRelation &rel,
 		const Args &args, FloodFillCache const &flood_fill_cache,
 		BuildingFootprintBitmap const &building_footprints,
-		const bridges::BridgeSurfaceMap &bridge_surface)
+		const bridges::BridgeSurfaceMap &bridge_surface, const RoadMaskBitmap &road_mask)
 {
 	auto leisure_it = rel.tags.find(std::string("leisure"));
 	if (leisure_it != rel.tags.end() &&
@@ -236,7 +250,8 @@ void generate_leisure_from_relation(WorldEditor &editor, const ProcessedRelation
 			way_with_rel_tags.nodes = member.way->nodes;
 			way_with_rel_tags.tags = rel.tags;
 			generate_leisure_area(editor, way_with_rel_tags, args, flood_fill_cache,
-					building_footprints, bridge_surface, holes ? &*holes : nullptr);
+					building_footprints, bridge_surface, road_mask,
+					holes ? &*holes : nullptr);
 		}
 	}
 }

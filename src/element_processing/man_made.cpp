@@ -214,7 +214,7 @@ void place_cross(
 	const int arm_y = base + (height * 2 + 2) / 3;
 	const int half = std::max(1, height / 5);
 	auto put = [&](int x, int y, int z) {
-		if (connected_blocks::is_connectable(block))
+		if (connected_blocks::is_connectable(editor, block))
 			connected_blocks::place_connected(editor, block, x, y, z);
 		else
 			editor.set_block_absolute(block, x, y, z);

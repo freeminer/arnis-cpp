@@ -1,5 +1,6 @@
 #include "wikidata_index.h"
 #include "../../assets_root.h"
+#include "../../landmarks.h"
 #include <fstream>
 #include <filesystem>
 #include <nlohmann/json.hpp>
@@ -74,6 +75,14 @@ static const std::unordered_map<std::string, WikidataEntry> &index_data()
 				}
 				m[id] = std::move(e);
 			}
+		}
+		// The Rust index removes hand-built landmarks after merging both JSON
+		// sources so they can never fall back to a remote mesh in another path.
+		for (auto it = m.begin(); it != m.end();) {
+			if (landmarks::has_landmark(it->first))
+				it = m.erase(it);
+			else
+				++it;
 		}
 		return m;
 	}();

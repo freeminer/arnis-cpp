@@ -7504,6 +7504,46 @@ std::optional<std::uint8_t> tower_facade_family(
 						 era == ArchEra::TraditionalPreWar;
 	return masonry ? FACADE_STONEWORK | FACADE_BRICKWORK : FACADE_CONCRETE;
 }
+
+bool outline_traces_walls(const tags_t &tags)
+{
+	for (const char *key : {"ref:bag", "ref:ruian:building", "ref:bygningsnr"})
+		if (tags.contains(key))
+			return true;
+	if (const auto ref = tags.get("source:geometry:ref"); !ref.empty()) {
+		const auto [first, last] = unicode_text::trim_whitespace(ref);
+		const auto value = std::string_view(ref).substr(first, last - first);
+		if (value.starts_with("Gbg/") || value.starts_with("Gba/"))
+			return true;
+	}
+	static constexpr std::string_view surveys[] = {"cadastr", "kadast", "katast",
+			"catast", "alkis", "lantm", "cuzk", "ruian", "hausumring", "picc"};
+	for (const auto &[key, raw] : tags) {
+		if (key != "source" && !key.starts_with("source:"))
+			continue;
+		std::string value = raw;
+		std::transform(value.begin(), value.end(), value.begin(),
+				[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+		if (std::any_of(std::begin(surveys), std::end(surveys),
+					[&](auto token) { return value.find(token) != std::string::npos; }))
+			return true;
+		std::string word;
+		for (std::size_t offset = 0; offset < value.size();) {
+			const auto [codepoint, length] = unicode_text::codepoint_at(value, offset);
+			if (unicode_text::is_alphanumeric(codepoint)) {
+				word.append(value, offset, length);
+			} else {
+				if (word == "bag" || word == "dkm")
+					return true;
+				word.clear();
+			}
+			offset += length;
+		}
+		if (word == "bag" || word == "dkm")
+			return true;
+	}
+	return false;
+}
 } // namespace
 
 bool is_underground_building(const tags_t &tags)
@@ -7522,6 +7562,347 @@ bool is_underground_building(const tags_t &tags)
 		return true;
 	return tags.contains("building:levels:underground") &&
 		   !tags.contains("building:levels");
+}
+
+NeighbourHeights tagged_neighbour_heights(
+		const std::vector<ProcessedElement> &elements, double scale)
+{
+	if (!std::isfinite(scale) || scale <= 0.0)
+		return {};
+	struct TaggedRing
+	{
+		const std::vector<ProcessedNode> *nodes;
+		std::optional<double> walls;
+	};
+	std::vector<TaggedRing> tagged;
+	std::vector<const ProcessedWay *> untagged;
+	const auto has_height = [](const tags_t &tags) {
+		if (parse_building_height_tag(tags))
+			return true;
+		const auto it = tags.find("building:levels");
+		if (it == tags.end())
+			return false;
+		const auto levels = strict_parse::f64(it->second);
+		return levels && std::isfinite(*levels) && *levels >= 1.0;
+	};
+	const auto building_tagged = [&](const tags_t &tags) {
+		return tags.contains("building") && !tags.contains("building:part") &&
+			   !is_underground_building(tags);
+	};
+	const auto landmark = [](const tags_t &tags) {
+		static const std::unordered_set<std::string> standout = {"church", "cathedral",
+				"chapel", "basilica", "mosque", "synagogue", "temple", "shrine", "tower",
+				"bell_tower", "campanile", "minaret", "water_tower"};
+		return standout.contains(tags.get("building")) ||
+			   tags.get("amenity") == "place_of_worship" || tags.contains("man_made") ||
+			   tags.contains("tower:type");
+	};
+	const auto lifted = [](const tags_t &tags) {
+		const auto min_height = parse_meter_tag(tags, "min_height");
+		const auto min_level = parse_meter_tag(tags, "building:min_level");
+		return (min_height && *min_height > 0.0) || (min_level && *min_level > 0.0);
+	};
+	const auto wall_height = [&](const std::vector<ProcessedNode> &nodes,
+									 const tags_t &tags) -> std::optional<double> {
+		if (lifted(tags))
+			return std::nullopt;
+		const auto height = parse_building_height_tag(tags);
+		if (!height) {
+			const auto levels_it = tags.find("building:levels");
+			if (levels_it == tags.end())
+				return std::nullopt;
+			const auto levels = strict_parse::f64(levels_it->second);
+			if (!levels || !std::isfinite(*levels) || *levels < 1.0)
+				return std::nullopt;
+			const auto type =
+					tags.contains("building") ? tags.get("building") : std::string("yes");
+			const auto accessory = type == "garage" || type == "garages" ||
+								   type == "carport" || type == "shed";
+			if (accessory && *levels <= 1.0)
+				return 3.0;
+			int cycle = floor_cycle_for(type, tags);
+			if (*levels > 7.0 && type == "yes" && cycle == 3 &&
+					!tags.contains("building:part"))
+				cycle = 4;
+			return *levels * cycle + 2.0;
+		}
+		const auto shape_text = read_roof_shape(tags);
+		if (!shape_text.empty() && parse_roof_type(shape_text) == RoofType::Flat)
+			return height;
+		if (const auto rise = parse_meter_tag(tags, "roof:height");
+				rise && std::isfinite(*rise) && *rise > 0.0)
+			return std::max(*height - *rise, std::min(*height, 3.0));
+		if (nodes.size() < 4 || nodes.front().id != nodes.back().id)
+			return std::nullopt;
+		double twice_area = 0.0;
+		double diameter = 1.0;
+		for (std::size_t i = 0; i + 1 < nodes.size(); ++i) {
+			twice_area += double(nodes[i].x) * nodes[i + 1].z -
+						  double(nodes[i + 1].x) * nodes[i].z;
+			for (std::size_t j = i + 1; j < nodes.size(); ++j)
+				diameter = std::max(diameter, std::hypot(double(nodes[i].x) - nodes[j].x,
+													  double(nodes[i].z) - nodes[j].z));
+		}
+		const double short_half_m = std::abs(twice_area) / 2.0 / diameter / 2.0 / scale;
+		const double rise = std::min({short_half_m * .85, 9.0, *height * .375});
+		return *height - rise;
+	};
+	for (const auto &element : elements) {
+		if (element.is_way()) {
+			const auto &way = element.as_way();
+			if (!building_tagged(way.tags))
+				continue;
+			if (has_height(way.tags)) {
+				auto walls = landmark(way.tags) ? std::nullopt
+												: wall_height(way.nodes, way.tags);
+				tagged.push_back({&way.nodes, walls});
+			} else {
+				const auto type = way.tags.get("building");
+				static const std::unordered_set<std::string> may_rise = {"yes", "house",
+						"detached", "terrace", "semidetached_house", "residential",
+						"apartments", "commercial", "office", "hotel"};
+				const auto condition = building_condition_from_tags(way.tags);
+				if (may_rise.contains(type) &&
+						condition != BuildingCondition::Construction &&
+						condition != BuildingCondition::Ruined && !lifted(way.tags))
+					untagged.push_back(&way);
+			}
+		} else if (element.is_relation()) {
+			const auto &relation = element.as_relation();
+			if (!building_tagged(relation.tags) || !has_height(relation.tags) ||
+					landmark(relation.tags))
+				continue;
+			for (const auto &member : relation.members)
+				if (member.role == ProcessedMemberRole::Outer && member.way)
+					tagged.push_back({&member.way->nodes,
+							wall_height(member.way->nodes, relation.tags)});
+		}
+	}
+	std::vector<std::pair<std::uint64_t, std::uint32_t>> index;
+	for (std::size_t i = 0; i < tagged.size(); ++i) {
+		if (!tagged[i].walls)
+			continue;
+		std::vector<std::uint64_t> ids;
+		ids.reserve(tagged[i].nodes->size());
+		for (const auto &node : *tagged[i].nodes)
+			ids.push_back(node.id);
+		std::sort(ids.begin(), ids.end());
+		ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+		for (const auto id : ids)
+			index.emplace_back(id, static_cast<std::uint32_t>(i));
+	}
+	std::sort(index.begin(), index.end());
+	NeighbourHeights out;
+	std::vector<std::uint32_t> shared;
+	for (const auto *way : untagged) {
+		shared.clear();
+		std::vector<std::uint64_t> ids;
+		ids.reserve(way->nodes.size());
+		for (const auto &node : way->nodes)
+			ids.push_back(node.id);
+		std::sort(ids.begin(), ids.end());
+		ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+		for (const auto id : ids) {
+			auto it = std::lower_bound(index.begin(), index.end(),
+					std::pair<std::uint64_t, std::uint32_t>{id, 0});
+			for (; it != index.end() && it->first == id; ++it)
+				shared.push_back(it->second);
+		}
+		if (shared.size() < 2)
+			continue;
+		std::sort(shared.begin(), shared.end());
+		std::vector<double> heights;
+		for (std::size_t first = 0; first < shared.size();) {
+			std::size_t last = first + 1;
+			while (last < shared.size() && shared[last] == shared[first])
+				++last;
+			if (last - first >= 2 && tagged[shared[first]].walls)
+				heights.push_back(*tagged[shared[first]].walls);
+			first = last;
+		}
+		if (!heights.empty())
+			out.emplace(way->id, std::move(heights));
+	}
+	return out;
+}
+
+InsetPlan plan_attached_steps(const std::vector<ProcessedElement> &elements,
+		const FloodFillCache &cache, const CoordinateBitmap &footprints, double scale)
+{
+	InsetPlan plan;
+	if (scale < building_inset::MIN_INSET_SCALE)
+		return plan;
+	std::vector<const ProcessedWay *> ways;
+	for (const auto &element : elements)
+		if (element.is_way()) {
+			const auto &way = element.as_way();
+			if (way.tags.contains("building") && way.nodes.size() >= 4 &&
+					way.nodes.front().id == way.nodes.back().id)
+				ways.push_back(&way);
+		}
+	using EdgeAtWay = std::pair<std::size_t, std::size_t>;
+	using WallRun = std::pair<EdgeAtWay, EdgeAtWay>;
+	std::vector<std::pair<std::uint64_t, std::uint32_t>> index;
+	for (std::size_t i = 0; i < ways.size(); ++i) {
+		const std::size_t n = ways[i]->nodes.size() - 1;
+		for (std::size_t k = 0; k < n; ++k)
+			index.emplace_back(ways[i]->nodes[k].id, static_cast<std::uint32_t>(i));
+	}
+	std::sort(index.begin(), index.end());
+	index.erase(std::unique(index.begin(), index.end()), index.end());
+	std::vector<WallRun> runs;
+	constexpr double in_line = -0.94;
+	const auto edges_at = [&](const ProcessedWay &way, std::uint64_t node_id) {
+		std::vector<std::pair<std::size_t, std::pair<double, double>>> out;
+		const std::size_t n = way.nodes.size() - 1;
+		for (std::size_t k = 0; k < n; ++k) {
+			if (way.nodes[k].id != node_id)
+				continue;
+			const auto &here = way.nodes[k];
+			const std::array<std::pair<std::size_t, std::size_t>, 2> adjacent{
+					{{k, k + 1}, {(k + n - 1) % n, (k + n - 1) % n}}};
+			for (const auto &[edge, other_index] : adjacent) {
+				const auto &other = way.nodes[other_index];
+				const double dx = double(other.x) - here.x;
+				const double dz = double(other.z) - here.z;
+				const double length = std::hypot(dx, dz);
+				if (length > 0.0)
+					out.push_back({edge, {dx / length, dz / length}});
+			}
+		}
+		return out;
+	};
+	const auto party_edge = [](const ProcessedWay &way, std::size_t edge,
+									const std::vector<std::uint64_t> &other_ids) {
+		const auto contains = [&](std::uint64_t id) {
+			return std::binary_search(other_ids.begin(), other_ids.end(), id);
+		};
+		return contains(way.nodes[edge].id) && contains(way.nodes[edge + 1].id);
+	};
+	std::unordered_map<std::uint32_t, std::vector<std::uint64_t>> node_ids;
+	for (std::size_t begin = 0; begin < index.size();) {
+		std::size_t end = begin + 1;
+		while (end < index.size() && index[end].first == index[begin].first)
+			++end;
+		if (end - begin >= 2) {
+			for (std::size_t a = begin; a < end; ++a) {
+				const auto way_index = index[a].second;
+				if (node_ids.contains(way_index))
+					continue;
+				auto &ids = node_ids[way_index];
+				for (const auto &node : ways[way_index]->nodes)
+					ids.push_back(node.id);
+				std::sort(ids.begin(), ids.end());
+				ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+			}
+			for (std::size_t a = begin; a < end; ++a) {
+				const auto wa = index[a].second;
+				for (std::size_t b = a + 1; b < end; ++b) {
+					const auto wb = index[b].second;
+					const auto &ring_a = *ways[wa];
+					const auto &ring_b = *ways[wb];
+					const auto &ids_a = node_ids.at(wa);
+					const auto &ids_b = node_ids.at(wb);
+					const auto edges_a = edges_at(ring_a, index[begin].first);
+					const auto edges_b = edges_at(ring_b, index[begin].first);
+					for (const auto &[ea, da] : edges_a) {
+						if (party_edge(ring_a, ea, ids_b))
+							continue;
+						for (const auto &[eb, db] : edges_b) {
+							if (!party_edge(ring_b, eb, ids_a) &&
+									da.first * db.first + da.second * db.second < in_line)
+								runs.push_back({{wa, ea}, {wb, eb}});
+						}
+					}
+				}
+			}
+		}
+		begin = end;
+	}
+	if (runs.empty())
+		return plan;
+	std::vector<std::size_t> members;
+	for (const auto &run : runs) {
+		members.push_back(run.first.first);
+		members.push_back(run.second.first);
+	}
+	std::sort(members.begin(), members.end());
+	members.erase(std::unique(members.begin(), members.end()), members.end());
+	const auto slot = [&](std::size_t way) {
+		return static_cast<std::size_t>(
+				std::lower_bound(members.begin(), members.end(), way) - members.begin());
+	};
+	const auto may_step = [&](const ProcessedWay &way) {
+		if (way.tags.contains("building:part") || is_underground_building(way.tags))
+			return false;
+		const auto type = way.tags.get("building");
+		if (type == "garage" || type == "garages" || type == "carport" || type == "shed")
+			return false;
+		for (const char *key : {"min_height", "building:min_level"})
+			if (const auto value = parse_meter_tag(way.tags, key); value && *value > 0.0)
+				return false;
+		const double angle = dominant_building_axis_angle(way.nodes);
+		if (std::abs(std::tan(angle)) * 6.0 > 1.0 || outline_traces_walls(way.tags) ||
+				mapillary::facades::has_building(way.id))
+			return false;
+		const auto shape = way.tags.get("roof:shape");
+		if (!shape.empty()) {
+			const auto roof = parse_roof_type(shape);
+			if (roof != RoofType::Mansard && roof != RoofType::Gabled &&
+					roof != RoofType::Gambrel && roof != RoofType::HalfHipped &&
+					roof != RoofType::Round && roof != RoofType::Hipped)
+				return false;
+		}
+		return true;
+	};
+	std::vector<FloodFillResult> fills(members.size());
+	std::vector<std::vector<bool>> off(members.size());
+	for (std::size_t m = 0; m < members.size(); ++m) {
+		const auto *way = ways[members[m]];
+		off[m].assign(way->nodes.size() - 1, false);
+		if (may_step(*way)) {
+			auto fill = cache.transient_fill(way->id);
+			if (fill && !fill->empty())
+				fills[m] = std::move(fill);
+		}
+	}
+	const auto decide = [&](std::size_t m) -> std::optional<std::vector<bool>> {
+		if (!fills[m])
+			return std::nullopt;
+		return building_inset::step_plan(
+				ways[members[m]]->nodes, *fills[m], footprints, off[m]);
+	};
+	std::vector<std::optional<std::vector<bool>>> steps(members.size());
+	for (std::size_t m = 0; m < members.size(); ++m)
+		steps[m] = decide(m);
+	for (;;) {
+		std::vector<std::size_t> changed;
+		for (const auto &run : runs) {
+			const auto ma = slot(run.first.first), mb = slot(run.second.first);
+			const auto get_step = [&](std::size_t m, std::size_t edge) {
+				return steps[m] && edge < steps[m]->size() && (*steps[m])[edge];
+			};
+			const bool a = get_step(ma, run.first.second);
+			const bool b = get_step(mb, run.second.second);
+			if (a == b)
+				continue;
+			const auto m = a ? ma : mb;
+			const auto edge = a ? run.first.second : run.second.second;
+			if (edge < off[m].size() && !off[m][edge]) {
+				off[m][edge] = true;
+				changed.push_back(m);
+			}
+		}
+		if (changed.empty())
+			break;
+		std::sort(changed.begin(), changed.end());
+		changed.erase(std::unique(changed.begin(), changed.end()), changed.end());
+		for (const auto m : changed)
+			steps[m] = decide(m);
+	}
+	for (std::size_t m = 0; m < members.size(); ++m)
+		plan.emplace(ways[members[m]]->id, std::move(steps[m]));
+	return plan;
 }
 
 std::optional<double> mapped_top_m(
@@ -7707,7 +8088,8 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 		const std::unordered_map<std::uint64_t, std::vector<std::uint64_t>>
 				*group_members,
 		const interior_uses::InteriorUseIndex *interior_index,
-		const railways::RailPassages *rail_passages)
+		const railways::RailPassages *rail_passages,
+		const NeighbourHeights *neighbour_heights, const InsetPlan *inset_plan)
 {
 	const auto packed_group_seed = style_seed.value_or(element.id);
 	const auto outline_year = packed_group_seed != element.id
@@ -8100,6 +8482,58 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 				calculate_building_height(element, building_type, min_level, scale_factor,
 						relation_levels, floor_cycle, cached_footprint_size, group_seed);
 	}
+	// Like Rust, let an untagged, full-size building rise partway toward the
+	// median wall height of tagged buildings sharing a wall with it. This is
+	// computed from the complete element set before any tile is rendered.
+	const auto has_mapped_levels = [&]() {
+		const auto levels_it = element.tags.find("building:levels");
+		if (levels_it == element.tags.end())
+			return false;
+		const auto levels = strict_parse::f64(levels_it->second);
+		return levels && std::isfinite(*levels) && *levels >= 1.0;
+	};
+	if (neighbour_heights && !relation_levels && min_level == 0 &&
+			min_level_offset == 0 && !parse_building_height_tag(element.tags) &&
+			!has_mapped_levels() &&
+			cached_footprint_size >= 40.0 * scale_factor * scale_factor &&
+			building_condition_from_tags(element.tags) !=
+					BuildingCondition::Construction &&
+			building_condition_from_tags(element.tags) != BuildingCondition::Ruined &&
+			!is_underground_building(element.tags)) {
+		static const std::unordered_set<std::string> eligible = {"yes", "house",
+				"detached", "terrace", "semidetached_house", "residential", "apartments",
+				"commercial", "office", "hotel"};
+		if (eligible.contains(building_type)) {
+			const auto found = neighbour_heights->find(element.id);
+			const auto inferred = infer_building_height(building_type, element.tags,
+					cached_footprint_size, scale_factor, group_seed);
+			if (found != neighbour_heights->end() && !inferred.hall &&
+					!found->second.empty()) {
+				std::vector<double> near;
+				near.reserve(found->second.size());
+				const double own_m = building_height / scale_factor;
+				for (const double h : found->second)
+					if (h <= 2.0 * own_m)
+						near.push_back(h);
+				if (!near.empty()) {
+					std::sort(near.begin(), near.end());
+					const auto n = near.size();
+					const double median =
+							n % 2 ? near[n / 2] : (near[n / 2 - 1] + near[n / 2]) / 2.0;
+					const double cycle = std::max(1, floor_cycle);
+					const double own_storeys =
+							std::max(1.0, std::round((own_m - 2.0) / cycle));
+					const double risen_storeys =
+							std::min({std::round(((own_m + median) / 2.0 - 2.0) / cycle),
+									own_storeys + 2.0, 7.0});
+					const int risen_height = static_cast<int>(
+							(risen_storeys * cycle + 2.0) * scale_factor);
+					if (risen_height > building_height)
+						building_height = risen_height;
+				}
+			}
+		}
+	}
 	const auto &rail = rail_passages ? *rail_passages : railways::RailPassages::none();
 	const auto rail_through = rail.through(cached_floor_area);
 	const int passage_height = rail_through == railways::RailThrough::None
@@ -8110,10 +8544,96 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 			(rail_hall_type(building_type) ||
 					building_height <= 2 * floor_cycle + GROUND_FLOOR_BONUS);
 	const int style_building_height = building_height;
+	const double storeys =
+			style_building_height / static_cast<double>(std::max(1, floor_cycle));
 	// Rust classifies from the tagged/inferred full height, then applies
 	// construction/ruin reductions to the realized shell.
 	category = building_category(element, is_tall_building, style_building_height,
 			scale_factor, category_seed, building_region_at(*editor));
+	// Rust's ground pass marks dwelling and tall footprints before deriving gardens.
+	// Record them on the shared coarse grid so every subsequent tile ground pass sees
+	// the same neighborhood, including footprints placed by another tile worker.
+	if (storeys >= 4.5) {
+		for (const auto &[x, z] : cached_floor_area)
+			editor->mark_ground(GroundMark::Tall, x, z);
+	}
+	const double footprint_m2 = cached_footprint_size / (scale_factor * scale_factor);
+	const auto use_tag = element.tags.get("building");
+	const auto part_tag = element.tags.get("building:part");
+	const std::string_view mapped_type =
+			element.tags.contains("building")
+					? std::string_view(use_tag)
+					: (element.tags.contains("building:part") ? std::string_view(part_tag)
+															  : std::string_view("yes"));
+	const bool mapped_home_type = mapped_type == "house" || mapped_type == "detached" ||
+								  mapped_type == "semidetached_house" ||
+								  mapped_type == "terrace" || mapped_type == "bungalow" ||
+								  mapped_type == "villa" || mapped_type == "cabin" ||
+								  mapped_type == "hut" || mapped_type == "residential" ||
+								  mapped_type == "apartments" ||
+								  mapped_type == "dormitory";
+	const bool typed_home = category == BuildingCategory::House ||
+							category == BuildingCategory::Residential ||
+							(category == BuildingCategory::Farm && use_tag == "farm") ||
+							(category == BuildingCategory::Historic &&
+									(use_tag == "farm" || mapped_home_type));
+	const bool other_use =
+			element.tags.contains("shop") || element.tags.contains("office") ||
+			element.tags.contains("craft") || element.tags.contains("amenity") ||
+			element.tags.contains("leisure") || element.tags.contains("industrial") ||
+			element.tags.contains("railway") ||
+			(element.tags.contains("tourism") &&
+					element.tags.get("tourism") != "guest_house" &&
+					element.tags.get("tourism") != "chalet" &&
+					element.tags.get("tourism") != "apartment") ||
+			(element.tags.contains("building:use") &&
+					element.tags.get("building:use") != "residential" &&
+					element.tags.get("building:use") != "apartments" &&
+					element.tags.get("building:use") != "house");
+	static constexpr std::array<std::string_view, 31> not_homes = {"train_station",
+			"transportation", "service", "sports_hall", "sports_centre", "stadium",
+			"grandstand", "pavilion", "riding_hall", "toilets", "parking", "power",
+			"substation", "fire_station", "police", "military", "boathouse", "houseboat",
+			"gatehouse", "roof", "container", "construction", "bridge", "water_tower",
+			"silo", "storage_tank", "museum", "townhall", "library", "community_centre",
+			"monastery"};
+	const bool on_residential_land =
+			editor->garden_land &&
+			std::any_of(cached_floor_area.begin(), cached_floor_area.end(),
+					[&](const auto &p) {
+						return editor->garden_land->residential.contains(
+								p.first, p.second);
+					});
+	const bool overture_home =
+			mapped_home_type ||
+			(mapped_type == "yes" && footprint_m2 <= 250.0 && on_residential_land);
+	const bool default_home =
+			category == BuildingCategory::Default &&
+			std::find(not_homes.begin(), not_homes.end(), mapped_type) ==
+					not_homes.end() &&
+			(footprint_m2 <= 250.0 || element.tags.contains("building:use") ||
+					on_residential_land);
+	bool home = !other_use &&
+				(typed_home || (category == BuildingCategory::Default && default_home));
+	if (!element.tags.contains("building") && element.tags.contains("building:part"))
+		home = !other_use && (housing_group || mapped_home_type);
+	if (element.tags.get("source") == "overture_maps")
+		home = !other_use && overture_home;
+	if (min_level_offset == 0 && home && storeys < 4.5 && footprint_m2 <= 800.0) {
+		const auto dwelling_type = element.tags.get("building");
+		const bool house = dwelling_type == "house" || dwelling_type == "detached" ||
+						   dwelling_type == "semidetached_house" ||
+						   dwelling_type == "terrace" || dwelling_type == "bungalow" ||
+						   dwelling_type == "farm" ||
+						   element.tags.get("building:use") == "residential" ||
+						   element.tags.get("building:use") == "apartments" ||
+						   element.tags.get("building:use") == "house";
+		for (const auto &[x, z] : cached_floor_area) {
+			editor->mark_ground(GroundMark::Dwelling, x, z);
+			if (house)
+				editor->mark_ground(GroundMark::House, x, z);
+		}
+	}
 	const auto start_year = osm_parser::building_start_year(element.tags).has_value()
 									? osm_parser::building_start_year(element.tags)
 									: outline_year;
@@ -8886,52 +9406,29 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 								resolved_style_roof == RoofType::Hipped;
 	const double outline_angle = dominant_building_axis_angle(element.nodes);
 	const bool outline_turned = std::abs(std::tan(outline_angle)) * 6.0 > 1.0;
-	const auto outline_source_traces_walls = [&]() {
-		if (element.tags.contains("ref:bag") ||
-				element.tags.contains("ref:ruian:building") ||
-				element.tags.contains("ref:bygningsnr"))
-			return true;
-		if (const auto it = element.tags.find("source:geometry:ref");
-				it != element.tags.end() &&
-				(it->second.starts_with("Gbg/") || it->second.starts_with("Gba/")))
-			return true;
-		static constexpr std::array<std::string_view, 10> surveys{"cadastr", "kadast",
-				"katast", "catast", "alkis", "lantm", "cuzk", "ruian", "hausumring",
-				"picc"};
-		for (const auto &[key, raw] : element.tags) {
-			if (key != "source" && !key.starts_with("source:"))
-				continue;
-			std::string value = raw;
-			std::transform(value.begin(), value.end(), value.begin(),
-					[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-			if (std::any_of(surveys.begin(), surveys.end(), [&](std::string_view token) {
-					return value.find(token) != std::string::npos;
-				}))
-				return true;
-			std::string word;
-			for (const unsigned char c : value) {
-				if (std::isalnum(c)) {
-					word.push_back(static_cast<char>(c));
-				} else {
-					if (word == "bag" || word == "dkm")
-						return true;
-					word.clear();
-				}
-			}
-			if (word == "bag" || word == "dkm")
-				return true;
-		}
-		return false;
-	};
 	if (args.roof && roof_has_eaves && sloped_roof &&
 			condition != BuildingCondition::Construction &&
 			condition != BuildingCondition::Ruined && !outline_turned &&
 			min_level_offset == 0 && args.scale >= building_inset::MIN_INSET_SCALE &&
-			!element.tags.contains("building:part") && !outline_source_traces_walls() &&
+			!element.tags.contains("building:part") &&
+			!outline_traces_walls(element.tags) &&
 			!mapillary::facades::has_building(element.id)) {
 		static const CoordinateBitmap empty_footprints;
-		auto inset = building_inset::inset_outline(element.nodes, cached_floor_area,
-				building_footprints ? *building_footprints : empty_footprints);
+		std::optional<building_inset::OutlineInset> inset;
+		if (inset_plan) {
+			if (const auto planned = inset_plan->find(element.id);
+					planned != inset_plan->end()) {
+				if (planned->second)
+					inset = building_inset::inset_planned(
+							element.nodes, cached_floor_area, *planned->second);
+			} else {
+				inset = building_inset::inset_outline(element.nodes, cached_floor_area,
+						building_footprints ? *building_footprints : empty_footprints);
+			}
+		} else {
+			inset = building_inset::inset_outline(element.nodes, cached_floor_area,
+					building_footprints ? *building_footprints : empty_footprints);
+		}
 		if (inset) {
 			eave_strip = std::move(inset->strip);
 			element.nodes = std::move(inset->nodes);

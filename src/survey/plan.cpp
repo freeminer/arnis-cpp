@@ -70,7 +70,7 @@ std::pair<std::vector<source::Tile>, std::uint32_t> lacking(
 										mb, std::numeric_limits<std::uint32_t>::max()))};
 }
 
-std::uint64_t photo_bytes(const std::filesystem::path &root, const Plan &plan)
+std::uint64_t estimate_photo_bytes(const std::filesystem::path &root, const Plan &plan)
 {
 	double mb_per_km2 = 0.0;
 	switch (plan.sheet.source->photo.kind) {
@@ -127,11 +127,16 @@ void Plan::recount(const std::filesystem::path &root)
 
 std::uint32_t Plan::need_mb(const std::filesystem::path &root, Features features) const
 {
-	const auto photos = features.garden || features.trees ? photo_bytes(root, *this) : 0;
+	const auto photos = features.garden || features.trees ? photo_bytes(root) : 0;
 	const auto photo_mb = (photos + 999'999) / 1'000'000;
 	return static_cast<std::uint32_t>(
 			std::min<std::uint64_t>(static_cast<std::uint64_t>(download_mb) + photo_mb,
 					std::numeric_limits<std::uint32_t>::max()));
+}
+
+std::uint64_t Plan::photo_bytes(const std::filesystem::path &root) const
+{
+	return estimate_photo_bytes(root, *this);
 }
 
 std::filesystem::path cache_root()

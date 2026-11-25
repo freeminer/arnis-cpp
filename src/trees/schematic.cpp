@@ -570,9 +570,9 @@ bool place_schematic_tree(world_editor::WorldEditor &editor, const Schematic &s,
 	for (const auto &[cell, root] : trunk_bottom)
 		lowest = std::min(lowest, root.top);
 	auto root_blacklist = blacklist;
-	root_blacklist.insert(
-			root_blacklist.end(), {BLACK_CONCRETE, GRAY_CONCRETE_POWDER, CYAN_TERRACOTTA,
-										  GRAY_CONCRETE, LIGHT_GRAY_CONCRETE, DIRT_PATH});
+	root_blacklist.insert(root_blacklist.end(),
+			{BLACK_CONCRETE, GRAY_CONCRETE_POWDER, CYAN_TERRACOTTA, GRAY_CONCRETE,
+					LIGHT_GRAY_CONCRETE, DIRT_PATH, POLISHED_ANDESITE});
 	for (const auto &[cell, root] : trunk_bottom) {
 		const auto [wx, wz] = cell;
 		if (root.top > lowest + ROOT_BASE_VY || editor.is_lc_water(wx, wz))

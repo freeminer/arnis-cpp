@@ -597,7 +597,9 @@ BarrierStyle barrier_style(const tags_t &tags)
 		else if (fence_type == "glass")
 			set(block_definitions::GLASS, 1);
 	} else if (type == "wall" || type == "city_wall") {
-		set(block_definitions::STONE_BRICK_WALL, 3);
+		set(tags.get("fence_type") == "glass" ? block_definitions::GLASS
+											  : block_definitions::STONE_BRICK_WALL,
+				3);
 	} else if (type == "retaining_wall" || type == "guard_rail" || type == "handrail" ||
 			   type == "cable_barrier") {
 		set(block_definitions::STONE_BRICK_WALL, 1);
@@ -617,6 +619,8 @@ BarrierStyle barrier_style(const tags_t &tags)
 		style.material = block_definitions::STONE_BRICK_WALL;
 	else if (material == "wood")
 		style.material = block_definitions::OAK_FENCE;
+	else if (material == "glass")
+		style.material = block_definitions::GLASS;
 	return style;
 }
 

@@ -101,6 +101,8 @@ public:
 
 	/// Sets a coordinate.
 	void set(int32_t x, int32_t z);
+	/// Marks a collection of coordinates.
+	void set_points(const std::vector<std::pair<std::int32_t, std::int32_t>> &points);
 
 	/// Clears a coordinate, keeping the population count consistent.
 	void clear(int32_t x, int32_t z);
@@ -235,7 +237,6 @@ private:
 	bool retain_entries_{false};
 	std::optional<std::chrono::milliseconds> timeout_;
 	std::shared_ptr<CachedFill> find_cached_fill(uint64_t way_id) const;
-	FloodFillResult transient_fill(uint64_t way_id) const;
 
 	/// Determines if a way element needs flood fill based on its tags.
 	static bool way_needs_flood_fill(const ProcessedWay &way);
@@ -249,6 +250,10 @@ private:
 public:
 	/// Creates an empty cache.
 	FloodFillCache() = default;
+	CoordinateBitmap collect_water_areas(
+			const std::vector<ProcessedElement> &elements, const XZBBox &xzbbox) const;
+	CoordinateBitmap collect_kerb_blockers(
+			const std::vector<ProcessedElement> &elements, const XZBBox &xzbbox) const;
 	std::optional<SealedSurfaceBitmap> collect_sealed_surfaces(
 			const std::vector<ProcessedElement> &elements,
 			const RoadMaskBitmap &roads) const;
@@ -264,6 +269,8 @@ public:
 	/// Gets cached flood fill result for a way, or computes it if not cached.
 	std::shared_ptr<const std::vector<std::pair<int32_t, int32_t>>> get_cached(
 			uint64_t way_id) const;
+	/// Materializes a fill without retaining it in the cache when not already cached.
+	FloodFillResult transient_fill(uint64_t way_id) const;
 	bool contains(uint64_t way_id) const;
 	void release(uint64_t way_id) const;
 
@@ -287,6 +294,10 @@ public:
 
 	/// Collects all building footprint coordinates from the pre-computed cache.
 	BuildingFootprintBitmap collect_building_footprints(
+			const std::vector<ProcessedElement> &elements, const XZBBox &xzbbox) const;
+	/// Collects all footprints and, separately, footprints whose walls reach grade.
+	std::pair<BuildingFootprintBitmap, BuildingFootprintBitmap>
+	collect_building_and_wall_footprints(
 			const std::vector<ProcessedElement> &elements, const XZBBox &xzbbox) const;
 
 	/// Collects centroids of all buildings from the pre-computed cache.

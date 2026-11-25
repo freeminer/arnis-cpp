@@ -202,6 +202,7 @@ void clear_undergrowth_under_trunk(WorldEditor &editor, int x, int y, int z)
 std::optional<Habitat> habitat(std::uint8_t cover, biome::Climate climate,
 		double absolute_latitude, bool alpine, std::optional<ecoregion::Ecoregion> eco)
 {
+	climate = arnis::climate::for_plants(climate, eco);
 	using biome::Climate;
 	using ecoregion::EcoBiome;
 	using land_cover::LC_BARE;
@@ -623,6 +624,10 @@ void grow_patch(WorldEditor &editor, const Ground &ground, const ::XZBBox &bbox,
 		const auto variant = rng.uniform(1000);
 		if (x < min_x || x > max_x || z < min_z || z > max_z ||
 				!ground.inside_rotation_mask(x, z) || editor.surface_is_sealed(x, z))
+			continue;
+		if (editor.is_lawn(x, z) && selected.feature != PatchFeature::LilyPads &&
+				selected.feature != PatchFeature::SugarCane &&
+				selected.feature != PatchFeature::Mushrooms)
 			continue;
 		const auto current_habitat = point_habitat(x, z);
 		const auto cover = point_cover(x, z);

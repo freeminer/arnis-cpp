@@ -347,6 +347,8 @@ struct Args
 	double scale{1.0};
 	// Vertical-only relief multiplier; horizontal geometry keeps using `scale`.
 	double height_multiplier{1.0};
+	// Optional fixed origin for a persistent One World frame (latitude, longitude).
+	std::optional<std::pair<double, double>> origin;
 	// Moon and Mars use the same geographic projection but a body-specific
 	// terrain scale/palette. Latitude is supplied by library callers for Mars'
 	// polar caps when no geographic bbox is retained in Args.
@@ -474,6 +476,12 @@ struct Args
 	}
 	void apply_feature_needs()
 	{
+		// Overture only contributes building footprints, and Mapillary only
+		// supplies building facades. Match Rust's normalized options so callers
+		// using Args outside generate_world do not fetch data for disabled buildings.
+		overture = overture && buildings;
+		if (!buildings)
+			mapillary_facades = false;
 		if (caves || disasters)
 			fillground = true;
 		if (disasters)
@@ -784,6 +792,12 @@ struct Args
 			return "One World mode conflicts with the selected format, body, rotation, or Mapillary probe";
 		if (!one_world_enabled() && world_name)
 			return "--world-name only applies to --one-world.";
+		if (!one_world_enabled() && origin)
+			return "--origin only applies to --one-world.";
+		if (origin && (!std::isfinite(origin->first) || std::abs(origin->first) > 85.0 ||
+							  !std::isfinite(origin->second) ||
+							  std::abs(origin->second) > 180.0))
+			return "Invalid --origin: latitude must be within 85 degrees and longitude within 180 degrees.";
 		// Rust accepts standalone Web Mercator and warns that scale varies with
 		// latitude; the library validator must not turn that warning into a rejection.
 		if ((mapillary_facades == std::optional<bool>(true) || mapillary_probe) &&

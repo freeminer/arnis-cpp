@@ -587,27 +587,12 @@ void generate_amenities(crate::world_editor::WorldEditor &editor,
 				structures::fountain::place(editor, first_node->x, first_node->z, 0);
 			return;
 		}
-		std::vector<std::pair<int, int>> flood_area =
-				*flood_fill_cache.get_or_compute_element(element, args.timeout);
-		if (flood_area.empty())
-			return;
-		long long sx = 0;
-		long long sz = 0;
-		for (const auto &p : flood_area) {
-			sx += p.first;
-			sz += p.second;
-		}
-		const int cx0 = static_cast<int>(sx / static_cast<long long>(flood_area.size()));
-		const int cz0 = static_cast<int>(sz / static_cast<long long>(flood_area.size()));
-		const auto best = std::min_element(flood_area.begin(), flood_area.end(),
-				[cx0, cz0](const auto &a, const auto &b) {
-					const long long adx = static_cast<long long>(a.first - cx0);
-					const long long adz = static_cast<long long>(a.second - cz0);
-					const long long bdx = static_cast<long long>(b.first - cx0);
-					const long long bdz = static_cast<long long>(b.second - cz0);
-					return adx * adx + adz * adz < bdx * bdx + bdz * bdz;
-				});
-		structures::fountain::place(editor, best->first, best->second, flood_area.size());
+		const auto fill = *flood_fill_cache.get_or_compute_element(element, args.timeout);
+		std::vector<std::pair<int, int>> ring;
+		for (const auto &node : element.nodes())
+			ring.emplace_back(node.x, node.z);
+		const auto area = structures::fountain::with_ring(fill, ring);
+		structures::fountain::place_area(editor, element.tags(), area);
 		return;
 	}
 

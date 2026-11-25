@@ -7,6 +7,7 @@
 
 #include "../../../arnis_adapter.h"
 #include "../strict_parse.h"
+#include "statues.h"
 #include "signage.h"
 
 namespace arnis
@@ -37,6 +38,10 @@ void generate_tourisms(WorldEditor &editor, const ProcessedNode &element,
 		if (opt_level.has_value() && opt_level.value() < 0) {
 			return;
 		}
+	}
+	if (const auto form = statues::form(element.tags); form) {
+		statues::place(editor, element, *form);
+		return;
 	}
 
 	auto it_tourism = element.tags.find("tourism");

@@ -121,9 +121,10 @@ std::optional<std::pair<Block, Block>> ground_blocks(
 	case Kind::Pool:
 		return std::nullopt;
 	case Kind::Bare:
-		return std::make_optional(cover == land_cover::LC_BUILT_UP
-										  ? std::pair{STONE_BRICKS, STONE}
-										  : open_ground(x, z));
+		return std::make_optional(
+				cover == land_cover::LC_BUILT_UP
+						? std::pair{paving_block(STONE_BRICKS, x, z), STONE}
+						: open_ground(x, z));
 	case Kind::Building:
 		return std::pair{POLISHED_ANDESITE, STONE};
 	case Kind::Tree:

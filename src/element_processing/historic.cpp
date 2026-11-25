@@ -1,4 +1,5 @@
 #include "historic.h"
+#include "statues.h"
 #include "../deterministic_rng.h"
 #include "../strict_parse.h"
 #include "signage.h"
@@ -23,36 +24,6 @@ namespace historic
 
 namespace
 {
-std::optional<std::string> artwork_form(const tags_t &tags)
-{
-	if (tags.get("historic") == "housefigure" || tags.get("covered") == "yes" ||
-			tags.get("indoor") == "yes" || tags.get("location") == "indoor" ||
-			tags.get("support") == "wall_mounted" || tags.get("support") == "in_wall" ||
-			tags.get("support") == "roof" || tags.get("support") == "building")
-		return std::nullopt;
-	if (const auto level = tags.get("level"); !level.empty()) {
-		const auto end = level.find(';');
-		std::string_view level_value = std::string_view(level).substr(0, end);
-		while (!level_value.empty() &&
-				std::isspace(static_cast<unsigned char>(level_value.front())))
-			level_value.remove_prefix(1);
-		while (!level_value.empty() &&
-				std::isspace(static_cast<unsigned char>(level_value.back())))
-			level_value.remove_suffix(1);
-		const auto parsed = strict_parse::f64(level_value);
-		if (parsed && static_cast<float>(*parsed) != 0.0f)
-			return std::nullopt;
-	}
-	std::string form;
-	if (tags.get("tourism") == "artwork")
-		form = tags.get("artwork_type");
-	else if (tags.get("historic") == "memorial")
-		form = tags.get("memorial");
-	if (form == "statue" || form == "bust" || form == "sculpture")
-		return form;
-	return std::nullopt;
-}
-
 Block figure_material(const tags_t &tags, std::uint64_t roll)
 {
 	auto material = tags.get("material");
@@ -317,10 +288,11 @@ bool add_artwork_figure_displays(WorldEditor &editor, const ProcessedNode &node,
 					 std::pair{Point3{-0.13, 1.05, -0.62}, limb({-5, 0, 0}, {0, 0, 0})},
 					 std::pair{Point3{0.13, 1.05, -0.62}, limb({8, 0, 0}, {0, 0, 0})}})
 			articulated_limb(pivot, leg, horse_thigh, horse_shin);
-		const auto neck = turn_quat({32, 0, 0});
+		const auto neck_turn = turn_quat({32, 0, 0});
 		const Point3 withers{0, 1.32, 0.6};
-		placed |= articulated_part(withers, {-0.12, 0, -0.17}, {0.24, 0.72, 0.32}, neck);
-		const auto poll = add(withers, rotate(neck, {0, 0.66, 0}));
+		placed |= articulated_part(
+				withers, {-0.12, 0, -0.17}, {0.24, 0.72, 0.32}, neck_turn);
+		const auto poll = add(withers, rotate(neck_turn, {0, 0.66, 0}));
 		const auto head_turn = turn_quat({38, 0, 0});
 		placed |=
 				articulated_part(poll, {-0.1, -0.14, -0.12}, {0.2, 0.24, 0.6}, head_turn);
@@ -330,9 +302,15 @@ bool add_artwork_figure_displays(WorldEditor &editor, const ProcessedNode &node,
 		placed |= articulated_part({0, 1.42, -0.8}, {-0.06, -0.78, -0.06},
 				{0.12, 0.8, 0.12}, turn_quat({22, 0, 0}));
 		// Sitting rider, legs astride the barrel and one arm raised to command.
-		const Point3 rider_head{0, seat + 0.56, -0.05};
-		placed |= articulated_part(rider_head, {-0.105, 0, -0.11}, {0.21, 0.25, 0.23},
-				turn_quat({-4, 0, 0}));
+		const double neck = seat + 0.56;
+		placed |= articulated_part(
+				{0, neck - 0.02, 0}, {-0.055, 0, -0.055}, {0.11, 0.12, 0.11}, NO_TURN);
+		const Point3 rider_head{0, neck + 0.08, 0};
+		const auto rider_head_turn = turn_quat({-4, 0, 0});
+		placed |= articulated_part(
+				rider_head, {-0.105, 0, -0.11}, {0.21, 0.25, 0.23}, rider_head_turn);
+		placed |= articulated_part(
+				rider_head, {-0.02, 0.06, 0.105}, {0.04, 0.07, 0.05}, rider_head_turn);
 		for (const double side : {-1.0, 1.0}) {
 			const Point3 hip{0.16 * side, seat + 0.1, -0.05};
 			const LimbPose leg =
@@ -500,28 +478,6 @@ bool add_artwork_figure_displays(WorldEditor &editor, const ProcessedNode &node,
 		placed |= part(hand, {-0.16, -0.035, -0.035}, {0.32, 0.07, 0.07}, right_forearm);
 	}
 	return placed;
-}
-
-std::optional<double> mapped_height(const tags_t &tags)
-{
-	auto value = tags.get("height");
-	if (value.empty())
-		return std::nullopt;
-	const auto first = value.find_first_not_of(" \t\r\n");
-	if (first == std::string::npos)
-		return std::nullopt;
-	const auto last = value.find_last_not_of(" \t\r\n");
-	value = value.substr(first, last - first + 1);
-	const auto with_units = value.size();
-	while (!value.empty() && value.back() == 'm')
-		value.pop_back();
-	if (value.size() != with_units) {
-		const auto trimmed = value.find_last_not_of(" \t\r\n");
-		if (trimmed == std::string::npos)
-			return std::nullopt;
-		value.resize(trimmed + 1);
-	}
-	return strict_parse::f64(value);
 }
 
 bool names_a_horse(const tags_t &tags)
@@ -697,32 +653,39 @@ void generate_column(WorldEditor &editor, const ProcessedNode &node, int request
 }
 }
 
+void generate_column(
+		WorldEditor &editor, const ProcessedNode &node, int height, bool figure)
+{
+	auto rng = element_rng(node.id);
+	generate_column(editor, node, height, rng(), figure);
+}
+
 bool is_artwork_figure(const tags_t &tags)
 {
-	return artwork_form(tags).has_value();
+	return statues::form(tags).has_value();
 }
 
 void generate_artwork_figure(WorldEditor &editor, const ProcessedNode &node)
 {
-	const auto form = artwork_form(node.tags);
+	const auto form = statues::form(node.tags);
 	if (!form)
 		return;
 	const int x = node.x, z = node.z;
 	auto rng = element_rng(node.id);
 	const auto roll = rng();
 	const Block material = figure_material(node.tags, roll);
-	if (*form == "statue" && node.tags.get("statue") != "equestrian") {
-		if (const auto height = mapped_height(node.tags); height && *height >= 6.0) {
+	if (*form == statues::Form::Statue && node.tags.get("statue") != "equestrian") {
+		if (const auto height = statues::height(node.tags); height && *height >= 6.0) {
 			// Rust's float-to-i32 cast saturates before generate_column clamps the
 			// result. Clamp while still floating-point so extreme mapped heights do
 			// not overflow std::lround or the intermediate int conversion.
 			const int column_height =
 					static_cast<int>(std::lround(std::clamp(*height, 5.0, 30.0)));
-			generate_column(editor, node, column_height, roll, true);
+			statues::column(editor, node, column_height, true);
 			return;
 		}
 	}
-	if (*form == "bust") {
+	if (*form == statues::Form::Bust) {
 		const int ground = editor.get_ground_level(x, z);
 		artwork_put(editor, POLISHED_ANDESITE, x, ground + 1, z);
 		artwork_put(editor, ANDESITE_WALL, x, ground + 2, z);
@@ -736,7 +699,7 @@ void generate_artwork_figure(WorldEditor &editor, const ProcessedNode &node)
 		artwork_put(editor, material, x, ground + 3, z);
 		return;
 	}
-	if (*form == "sculpture") {
+	if (*form == statues::Form::Sculpture) {
 		const bool horse = names_a_horse(node.tags);
 		const int radius = horse ? 1 : 0;
 		const Block sculpture_material = std::array<Block, 4>{WAXED_OXIDIZED_COPPER,
@@ -899,12 +862,11 @@ void generate_memorial(WorldEditor &editor, const ProcessedNode &node)
 
 void generate_monument(WorldEditor &editor, const ProcessedNode &node)
 {
-	const int height = static_cast<int>(
-			std::lround(std::clamp(mapped_height(node.tags).value_or(10.0), 5.0, 20.0)));
+	const int height = static_cast<int>(std::lround(
+			std::clamp(statues::height(node.tags).value_or(10.0), 5.0, 20.0)));
 	const auto memorial = node.tags.get("memorial");
 	const bool figure = memorial == "statue" || memorial == "column";
-	auto rng = element_rng(node.id);
-	generate_column(editor, node, height, rng(), figure);
+	statues::column(editor, node, height, figure);
 }
 
 void generate_wayside_cross(WorldEditor &editor, const ProcessedNode &node)

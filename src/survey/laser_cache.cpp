@@ -145,6 +145,35 @@ std::filesystem::path cache_path(const std::filesystem::path &root,
 				   ".bin");
 }
 
+void sweep_leftovers(const std::filesystem::path &root, const source::Sheet &sheet)
+{
+	std::error_code ec;
+	std::filesystem::directory_iterator entry(root / sheet.cache_dir(), ec), end;
+	if (ec)
+		return;
+	const auto now = std::filesystem::file_time_type::clock::now();
+	constexpr auto max_age = std::chrono::hours(24);
+	for (; entry != end; entry.increment(ec)) {
+		if (ec)
+			return;
+		const auto path = entry->path();
+		const auto name = path.filename().string();
+		if (name.find(".tmp") == std::string::npos &&
+				name.find(".laz.part") == std::string::npos &&
+				name.find(".download.") == std::string::npos)
+			continue;
+		const auto modified = entry->last_write_time(ec);
+		if (ec) {
+			ec.clear();
+			continue;
+		}
+		if (now - modified > max_age) {
+			std::filesystem::remove(path, ec);
+			ec.clear();
+		}
+	}
+}
+
 std::optional<BlockMask> cached_blocks(const std::filesystem::path &root,
 		const source::Sheet &sheet, std::int32_t tile_east, std::int32_t tile_north)
 {
@@ -280,6 +309,32 @@ bool due_recheck(const std::filesystem::path &root, const source::Sheet &sheet,
 	const std::string origin(
 			raw->begin() + FIXED_HEAD, raw->begin() + FIXED_HEAD + origin_size);
 	return is_zip(origin) && !fresh(path, std::chrono::hours(24 * 30));
+}
+
+bool supersede(const std::filesystem::path &root, const source::Sheet &sheet,
+		std::int32_t tile_east, std::int32_t tile_north, const std::string &url)
+{
+	const auto path = cache_path(root, sheet, tile_east, tile_north);
+	const auto raw = decompress_head(path);
+	if (!raw)
+		return false;
+	const auto offset = 8 + 1 + BLOCK_COUNT;
+	const auto origin_size =
+			std::uint16_t((*raw)[offset]) | (std::uint16_t((*raw)[offset + 1]) << 8);
+	if (raw->size() < FIXED_HEAD + origin_size)
+		return false;
+	const std::string origin(
+			raw->begin() + FIXED_HEAD, raw->begin() + FIXED_HEAD + origin_size);
+	if (!is_zip(origin))
+		return false;
+	if (origin != url) {
+		std::error_code ec;
+		return std::filesystem::remove(path, ec) && !ec;
+	}
+	std::error_code ec;
+	std::filesystem::last_write_time(
+			path, std::filesystem::file_time_type::clock::now(), ec);
+	return false;
 }
 
 bool is_zip(const std::string &url)

@@ -1,6 +1,7 @@
 #include "tile.h"
 #include "element_processing/highways.h"
 #include "rust_numeric.h"
+#include "structures/structures.h"
 
 #include <algorithm>
 #include <cmath>
@@ -131,12 +132,17 @@ std::vector<std::vector<std::size_t>> assign_elements_to_tiles(
 		if (element.is_node()) {
 			const auto &node = element.as_node();
 			const auto aeroway = node.tags.find("aeroway");
+			std::optional<int32_t> point_spread;
 			if (aeroway != node.tags.end() && aeroway->second == "helipad") {
-				const int32_t reach =
-						std::max<int32_t>(
-								4, rust_numeric::round_i32(
-										   highways::HELIPAD_NODE_RADIUS_M * scale)) +
-						12;
+				point_spread = std::max<int32_t>(4,
+									   rust_numeric::round_i32(
+											   highways::HELIPAD_NODE_RADIUS_M * scale)) +
+							   12;
+			} else {
+				point_spread = structures::fountain::node_spread(node.tags, scale);
+			}
+			if (point_spread) {
+				const int32_t reach = *point_spread;
 				const Aabb box{
 						node.x - reach, node.x + reach, node.z - reach, node.z + reach};
 				const auto range = region_range(box, 0);

@@ -155,6 +155,145 @@ std::optional<std::tuple<int, int, int>> kerb_cell(double ox, double oz, double 
 	return std::nullopt;
 }
 
+std::optional<std::tuple<int, int, int>> kerb_cell(double ox, double oz, double sx,
+		double sz, int half, const RoadMaskBitmap &road_mask, const RoadMaskBitmap &paths)
+{
+	auto cell = [&](int offset) {
+		return std::pair{static_cast<int>(std::floor(ox + sx * offset)),
+				static_cast<int>(std::floor(oz + sz * offset))};
+	};
+	std::optional<int> found;
+	for (int offset = half + 1; offset <= half + KERB_REACH; ++offset) {
+		const auto [x, z] = cell(offset);
+		if (!road_mask.contains(x, z) || paths.contains(x, z)) {
+			found = offset;
+			break;
+		}
+	}
+	if (!found)
+		return std::nullopt;
+	int offset = *found;
+	const auto [fx, fz] = cell(offset);
+	if (!road_mask.contains(fx, fz)) {
+		while (offset > 1) {
+			const auto [px, pz] = cell(offset - 1);
+			if (road_mask.contains(px, pz))
+				break;
+			--offset;
+		}
+	}
+	const auto [x, z] = cell(offset);
+	return std::tuple{x, z, offset};
+}
+
+std::uint64_t packed_coord(int x, int z)
+{
+	return (std::uint64_t(static_cast<std::uint32_t>(x)) << 32) |
+		   static_cast<std::uint32_t>(z);
+}
+
+int floor_div(int value, int divisor)
+{
+	const int q = value / divisor;
+	const int r = value % divisor;
+	return q - (r < 0 ? 1 : 0);
+}
+
+bool is_walkway(const std::string &highway)
+{
+	return highway == "footway" || highway == "path" || highway == "cycleway" ||
+		   highway == "bridleway" || highway == "pedestrian" || highway == "steps";
+}
+
+struct Walkways
+{
+	std::unordered_set<std::uint64_t> lines;
+	std::unordered_set<std::uint64_t> nodes;
+	std::unordered_set<std::uint64_t> crossings;
+
+	bool clear(int x, int z) const
+	{
+		const auto near = [&](const auto &set) {
+			for (int dx = -1; dx <= 1; ++dx)
+				for (int dz = -1; dz <= 1; ++dz)
+					if (set.contains(packed_coord(x + dx, z + dz)))
+						return true;
+			return false;
+		};
+		return !lines.contains(packed_coord(x, z)) && !near(nodes) && !near(crossings);
+	}
+};
+
+Walkways collect_walkways(const std::vector<ProcessedElement> &elements,
+		const std::unordered_map<std::uint64_t, SignalNode> &signals)
+{
+	constexpr int reach = 64;
+	std::unordered_set<std::uint64_t> signal_cells;
+	for (const auto &[id, signal] : signals) {
+		(void)id;
+		signal_cells.insert(
+				packed_coord(floor_div(signal.x, reach), floor_div(signal.z, reach)));
+	}
+	Walkways result;
+	for (const auto &element : elements) {
+		if (!element.is_way())
+			continue;
+		const auto &way = element.as_way();
+		const auto type = way.tags.get("highway");
+		if (!is_walkway(type) || way.nodes.empty())
+			continue;
+		int min_x = way.nodes.front().x, max_x = min_x;
+		int min_z = way.nodes.front().z, max_z = min_z;
+		for (const auto &node : way.nodes) {
+			min_x = std::min(min_x, node.x);
+			max_x = std::max(max_x, node.x);
+			min_z = std::min(min_z, node.z);
+			max_z = std::max(max_z, node.z);
+		}
+		bool near_signal = false;
+		for (int cx = floor_div(min_x - reach, reach);
+				cx <= floor_div(max_x + reach, reach) && !near_signal; ++cx)
+			for (int cz = floor_div(min_z - reach, reach);
+					cz <= floor_div(max_z + reach, reach); ++cz)
+				if (signal_cells.contains(packed_coord(cx, cz))) {
+					near_signal = true;
+					break;
+				}
+		if (!near_signal)
+			continue;
+		const bool crossing = way.tags.get("footway") == "crossing" ||
+							  way.tags.get("cycleway") == "crossing" ||
+							  way.tags.get("path") == "crossing";
+		for (const auto &node : way.nodes)
+			result.nodes.insert(packed_coord(node.x, node.z));
+		for (std::size_t i = 1; i < way.nodes.size(); ++i)
+			for (const auto &[x, unused_y, z] :
+					crate::bresenham::bresenham_line(way.nodes[i - 1].x, 0,
+							way.nodes[i - 1].z, way.nodes[i].x, 0, way.nodes[i].z)) {
+				(void)unused_y;
+				result.lines.insert(packed_coord(x, z));
+				if (crossing)
+					result.crossings.insert(packed_coord(x, z));
+			}
+	}
+	return result;
+}
+
+std::optional<std::tuple<int, int, int>> planned_kerb_cell(double ox, double oz,
+		double sx, double sz, int half, const RoadMaskBitmap &road_mask,
+		const RoadMaskBitmap &paths, const Walkways &walkways)
+{
+	const double along_x = -sz, along_z = sx;
+	for (const double offset : {0.0, 1.0, -1.0, 2.0, -2.0, 3.0, -3.0}) {
+		auto kerb = kerb_cell(ox + along_x * offset, oz + along_z * offset, sx, sz, half,
+				road_mask, paths);
+		if (kerb && paths.contains(std::get<0>(*kerb), std::get<1>(*kerb)) &&
+				walkways.clear(std::get<0>(*kerb), std::get<1>(*kerb)))
+			return kerb;
+	}
+	return kerb_cell(ox, oz, sx, sz, half, road_mask, RoadMaskBitmap::new_empty());
+}
+
 std::optional<std::tuple<int, int, int>> island_cell(
 		double ox, double oz, const RoadMaskBitmap &road_mask)
 {
@@ -210,11 +349,11 @@ const char *lamp_block(Lamp lamp)
 {
 	switch (lamp) {
 	case Lamp::Red:
-		return "minecraft:redstone_block";
+		return "minecraft:red_concrete";
 	case Lamp::Amber:
 		return "minecraft:yellow_concrete";
 	case Lamp::Green:
-		return "minecraft:emerald_block";
+		return "minecraft:lime_concrete";
 	}
 	return "minecraft:redstone_block";
 }
@@ -480,6 +619,14 @@ std::shared_ptr<const SignalIndex> SignalIndex::build(
 		const std::vector<ProcessedElement> &elements, double scale, bool drives_on_left,
 		const RoadMaskBitmap &road_mask, bool cycling)
 {
+	static const RoadMaskBitmap no_paths = RoadMaskBitmap::new_empty();
+	return build(elements, scale, drives_on_left, road_mask, no_paths, cycling);
+}
+
+std::shared_ptr<const SignalIndex> SignalIndex::build(
+		const std::vector<ProcessedElement> &elements, double scale, bool drives_on_left,
+		const RoadMaskBitmap &road_mask, const RoadMaskBitmap &mapped_paths, bool cycling)
+{
 	std::vector<const ProcessedWay *> ways;
 	for (const auto &element : elements)
 		if (element.is_way()) {
@@ -542,6 +689,7 @@ std::shared_ptr<const SignalIndex> SignalIndex::build(
 		ids.push_back(id);
 	}
 	std::sort(ids.begin(), ids.end());
+	const auto walkways = collect_walkways(elements, nodes);
 
 	auto covered = [&](int x, int z, const Head &head) {
 		return std::any_of(
@@ -591,14 +739,17 @@ std::shared_ptr<const SignalIndex> SignalIndex::build(
 			}
 			const double ox = node.x + .5 + arm.dx * back;
 			const double oz = node.z + .5 + arm.dz * back;
-			auto kerb = kerb_cell(ox, oz, side.first, side.second, arm.half, road_mask);
+			auto kerb = planned_kerb_cell(ox, oz, side.first, side.second, arm.half,
+					road_mask, mapped_paths, walkways);
 			if (!kerb)
-				kerb = kerb_cell(ox, oz, -side.first, -side.second, arm.half, road_mask);
+				kerb = planned_kerb_cell(ox, oz, -side.first, -side.second, arm.half,
+						road_mask, mapped_paths, walkways);
 			if (!kerb)
 				kerb = island_cell(ox, oz, road_mask);
 			if (!kerb)
 				continue;
 			const auto [px, pz, offset] = *kerb;
+			result->handled_.insert(id);
 			Head head{arm.dx, arm.dz, group_of(arm.dx, arm.dz), node.kind};
 			if (covered(px, pz, head))
 				continue;
@@ -648,7 +799,8 @@ std::shared_ptr<const SignalIndex> SignalIndex::build(
 					for (const double along : {0.0, 2.0, -2.0}) {
 						const double from_x = node.x + .5 + road.dx * along;
 						const double from_z = node.z + .5 + road.dz * along;
-						kerb = kerb_cell(from_x, from_z, sx, sz, road.half, road_mask);
+						kerb = planned_kerb_cell(from_x, from_z, sx, sz, road.half,
+								road_mask, mapped_paths, walkways);
 						if (kerb)
 							break;
 					}
@@ -661,6 +813,7 @@ std::shared_ptr<const SignalIndex> SignalIndex::build(
 						continue;
 					pole = pole_for(id, std::get<0>(*kerb), std::get<1>(*kerb));
 				}
+				result->handled_.insert(id);
 				Head pedestrian{-sx, -sz, group_of(road.dx, road.dz), Kind::Pedestrian};
 				const auto &target = result->poles_[pole];
 				if (!covered(target.x, target.z, pedestrian))
@@ -676,77 +829,78 @@ bool SignalIndex::place_node(world_editor::WorldEditor &editor, const ProcessedN
 {
 	using namespace block_definitions;
 	const auto it = by_node_.find(node.id);
-	if (it == by_node_.end())
-		return false;
-	for (const auto index : it->second) {
-		const auto &pole = poles_.at(index);
-		const int base_y = base_y_for(pole.x, pole.z);
-		editor.set_block_absolute(COBBLESTONE_WALL, pole.x, base_y + 1, pole.z);
-		for (int y = base_y + 2; y <= base_y + pole.top; ++y)
-			editor.set_block_absolute(IRON_BARS, pole.x, y, pole.z);
-		const bool entity_backend =
-				editor.map_decals_enabled() || editor.has_entity_sink();
-		std::int64_t display_seed = static_cast<std::int64_t>(index) * 1000;
-		for (const auto &head : pole.heads) {
-			if (entity_backend) {
-				const double scale = head.kind == Kind::Bike ? BIKE_SCALE : 1.0;
-				const double height = head.kind == Kind::Car	? CAR_HEAD_Y
-									  : head.kind == Kind::Bike ? BIKE_HEAD_Y
-																: PED_HEAD_Y;
-				const double out = 0.0625 + 0.15 * scale;
-				const std::array<double, 3> centre{pole.x + 0.5 + head.facing_x * out,
-						base_y + height, pole.z + 0.5 + head.facing_z * out};
-				add_signal_head(editor, centre, head.kind, head.facing_x, head.facing_z,
-						head.group, scale, display_seed, cycling_, true);
-			} else {
-				const int height = head.kind == Kind::Car ? 4 : 3;
-				const int fx = std::abs(head.facing_x) >= std::abs(head.facing_z)
-									   ? (head.facing_x > 0 ? 1 : -1)
+	if (it != by_node_.end())
+		for (const auto index : it->second) {
+			const auto &pole = poles_.at(index);
+			const int base_y = base_y_for(pole.x, pole.z);
+			editor.set_block_absolute(COBBLESTONE_WALL, pole.x, base_y + 1, pole.z);
+			for (int y = base_y + 2; y <= base_y + pole.top; ++y)
+				editor.set_block_absolute(IRON_BARS, pole.x, y, pole.z);
+			const bool entity_backend =
+					editor.map_decals_enabled() || editor.has_entity_sink();
+			std::int64_t display_seed = static_cast<std::int64_t>(index) * 1000;
+			for (const auto &head : pole.heads) {
+				if (entity_backend) {
+					const double scale = head.kind == Kind::Bike ? BIKE_SCALE : 1.0;
+					const double height = head.kind == Kind::Car	? CAR_HEAD_Y
+										  : head.kind == Kind::Bike ? BIKE_HEAD_Y
+																	: PED_HEAD_Y;
+					const double out = 0.0625 + 0.15 * scale;
+					const std::array<double, 3> centre{pole.x + 0.5 + head.facing_x * out,
+							base_y + height, pole.z + 0.5 + head.facing_z * out};
+					add_signal_head(editor, centre, head.kind, head.facing_x,
+							head.facing_z, head.group, scale, display_seed, cycling_,
+							true);
+				} else {
+					const int height = head.kind == Kind::Car ? 4 : 3;
+					const int fx = std::abs(head.facing_x) >= std::abs(head.facing_z)
+										   ? (head.facing_x > 0 ? 1 : -1)
+										   : 0;
+					const int fz = fx == 0 ? (head.facing_z > 0 ? 1 : -1) : 0;
+					if (!fm_place_native_traffic_signal_head(
+								editor, pole.x, base_y + height, pole.z, fx, fz))
+						editor.set_block_absolute(
+								BLACK_WOOL, pole.x + fx, base_y + height, pole.z + fz);
+				}
+			}
+			if (pole.has_mast) {
+				std::vector<std::pair<int, int>> points;
+				for (const auto &[x, unused_y, z] : crate::bresenham::bresenham_line(
+							 pole.x, 0, pole.z, pole.mast_x, 0, pole.mast_z)) {
+					(void)unused_y;
+					points.emplace_back(x, z);
+				}
+				const auto cells = connected_blocks::four_connected_line(points);
+				for (const auto &[x, z] : cells) {
+					const auto joins = [&](int dx, int dz) {
+						return std::find(cells.begin(), cells.end(),
+									   std::pair{x + dx, z + dz}) != cells.end();
+					};
+					editor.set_block_with_properties_absolute(
+							connected_blocks::connected_fence(IRON_BARS, joins(0, -1),
+									joins(0, 1), joins(1, 0), joins(-1, 0)),
+							x, base_y + MAST_Y, z, std::nullopt, std::nullopt);
+				}
+				const int fx = std::abs(pole.mast_head.facing_x) >=
+											   std::abs(pole.mast_head.facing_z)
+									   ? (pole.mast_head.facing_x > 0 ? 1 : -1)
 									   : 0;
-				const int fz = fx == 0 ? (head.facing_z > 0 ? 1 : -1) : 0;
-				if (!fm_place_native_traffic_signal_head(
-							editor, pole.x, base_y + height, pole.z, fx, fz))
-					editor.set_block_absolute(
-							BLACK_WOOL, pole.x + fx, base_y + height, pole.z + fz);
+				const int fz = fx == 0 ? (pole.mast_head.facing_z > 0 ? 1 : -1) : 0;
+				if (entity_backend) {
+					const auto &head = pole.mast_head;
+					const double scale = head.kind == Kind::Bike ? BIKE_SCALE : 1.0;
+					const std::array<double, 3> centre{
+							pole.mast_x + 0.5, base_y + MAST_Y - 0.62, pole.mast_z + 0.5};
+					add_signal_head(editor, centre, head.kind, head.facing_x,
+							head.facing_z, head.group, scale, display_seed, cycling_,
+							false);
+				} else {
+					fm_place_native_traffic_signal_head(
+							editor, pole.mast_x, base_y + MAST_Y, pole.mast_z, fx, fz);
+				}
 			}
 		}
-		if (pole.has_mast) {
-			std::vector<std::pair<int, int>> points;
-			for (const auto &[x, unused_y, z] : crate::bresenham::bresenham_line(
-						 pole.x, 0, pole.z, pole.mast_x, 0, pole.mast_z)) {
-				(void)unused_y;
-				points.emplace_back(x, z);
-			}
-			const auto cells = connected_blocks::four_connected_line(points);
-			for (const auto &[x, z] : cells) {
-				const auto joins = [&](int dx, int dz) {
-					return std::find(cells.begin(), cells.end(),
-								   std::pair{x + dx, z + dz}) != cells.end();
-				};
-				editor.set_block_with_properties_absolute(
-						connected_blocks::connected_fence(IRON_BARS, joins(0, -1),
-								joins(0, 1), joins(1, 0), joins(-1, 0)),
-						x, base_y + MAST_Y, z, std::nullopt, std::nullopt);
-			}
-			const int fx =
-					std::abs(pole.mast_head.facing_x) >= std::abs(pole.mast_head.facing_z)
-							? (pole.mast_head.facing_x > 0 ? 1 : -1)
-							: 0;
-			const int fz = fx == 0 ? (pole.mast_head.facing_z > 0 ? 1 : -1) : 0;
-			if (entity_backend) {
-				const auto &head = pole.mast_head;
-				const double scale = head.kind == Kind::Bike ? BIKE_SCALE : 1.0;
-				const std::array<double, 3> centre{
-						pole.mast_x + 0.5, base_y + MAST_Y - 0.62, pole.mast_z + 0.5};
-				add_signal_head(editor, centre, head.kind, head.facing_x, head.facing_z,
-						head.group, scale, display_seed, cycling_, false);
-			} else {
-				fm_place_native_traffic_signal_head(
-						editor, pole.mast_x, base_y + MAST_Y, pole.mast_z, fx, fz);
-			}
-		}
-	}
-	return true;
+	return handled_.contains(node.id);
 }
 
 } // namespace arnis::highways

@@ -1,7 +1,9 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -9,6 +11,7 @@
 namespace arnis
 {
 class ProcessedElement;
+struct Args;
 }
 namespace arnis::world_editor
 {
@@ -40,6 +43,10 @@ struct Landmark
 	int reach_m;
 	int height;
 	std::shared_ptr<const structures::PalettizedSchematic> (*built_model)() = nullptr;
+	// Some surveyed assets drape each model column over terrain; terrain-derived
+	// relief assets instead require the native elevation scale and stay level.
+	bool on_terrain = false;
+	bool requires_true_relief = false;
 };
 
 // Projection is owned by the map host.  Supplying resolved world anchors
@@ -67,11 +74,18 @@ struct PrescanResult
 };
 
 const std::vector<Landmark> &catalogue();
+bool has_landmark(const std::string &qid);
+// Shared gate for prescan, elevation fitting and placement, matching Rust's
+// landmarks::placed: only enabled landmark props in object-building runs count.
+bool placed(const Args &args);
+// Fill cells enclosed by true mask cells. The mask is row-major: z * span_x + x.
+std::vector<std::uint8_t> fill_enclosed(
+		const std::vector<std::uint8_t> &mask, std::size_t span_x, std::size_t span_z);
 PrescanResult prescan(const std::vector<ProcessedElement> &elements,
 		const std::vector<WorldAnchor> &anchors, const WorldBounds &world_bounds,
 		double scale, double rotation_degrees = 0.0,
-		const std::vector<std::pair<std::string, std::uint64_t>> &already_suppressed =
-				{});
+		const std::vector<std::pair<std::string, std::uint64_t>> &already_suppressed = {},
+		std::optional<double> relief_blocks_per_meter = std::nullopt);
 std::vector<std::vector<std::pair<int, int>>> placement_regions(
 		const PrescanResult &, double scale);
 // Stamp one resolved landmark after ground generation.  Placement intentionally

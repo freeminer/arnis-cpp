@@ -190,8 +190,8 @@ static void generate_landuse_area(WorldEditor &editor, ProcessedWay const &eleme
 	const auto fill = flood_fill_cache.get_or_compute(element, args.timeout_ref());
 	const auto &floor_area = *fill;
 	const auto field_layout = landuse_tag == "farmland"
-									  ? field_texture::FieldLayout::make(args.fields,
-												args.scale, element.id, element.nodes)
+									  ? field_texture::FieldLayout::make_for_way(
+												args.fields, args.scale, element)
 									  : std::nullopt;
 
 	// Trees ok to generate based on leaf_type
@@ -244,6 +244,12 @@ static void generate_landuse_area(WorldEditor &editor, ProcessedWay const &eleme
 			WATER,
 	});
 	const bool per_cell_woods = natural::woods_by_cell(args);
+	const bool wild_land = landuse_tag == "forest" || landuse_tag == "meadow";
+	const bool mown_land =
+			landuse_tag == "village_green" ||
+			(landuse_tag == "recreation_ground" &&
+					floor_area.size() <=
+							static_cast<std::size_t>(50000.0 * args.scale * args.scale));
 
 	for (auto const &coord : floor_area) {
 		int x = coord.first;
@@ -258,6 +264,8 @@ static void generate_landuse_area(WorldEditor &editor, ProcessedWay const &eleme
 				(void)rng.uniform(100);
 			continue;
 		}
+		if (wild_land)
+			editor.mark_ground(GroundMark::Wild, x, z);
 		const auto plot =
 				field_layout
 						? std::optional<field_texture::Plot>{field_layout->plot_at(x, z)}
@@ -326,6 +334,16 @@ static void generate_landuse_area(WorldEditor &editor, ProcessedWay const &eleme
 			editor.set_block(actual_block, x, 0, z, std::optional<std::vector<Block>>(),
 					std::optional<std::vector<Block>>());
 		}
+		const bool has_land_cover = editor.ground && editor.ground->has_land_cover();
+		const auto cover = has_land_cover ? editor.cover_class(x, z) : 0;
+		if (mown_land && !editor.surface_is_sealed(x, z) &&
+				editor.check_for_block(x, 0, z,
+						std::optional<std::vector<Block>>{
+								std::vector<Block>{GRASS_BLOCK}}) &&
+				(!has_land_cover || cover == land_cover::LC_GRASSLAND ||
+						cover == land_cover::LC_BUILT_UP ||
+						cover == land_cover::LC_CROPLAND))
+			editor.mark_ground(GroundMark::Lawn, x, z);
 
 		// Scatter only on the owning tile and never on land-cover water. The
 		// ground pass may include its halo, but plants there belong to that tile.
@@ -653,6 +671,9 @@ void generate_landuse_from_relation(WorldEditor &editor, ProcessedRelation const
 					flood_fill_cache.holes_in(*member.way, inners, args.timeout_ref());
 			// Use relation tags so the member inherits the relation's landuse=* type.
 			ProcessedWay way_with_rel_tags{member.way->id, member.way->nodes, rel.tags};
+			if (const auto frame = member.way->tags.find(field_texture::FRAME_TAG);
+					frame != member.way->tags.end())
+				way_with_rel_tags.tags.insert_or_assign(frame->first, frame->second);
 			generate_landuse_area(editor, way_with_rel_tags, args, flood_fill_cache,
 					building_footprints, road_mask, bridge_surface,
 					holes ? &*holes : nullptr);

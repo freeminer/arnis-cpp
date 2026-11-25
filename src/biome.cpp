@@ -1,5 +1,6 @@
 #include "biome.h"
 #include "celestial.h"
+#include "climate.h"
 #include "ground_decoration.h"
 #include "ground_generation.h"
 #include "land_cover/land_cover.h"
@@ -228,6 +229,7 @@ std::string cell_biome(const Cell &cell, Climate climate, double latitude)
 			name = "minecraft:cold_ocean";
 		return name;
 	}
+	climate = arnis::climate::for_plants(climate, cell.eco);
 	if (const auto mountain = cell_mountain_biome(cell, climate))
 		name = *mountain;
 	else if (const auto eco = ecoregion_biome(cell.land_cover, climate, cell.eco))

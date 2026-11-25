@@ -1,6 +1,7 @@
 #include "ept.h"
 
 #include "crs.h"
+#include "laz_decoder.h"
 
 #include <algorithm>
 #include <atomic>
@@ -289,10 +290,33 @@ std::variant<Decoded, std::string> decode(std::span<const std::uint8_t> data)
 			has_laz_vlr = true;
 		pos = payload + length;
 	}
-	if (has_laz_vlr)
-		return std::string("LAZ point decompressor is unavailable");
+	if (has_laz_vlr) {
+		if (point_count > std::numeric_limits<std::size_t>::max() / record_len)
+			return std::string("LAZ point data is too large");
+		decoded.records.reserve(static_cast<std::size_t>(point_count) * record_len);
+		std::string layout_error;
+		if (const auto error = laz_decoder::decode_bytes(
+					data, [&](const copc::PointLayout &decoded_layout,
+								  std::span<const std::uint8_t> record) {
+						if (decoded_layout.format != decoded.layout.format ||
+								decoded_layout.record_len != decoded.layout.record_len ||
+								decoded_layout.scale != decoded.layout.scale ||
+								decoded_layout.offset != decoded.layout.offset)
+							layout_error = "decoded LAZ layout differs from its header";
+						if (!layout_error.empty())
+							return;
+						decoded.records.insert(
+								decoded.records.end(), record.begin(), record.end());
+					}))
+			return *error;
+		if (!layout_error.empty())
+			return layout_error;
+		if (decoded.records.size() / record_len != point_count)
+			return std::string("decoded LAZ point count differs from its header");
+		return decoded;
+	}
 	if (compressed)
-		return std::string("LAZ without its record");
+		return std::string("compressed LAS is missing its LASzip VLR");
 	if (point_offset > data.size() ||
 			point_count > (data.size() - point_offset) / record_len)
 		return std::string("short LAS file");

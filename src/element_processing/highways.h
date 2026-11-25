@@ -56,6 +56,12 @@ CoordinateBitmap collect_road_surface_coords(
 CoordinateBitmap collect_road_surface_coords(
 		const std::vector<ProcessedElement> &elements,
 		const world_editor::WorldEditor &editor, const ::XZBBox &xzbbox, double scale);
+CoordinateBitmap collect_mapped_path_coords(const std::vector<ProcessedElement> &elements,
+		const world_editor::WorldEditor &editor, const ::XZBBox &xzbbox, double scale,
+		WaterDetail water_detail);
+CoordinateBitmap collect_garden_streets(const std::vector<ProcessedElement> &elements,
+		const world_editor::WorldEditor &editor, const ::XZBBox &xzbbox, double scale,
+		WaterDetail water_detail, const FloodFillCache &flood_fill_cache);
 CoordinateBitmap collect_roads_at_grade(const std::vector<ProcessedElement> &elements,
 		const ::XZBBox &xzbbox, double scale);
 

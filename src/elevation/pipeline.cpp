@@ -372,13 +372,12 @@ ProcessedElevationData process_elevation_data(const geographic::LLBBox &bbox,
 							  extended_max_y,
 							  policy.kind == AffinePolicy::Kind::FitWithHeadroom);
 
-	auto [minecraft_heights, mapping] = scale_to_minecraft_reserving(raw.heights,
-			scale * height_multiplier, ground_level, min_ground_level, use_extended,
-			extended_max_y, policy, top_reserve,
-			[&](std::string_view message) { report(progress, -1.0, message); });
-	// The metre grid is no longer needed. Release it before allocating the f32
-	// output so large runs do not keep raw, scaled-f64, and output grids at once.
-	std::vector<std::vector<double>>().swap(raw.heights);
+	const auto mapping = scale_to_minecraft_in_place(
+			raw.heights, scale * height_multiplier, ground_level, min_ground_level,
+			use_extended, extended_max_y, policy,
+			[&](std::string_view message) { report(progress, -1.0, message); },
+			top_reserve);
+	const auto &minecraft_heights = raw.heights;
 	ProcessedElevationData out;
 	out.height = minecraft_heights.size();
 	out.width = out.height ? minecraft_heights.front().size() : 0;
@@ -409,6 +408,8 @@ ProcessedElevationData process_elevation_data(const geographic::LLBBox &bbox,
 		for (const double value : minecraft_heights[z])
 			out.heights[z].push_back(static_cast<float>(value));
 	}
+	// The scaled f64 grid is no longer needed after the compact output is built.
+	std::vector<std::vector<double>>().swap(raw.heights);
 	report(progress, 18.0, "Processing elevation...");
 	return out;
 }

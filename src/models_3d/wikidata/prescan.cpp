@@ -1,4 +1,5 @@
 #include "prescan.h"
+#include "../../landmarks.h"
 #include "../../../../arnis_adapter.h"
 #include "../palette.h"
 #include "../../colors.h"
@@ -214,6 +215,8 @@ PrescanResult prescan(const std::vector<ProcessedElement> &elements, double rota
 		if (has(already, key))
 			continue;
 		auto qid = trim(tag(e, "wikidata"));
+		if (landmarks::has_landmark(qid))
+			continue;
 		auto *entry = lookup_wikidata(qid);
 		if (!entry)
 			continue;

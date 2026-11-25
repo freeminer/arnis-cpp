@@ -241,12 +241,28 @@ struct Platform
 	int max_z{};
 	bool low{};
 	bool covered{};
+	bool partial{};
 	bool shelter{};
+	bool bare{};
 	std::optional<std::string> name;
 	std::optional<Block> colour;
 	std::optional<int> depth;
 	bool underground{};
 	bool surface{};
+};
+
+// Building roofs over platforms are station-owned: their roof geometry is
+// rendered with the platform pass and their building outline is skipped.
+struct MappedCover
+{
+	std::uint64_t id{};
+	std::uint64_t platform_id{};
+	std::vector<Xz> cells;
+	bool shed{};
+	bool canopy{};
+	std::optional<double> height;
+	std::optional<double> roof_height;
+	std::optional<double> min_height;
 };
 
 bool is_rail_platform(const tags_t &tags);
@@ -260,12 +276,32 @@ std::vector<Xz> platform_cells(
 		const ProcessedElement &element, const StationTimeout &timeout = std::nullopt);
 std::vector<Platform> collect_platforms(const std::vector<ProcessedElement> &elements,
 		const StationTimeout &timeout = std::nullopt);
+std::vector<MappedCover> collect_mapped_covers(
+		const std::vector<ProcessedElement> &elements,
+		const std::vector<Platform> &platforms,
+		const std::unordered_set<std::uint64_t> &skipped_buildings,
+		const StationTimeout &timeout = std::nullopt);
+// Restore the non-platform remainder of station outlines replaced by mapped
+// sheds, matching Rust StationIndex::station_buildings.
+std::vector<std::pair<ProcessedElement, std::optional<std::uint64_t>>> station_buildings(
+		const std::vector<ProcessedElement> &elements,
+		const std::vector<MappedCover> &covers, const std::vector<Platform> &platforms,
+		const std::unordered_set<std::uint64_t> &replaced_ways,
+		const std::unordered_set<std::uint64_t> &taken_ways,
+		const std::unordered_set<std::uint64_t> &taken_relations,
+		const StationTimeout &timeout = std::nullopt);
+void render_mapped_covers(WorldEditor &editor, const std::vector<MappedCover> &covers,
+		const std::vector<Platform> &platforms,
+		const std::vector<ProcessedElement> &elements, const CoordinateBitmap &road_mask,
+		const CoordinateBitmap &rail_mask, int min_x, int min_z, int max_x, int max_z,
+		double scale = 1.0);
 // Render platform walking surfaces after the tile ground pass.
 void render_surface_platforms(WorldEditor &editor, const std::vector<Platform> &platforms,
 		const std::vector<ProcessedElement> &elements,
+		const std::vector<MappedCover> &mapped_covers,
 		const bridges::BridgeStructureMap &bridge_structures,
 		const CoordinateBitmap &road_mask, const CoordinateBitmap &building_footprints,
-		int min_x, int min_z, int max_x, int max_z);
+		int min_x, int min_z, int max_x, int max_z, double scale = 1.0);
 TrackBedIndex register_surface_platform_levels(WorldEditor &editor,
 		const std::vector<Platform> &platforms,
 		const std::vector<ProcessedElement> &elements,

@@ -64,6 +64,12 @@ struct TunnelApproach
 	bool full() const { return claims[0].has_value() && claims[1].has_value(); }
 };
 
+struct TunnelRoadBore
+{
+	std::vector<int> road_y;
+	std::vector<bool> shut;
+};
+
 class TunnelPortalMap
 {
 public:
@@ -74,6 +80,10 @@ public:
 	}
 	std::optional<TunnelApproach> approach(std::uint64_t way_id) const;
 	int drop_at(const std::pair<int, int> &point) const;
+	const TunnelRoadBore *bore(std::uint64_t way_id) const;
+	void plan_bores(const std::vector<ProcessedElement> &elements,
+			const WorldEditor &editor, const TunnelInternalEndpoints &internal,
+			double scale, const ::XZBBox *area = nullptr);
 
 private:
 	friend TunnelPortalMap collect_tunnel_portals(const std::vector<ProcessedElement> &,
@@ -82,6 +92,7 @@ private:
 	std::unordered_map<std::uint64_t, TunnelApproach> ways_;
 	std::unordered_map<std::pair<int, int>, int, TunnelPointHash> nodes_;
 	TunnelInternalEndpoints open_ends_;
+	std::unordered_map<std::uint64_t, TunnelRoadBore> bores_;
 };
 
 bool renders_as_highway_tunnel(const ProcessedWay &way);

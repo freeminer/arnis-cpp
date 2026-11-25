@@ -12,7 +12,12 @@
 #include "../water_depth.h"
 #include "../world_editor/floor_state.h"
 #include "bridges.h"
+#include "highways.h"
 #include "surfaces.h"
+#include "tunnel_grade.h"
+
+#include <map>
+#include <numeric>
 
 namespace arnis::highways
 {
@@ -23,6 +28,7 @@ int highway_block_range(const std::string &highway_type,
 namespace
 {
 constexpr int CEIL_OFFSET = 5, COVER_DROP = 7, RAMP_RUN = 3, LAYER_DROP = 7;
+constexpr double ROAD_TUNNEL_GRADE = 0.06;
 static_assert(COVER_DROP < water_depth::BORE_ROOM);
 
 int min_road_y()
@@ -158,6 +164,25 @@ bool beyond_portal(const std::vector<PortalFace> &faces, int x, int z)
 	return false;
 }
 
+std::vector<PortalFace> faces_near(const std::vector<PortalFace> &faces,
+		const std::vector<std::pair<int, int>> &points, std::size_t i, int wall)
+{
+	if (points.empty())
+		return {};
+	const auto last = points.size() - 1;
+	const auto reach = static_cast<std::size_t>(2 * wall + 2);
+	std::vector<PortalFace> nearby;
+	nearby.reserve(faces.size());
+	for (const auto &face : faces) {
+		if (face.at == points.front() && i > reach)
+			continue;
+		if (face.at == points.back() && last - i > reach)
+			continue;
+		nearby.push_back(face);
+	}
+	return nearby;
+}
+
 bool tunnel_bore_fits_impl(
 		const WorldEditor &editor, const ProcessedWay &way, double scale)
 {
@@ -173,6 +198,296 @@ bool tunnel_bore_fits_impl(
 	(void)terrain;
 	return std::any_of(cover.begin(), cover.end(),
 			[](int y) { return y - min_road_y() >= CEIL_OFFSET + 1; });
+}
+
+using TunnelEnd = std::pair<std::size_t, std::size_t>;
+using RoadBores = std::unordered_map<std::uint64_t, TunnelRoadBore>;
+
+std::size_t node_step(const ProcessedNode &a, const ProcessedNode &b)
+{
+	const auto abs_diff = [](int x, int y) {
+		const auto delta = static_cast<std::int64_t>(x) - y;
+		return static_cast<std::uint64_t>(delta < 0 ? -delta : delta);
+	};
+	return static_cast<std::size_t>(std::max(abs_diff(a.x, b.x), abs_diff(a.z, b.z)));
+}
+
+RoadBores plan_road_tunnels(const std::vector<ProcessedElement> &elements,
+		const WorldEditor &editor, const TunnelInternalEndpoints &internal,
+		const TunnelPortalMap &portals, double scale, const ::XZBBox *area)
+{
+	std::vector<const ProcessedWay *> ways;
+	for (const auto &element : elements)
+		if (element.is_way() && renders_as_highway_tunnel(element.as_way()) &&
+				tunnel_bore_fits_impl(editor, element.as_way(), scale))
+			ways.push_back(&element.as_way());
+	if (ways.empty())
+		return {};
+
+	std::vector<std::vector<std::pair<int, int>>> cells;
+	cells.reserve(ways.size());
+	for (const auto *way : ways)
+		cells.push_back(way_centerline(*way));
+	std::unordered_map<std::uint64_t, std::vector<TunnelEnd>> ending;
+	std::unordered_set<std::uint64_t> through;
+	for (std::size_t w = 0; w < ways.size(); ++w) {
+		const auto &nodes = ways[w]->nodes;
+		const std::size_t last = nodes.size() - 1;
+		for (std::size_t k = 0; k < nodes.size(); ++k) {
+			if (k == 0 || k == last)
+				ending[nodes[k].id].emplace_back(w, k == last ? 1 : 0);
+			else
+				through.insert(nodes[k].id);
+		}
+	}
+	auto heading = [&](std::size_t w, std::size_t e) {
+		const auto &c = cells[w];
+		const std::size_t reach = std::min<std::size_t>(6, c.size() - 1);
+		const auto from = e == 0 ? c.front() : c.back();
+		const auto to = e == 0 ? c[reach] : c[c.size() - 1 - reach];
+		return std::pair<double, double>{
+				double(to.first - from.first), double(to.second - from.second)};
+	};
+	std::map<TunnelEnd, TunnelEnd> paired;
+	for (const auto &[node, ends] : ending) {
+		if (through.contains(node) || ends.size() < 2)
+			continue;
+		std::optional<std::tuple<double, std::uint64_t, TunnelEnd, TunnelEnd>> best;
+		for (std::size_t k = 0; k < ends.size(); ++k)
+			for (std::size_t j = k + 1; j < ends.size(); ++j) {
+				const auto p = ends[k], q = ends[j];
+				if (p.first == q.first)
+					continue;
+				const auto a = heading(p.first, p.second), b = heading(q.first, q.second);
+				const double bend =
+						180.0 -
+						std::abs(std::atan2(a.first * b.second - a.second * b.first,
+								a.first * b.first + a.second * b.second)) *
+								180.0 / std::acos(-1.0);
+				const auto key = std::tuple{
+						bend, std::min(ways[p.first]->id, ways[q.first]->id), p, q};
+				if (!best || key < *best)
+					best = key;
+			}
+		if (best && (ends.size() == 2 || std::get<0>(*best) <= 60.0)) {
+			const auto p = std::get<2>(*best), q = std::get<3>(*best);
+			paired[p] = q;
+			paired[q] = p;
+		}
+	}
+	const auto runs = tunnel_grade::chains(
+			ways.size(), [&](std::size_t w, std::size_t e) -> std::optional<TunnelEnd> {
+				auto it = paired.find({w, e});
+				return it == paired.end() ? std::nullopt
+										  : std::optional<TunnelEnd>(it->second);
+			});
+	std::vector<std::pair<std::size_t, std::uint64_t>> sizes;
+	std::vector<std::vector<std::uint64_t>> run_nodes;
+	for (const auto &run : runs) {
+		std::size_t count = 0;
+		std::uint64_t least = std::numeric_limits<std::uint64_t>::max();
+		std::vector<std::uint64_t> ids;
+		for (const auto &[w, reverse] : run) {
+			(void)reverse;
+			count += cells[w].size();
+			least = std::min(least, ways[w]->id);
+			for (const auto &node : ways[w]->nodes)
+				ids.push_back(node.id);
+		}
+		sizes.emplace_back(count, least);
+		run_nodes.push_back(std::move(ids));
+	}
+	std::vector<int> wall_off;
+	wall_off.reserve(ways.size());
+	for (const auto *way : ways)
+		wall_off.push_back(
+				highway_block_range(way->tags.get("highway"), way->tags, scale) + 1);
+
+	std::unordered_set<std::uint64_t> end_ids;
+	for (const auto *way : ways) {
+		end_ids.insert(way->nodes.front().id);
+		end_ids.insert(way->nodes.back().id);
+	}
+	std::unordered_map<std::uint64_t, std::unordered_set<std::uint64_t>> meeting;
+	auto collect_meetings = [&](const ProcessedWay &way) {
+		for (const auto &node : way.nodes)
+			if (end_ids.contains(node.id))
+				meeting[node.id].insert(way.id);
+	};
+	for (const auto &element : elements) {
+		if (element.is_way())
+			collect_meetings(element.as_way());
+		else if (element.is_relation())
+			for (const auto &member : element.as_relation().members)
+				if (member.way)
+					collect_meetings(*member.way);
+	}
+	auto leads_on = [&](const ProcessedNode &node) {
+		const auto found = meeting.find(node.id);
+		const auto entrance = node.tags.find("entrance");
+		return (found != meeting.end() && found->second.size() > 1) ||
+			   (entrance != node.tags.end() && entrance->second != "emergency");
+	};
+
+	const int floor = min_road_y();
+	std::unordered_map<std::uint64_t, int> solved;
+	tunnel_grade::Beside beside;
+	RoadBores output;
+	for (const std::size_t r : tunnel_grade::planning_order(sizes, run_nodes)) {
+		const auto &run = runs[r];
+		std::vector<std::pair<int, int>> path;
+		std::vector<std::size_t> owner;
+		struct Piece
+		{
+			std::size_t way, start;
+			bool reverse;
+		};
+		std::vector<Piece> pieces;
+		for (const auto &[w, reverse] : run) {
+			auto own = cells[w];
+			if (reverse)
+				std::reverse(own.begin(), own.end());
+			const std::size_t skip =
+					!path.empty() && !own.empty() && path.back() == own.front();
+			pieces.push_back({w, path.size() - skip, reverse});
+			path.insert(path.end(), own.begin() + skip, own.end());
+			owner.resize(path.size(), w);
+		}
+		const std::size_t n = path.size();
+		if (n < 2)
+			continue;
+		auto at = [&](const Piece &piece, std::size_t j) {
+			return piece.reverse ? piece.start + cells[piece.way].size() - 1 - j
+								 : piece.start + j;
+		};
+		std::vector<int> cover_drop(n), terrain(n), cover(n);
+		std::vector<std::optional<int>> bed(n);
+		for (std::size_t i = 0; i < n; ++i) {
+			const auto *way = ways[owner[i]];
+			cover_drop[i] = COVER_DROP + layer_extra(*way);
+			const auto [x, z] = path[i];
+			terrain[i] = terrain_or_ground(editor, x, z);
+			cover[i] =
+					footprint_min_terrain(editor, x, z, wall_off[owner[i]], terrain[i]);
+			if (auto b = editor.lowest_carved_bed(x, z, wall_off[owner[i]]);
+					b && *b < cover[i])
+				bed[i] = *b;
+		}
+		std::vector<double> ceiling(n), top(n);
+		for (std::size_t i = 0; i < n; ++i) {
+			ceiling[i] = double(bed[i].value_or(cover[i]) - cover_drop[i]);
+			top[i] = double(bed[i] ? ceiling[i] : terrain[i]);
+		}
+		const std::array<bool, 2> portal{
+				!internal.contains(path.front()), !internal.contains(path.back())};
+		std::vector<std::optional<int>> pins(n);
+		for (const auto [i, open] : {std::pair<std::size_t, bool>{0, portal[0]},
+					 std::pair<std::size_t, bool>{n - 1, portal[1]}})
+			if (open)
+				pins[i] = std::max(terrain[i] - portals.drop_at(path[i]), floor);
+		std::vector<std::pair<std::size_t, int>> held;
+		for (const auto &piece : pieces) {
+			const auto &way = *ways[piece.way];
+			std::size_t j = 0;
+			for (std::size_t k = 0; k < way.nodes.size(); ++k) {
+				if (k > 0) {
+					const auto &a = way.nodes[k - 1];
+					const auto &b = way.nodes[k];
+					j += node_step(a, b);
+				}
+				if (auto it = solved.find(way.nodes[k].id); it != solved.end()) {
+					const auto i = at(piece, std::min(j, cells[piece.way].size() - 1));
+					pins[i] = it->second;
+					held.emplace_back(i, it->second);
+				}
+			}
+		}
+		auto endpoint_node = [&](std::size_t end) -> const ProcessedNode & {
+			const Piece &piece = end == 0 ? pieces.front() : pieces.back();
+			const auto &nodes = ways[piece.way]->nodes;
+			const bool choose_last = (end == 0) == piece.reverse;
+			return choose_last ? nodes.back() : nodes.front();
+		};
+		for (std::size_t e = 0; e < 2; ++e) {
+			const std::size_t i = e == 0 ? 0 : n - 1;
+			if (!portal[e] || leads_on(endpoint_node(e)) ||
+					std::any_of(held.begin(), held.end(),
+							[&](const auto &h) { return h.first == i; }))
+				continue;
+			std::optional<int> ramp;
+			for (const auto &[j, level] : held) {
+				const int candidate =
+						level +
+						static_cast<int>(std::max(i, j) - std::min(i, j)) / RAMP_RUN;
+				if (!ramp || candidate < *ramp)
+					ramp = candidate;
+			}
+			if (pins[i] && ramp)
+				pins[i] = std::min(*pins[i], *ramp);
+		}
+		tunnel_grade::pin_area_edges(pins, path, area,
+				[&](std::size_t i) { return std::max(cover[i] - cover_drop[i], floor); });
+		const int depth = *std::max_element(cover_drop.begin(), cover_drop.end());
+		const auto bore = tunnel_grade::Bore::make(
+				n, depth, ROAD_TUNNEL_GRADE, 1.0 / RAMP_RUN, floor);
+		std::vector<std::optional<double>> fixed;
+		fixed.reserve(n);
+		for (const auto &pin : pins)
+			fixed.push_back(pin ? std::optional<double>(*pin) : std::nullopt);
+		auto target = tunnel_grade::grade_line(ceiling, top, fixed, portal, bore);
+		const int reach =
+				2 * std::accumulate(run.begin(), run.end(), 1,
+							[&](int max_wall, const auto &piece) {
+								return std::max(max_wall, wall_off[piece.first]);
+							});
+		const auto shared = beside.pins(path, target, reach, portal);
+		if (std::any_of(shared.begin(), shared.end(),
+					[](const auto &p) { return p.has_value(); })) {
+			for (std::size_t i = 0; i < n; ++i)
+				if (!fixed[i] && shared[i])
+					fixed[i] = shared[i];
+			target = tunnel_grade::grade_line(ceiling, top, fixed, portal, bore);
+		}
+		std::vector<int> road_y(n);
+		for (std::size_t i = 0; i < n; ++i)
+			road_y[i] = std::max(
+					floor, std::min(terrain[i], static_cast<int>(std::round(target[i]))));
+		tunnel_grade::walkable(road_y, pins, 1);
+		std::vector<bool> bare(n);
+		for (std::size_t i = 0; i < n; ++i)
+			bare[i] = cover[i] - road_y[i] < CEIL_OFFSET + 1;
+		const auto open =
+				tunnel_grade::portal_cuttings(bare, portal, tunnel_grade::CUTTING_GAP);
+		std::vector<double> levels;
+		levels.reserve(n);
+		for (int level : road_y)
+			levels.push_back(level);
+		beside.add(path, levels);
+		for (const auto &piece : pieces) {
+			const auto &way = *ways[piece.way];
+			std::size_t j = 0;
+			for (std::size_t k = 0; k < way.nodes.size(); ++k) {
+				if (k > 0) {
+					const auto &a = way.nodes[k - 1];
+					const auto &b = way.nodes[k];
+					j += node_step(a, b);
+				}
+				solved[way.nodes[k].id] =
+						road_y[at(piece, std::min(j, cells[piece.way].size() - 1))];
+			}
+			const auto len = cells[piece.way].size();
+			TunnelRoadBore result;
+			result.road_y.reserve(len);
+			result.shut.reserve(len);
+			for (std::size_t j = 0; j < len; ++j) {
+				const auto i = at(piece, j);
+				result.road_y.push_back(road_y[i]);
+				result.shut.push_back(bare[i] && !open[i]);
+			}
+			output[way.id] = std::move(result);
+		}
+	}
+	return output;
 }
 
 }
@@ -214,6 +529,20 @@ int TunnelPortalMap::drop_at(const std::pair<int, int> &point) const
 	if (auto it = nodes_.find(point); it != nodes_.end())
 		return it->second;
 	return 0;
+}
+
+const TunnelRoadBore *TunnelPortalMap::bore(std::uint64_t way_id) const
+{
+	if (auto it = bores_.find(way_id); it != bores_.end())
+		return &it->second;
+	return nullptr;
+}
+
+void TunnelPortalMap::plan_bores(const std::vector<ProcessedElement> &elements,
+		const WorldEditor &editor, const TunnelInternalEndpoints &internal, double scale,
+		const ::XZBBox *area)
+{
+	bores_ = plan_road_tunnels(elements, editor, internal, *this, scale, area);
 }
 
 bool renders_as_highway_tunnel(const ProcessedWay &way)
@@ -281,7 +610,7 @@ TunnelPortalMap collect_tunnel_portals(const std::vector<ProcessedElement> &elem
 		if (renders_as_highway_tunnel(way)) {
 			if (tunnel_bore_fits_impl(editor, way, scale))
 				tunnels.push_back(&way);
-		} else {
+		} else if (surface_highway_type(way)) {
 			surface.push_back(&way);
 		}
 	}
@@ -415,11 +744,14 @@ CoordinateBitmap collect_tunnel_footprint(const std::vector<ProcessedElement> &e
 		if (!tunnel_bore_fits_impl(editor, way, scale))
 			continue;
 		const auto faces = portal_faces(points, internal);
-		for (const auto &[x, z] : points)
+		for (std::size_t i = 0; i < points.size(); ++i) {
+			const auto [x, z] = points[i];
+			const auto nearby_faces = faces_near(faces, points, i, wall);
 			for (int dx = -wall; dx <= wall; ++dx)
 				for (int dz = -wall; dz <= wall; ++dz)
-					if (!beyond_portal(faces, x + dx, z + dz))
+					if (!beyond_portal(nearby_faces, x + dx, z + dz))
 						result.set(x + dx, z + dz);
+		}
 	}
 	return result;
 }
@@ -437,99 +769,27 @@ bool generate_highway_tunnel_shell(WorldEditor &editor, const ProcessedWay &way,
 	const int wall = hw + 1;
 	const auto [terrain, cover] = tunnel_cover_profile(editor, pts, wall);
 	const size_t last = pts.size() - 1;
-	// Water is carved down to its bed after the tunnel shell is planned. Aim the
-	// bore below the deepest bed across its footprint so the later water pass
-	// cannot leave the road roof standing in the channel.
-	std::vector<int> aim_y;
-	aim_y.reserve(pts.size());
-	for (std::size_t i = 0; i < pts.size(); ++i) {
-		const auto [x, z] = pts[i];
-		const int surface = cover[i];
-		const auto bed = editor.lowest_carved_bed(x, z, wall);
-		aim_y.push_back(bed ? std::min(*bed, surface) : surface);
-	}
-	const bool start_internal = internal.contains(pts.front()),
-			   end_internal = internal.contains(pts.back());
-	const int extra = layer_extra(way);
 	std::string type = way.tags.get("highway");
 	if (type.empty())
 		type = "road";
 	if (std::none_of(cover.begin(), cover.end(),
 				[](int y) { return y - min_road_y() >= CEIL_OFFSET + 1; }))
 		return false;
-	std::vector<int> road(pts.size());
-	const int start_drop = start_internal ? 0 : portals.drop_at(pts.front());
-	const int end_drop = end_internal ? 0 : portals.drop_at(pts.back());
-	for (size_t i = 0; i < pts.size(); ++i) {
-		// Keep Rust's f32 interpolation: using double changes rounding on long
-		// centerlines and can introduce a one-block grade mismatch between ports.
-		const float denom = static_cast<float>(std::max<std::size_t>(1, last));
-		const float t = static_cast<float>(i) / denom;
-		const int grade = static_cast<int>(
-				std::round(static_cast<float>(terrain.front()) +
-						   static_cast<float>(terrain.back() - terrain.front()) * t));
-		const int cover_drop = COVER_DROP + extra;
-		const int desired = std::min(grade, aim_y[i] - cover_drop);
-		const int rs = start_internal ? INT_MIN
-									  : terrain.front() - start_drop -
-												static_cast<int>(i) / RAMP_RUN;
-		const int re = end_internal ? INT_MIN
-									: terrain.back() - end_drop -
-											  static_cast<int>(last - i) / RAMP_RUN;
-		road[i] = std::min(terrain[i], std::max(desired, std::max(rs, re)));
+	RoadBores lone;
+	const TunnelRoadBore *bore = portals.bore(way.id);
+	if (!bore) {
+		lone = plan_road_tunnels(
+				{ProcessedElement(way)}, editor, internal, portals, args.scale, nullptr);
+		if (auto it = lone.find(way.id); it != lone.end())
+			bore = &it->second;
 	}
-	for (size_t i = 1; i < road.size(); ++i)
-		road[i] = std::min(road[i], road[i - 1] + 1);
-	for (size_t i = last; i-- > 0;)
-		road[i] = std::min(road[i], road[i + 1] + 1);
-	// Rust's grade solver keeps one continuous valley rather than allowing
-	// several DEM-induced humps inside the bore.
-	const auto valley = std::min_element(road.begin(), road.end());
-	for (auto it = road.begin() + 1; it <= valley; ++it)
-		*it = std::min(*it, *(it - 1));
-	for (auto it = valley; it + 1 != road.end(); ++it)
-		*it = std::min(*it, *(it + 1));
-	for (auto &y : road)
-		y = std::max(y, min_road_y());
-
-	// Close short uncovered runs within a bore.  End runs are portals, but a
-	// brief interior DEM dip should deepen the road instead of cutting a hole
-	// through the roof.
+	if (!bore || bore->road_y.size() != pts.size() || bore->shut.size() != pts.size())
+		return false;
+	const auto &road = bore->road_y;
 	std::vector<bool> covered(road.size());
-	for (size_t i = 0; i < road.size(); ++i)
-		covered[i] = cover[i] - road[i] >= CEIL_OFFSET + 1;
-	const size_t close_run = static_cast<size_t>(2 * hw + 3);
-	bool deepened = false;
-	for (size_t begin = 0; begin < covered.size();) {
-		if (covered[begin]) {
-			++begin;
-			continue;
-		}
-		size_t end = begin;
-		while (end < covered.size() && !covered[end])
-			++end;
-		if (begin != 0 && end != covered.size() && end - begin < close_run) {
-			for (size_t j = begin; j < end; ++j) {
-				const int target = std::max(min_road_y(), cover[j] - CEIL_OFFSET - 1);
-				if (target < road[j]) {
-					road[j] = target;
-					deepened = true;
-				}
-			}
-		}
-		begin = end;
-	}
-	if (deepened) {
-		for (size_t i = 1; i < road.size(); ++i)
-			road[i] = std::min(road[i], road[i - 1] + 1);
-		for (size_t i = last; i-- > 0;)
-			road[i] = std::min(road[i], road[i + 1] + 1);
-		for (auto &y : road)
-			y = std::max(y, min_road_y());
-		for (size_t i = 0; i < road.size(); ++i)
-			covered[i] = cover[i] - road[i] >= CEIL_OFFSET + 1;
-	}
-	const auto faces = portal_faces(pts, internal);
+	for (std::size_t i = 0; i < road.size(); ++i)
+		covered[i] = bore->shut[i] || cover[i] - road[i] >= CEIL_OFFSET + 1;
+	const auto portal_faces_all = portal_faces(pts, internal);
 	static const std::vector<Block> path_default{DIRT_PATH};
 	static const std::vector<Block> pedestrian_default{GRAY_CONCRETE};
 	static const std::vector<Block> road_default{GRAY_CONCRETE_POWDER, CYAN_TERRACOTTA};
@@ -544,6 +804,7 @@ bool generate_highway_tunnel_shell(WorldEditor &editor, const ProcessedWay &way,
 		palette = surfaces::get_blocks_for_surface_way(way, defaults);
 	for (size_t i = 0; i < pts.size(); ++i) {
 		auto [x, z] = pts[i];
+		const auto faces = faces_near(portal_faces_all, pts, i, wall);
 		const int ry = road[i], ty = terrain[i];
 		const bool cell_covered = covered[i];
 		int carve_top = ry + CEIL_OFFSET - 1;
@@ -564,8 +825,10 @@ bool generate_highway_tunnel_shell(WorldEditor &editor, const ProcessedWay &way,
 						editor.terrain_level(x + dx, z + dz).value_or(terrain[i]);
 				const bool carries_road = std::abs(dx) <= hw && std::abs(dz) <= hw;
 				const int column_top =
-						carries_road ? std::max(ry - 1, std::min(top, column_terrain - 1))
-									 : std::min(top, column_terrain - 1);
+						bore->shut[i] ? top
+						: carries_road
+								? std::max(ry - 1, std::min(top, column_terrain - 1))
+								: std::min(top, column_terrain - 1);
 				if (column_top < ry - 1)
 					continue;
 				for (int y = ry - 1; y <= column_top; ++y) {

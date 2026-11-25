@@ -476,6 +476,10 @@ static void generate_natural_area(WorldEditor &editor, const ProcessedElement &e
 			// owned clip-margin cells must still pass through this loop.
 			if (!editor.in_bounds(x, z) && !editor.owns(x, z))
 				continue;
+			if (natural_type == "wood" || natural_type == "scrub" ||
+					natural_type == "grassland" || natural_type == "heath" ||
+					natural_type == "wetland")
+				editor.mark_ground(GroundMark::Wild, x, z);
 			const auto climate = editor.local_climate(x, z).value_or(area_climate);
 			const bool arid = natural_type == "sand" &&
 							  (climate == biome::Climate::HotDesert ||

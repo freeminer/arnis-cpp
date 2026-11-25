@@ -66,16 +66,18 @@ public:
 ept::ReadResult read_ept(const source::Sheet &source, std::int32_t tile_east,
 		std::int32_t tile_north, const std::vector<bool> &wanted, const std::string &urls,
 		Tile &target);
+copc::ReadResult read_copc(const source::Sheet &source, std::int32_t tile_east,
+		std::int32_t tile_north, const std::vector<bool> &wanted, const std::string &urls,
+		Tile &target);
 
-// Read an uncompressed LAS file in bounded record batches. LAZ records return
-// an Unusable failure until a native LASzip-compatible decoder is available.
+// Read a LAS or LAZ file in bounded record batches. Compressed LAZ requires
+// optional LASzip support at configure time.
 fetch::Result<Tile> measure_las_file(const std::filesystem::path &path,
 		const source::Sheet &source, std::int32_t tile_east, std::int32_t tile_north,
 		const std::string &origin);
 
-// Return cached measurements or acquire and measure a source tile. Whole LAS,
-// deflate/stored ZIPs containing ordinary LAS, and EPT are supported here;
-// compressed COPC/LAZ still needs a LASzip-compatible point decoder.
+// Return cached measurements or acquire and measure a source tile. COPC and
+// EPT use ranged reads; whole LAS/LAZ files and supported ZIPs use downloads.
 fetch::Result<std::optional<Tile>> fetch_tile(const std::filesystem::path &root,
 		const source::Sheet &source, std::int32_t tile_east, std::int32_t tile_north,
 		const std::vector<bool> &wanted, const std::vector<std::string> &urls);

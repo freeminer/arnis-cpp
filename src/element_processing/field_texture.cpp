@@ -1,6 +1,7 @@
 #include "field_texture.h"
 
-#include "../clipping.h"
+#include "../../../arnis_types.h"
+#include "area_layout.h"
 #include "../ground_generation.h"
 #include "../land_cover/land_cover.h"
 #include "../../../arnis_world_editor.h"
@@ -11,6 +12,7 @@
 #include <cctype>
 #include <limits>
 #include <string>
+#include <sstream>
 
 namespace arnis::field_texture
 {
@@ -83,6 +85,21 @@ std::int64_t euclidean_div(std::int64_t value, std::int64_t divisor)
 	return remainder < 0 ? quotient - 1 : quotient;
 }
 } // namespace
+
+std::optional<std::pair<std::string, std::string>> frame_tag(
+		const std::vector<ProcessedNode> &nodes)
+{
+	const auto frame = element_processing::area_layout::Frame::of(nodes);
+	if (!frame)
+		return std::nullopt;
+	std::ostringstream value;
+	value.precision(std::numeric_limits<double>::max_digits10);
+	value << frame->along.first << ' ' << frame->along.second << ' '
+		  << frame->across.first << ' ' << frame->across.second << ' '
+		  << frame->along_range.first << ' ' << frame->along_range.second << ' '
+		  << frame->across_range.first << ' ' << frame->across_range.second;
+	return std::pair<std::string, std::string>{FRAME_TAG, value.str()};
+}
 
 Plot Parameters::plot(std::uint64_t key, bool rows_along_x) const
 {
@@ -257,48 +274,41 @@ Block Plot::crop_block(int x, int z, std::uint64_t roll) const
 std::optional<FieldLayout> FieldLayout::make(FieldPreset preset, double scale,
 		std::uint64_t id, const std::vector<ProcessedNode> &nodes)
 {
+	const auto frame = element_processing::area_layout::Frame::of(nodes);
+	return frame ? make_with_frame(preset, scale, id, *frame) : std::nullopt;
+}
+
+std::optional<FieldLayout> FieldLayout::make_for_way(
+		FieldPreset preset, double scale, const ProcessedWay &way)
+{
+	if (const auto it = way.tags.find(FRAME_TAG); it != way.tags.end()) {
+		std::istringstream input(it->second);
+		element_processing::area_layout::Frame frame;
+		if (input >> frame.along.first >> frame.along.second >> frame.across.first >>
+				frame.across.second >> frame.along_range.first >>
+				frame.along_range.second >> frame.across_range.first >>
+				frame.across_range.second) {
+			std::string trailing;
+			if (!(input >> trailing))
+				return make_with_frame(preset, scale, way.id, frame);
+		}
+	}
+	return make(preset, scale, way.id, way.nodes);
+}
+
+std::optional<FieldLayout> FieldLayout::make_with_frame(FieldPreset preset, double scale,
+		std::uint64_t id, const element_processing::area_layout::Frame &frame)
+{
 	const auto params = parameters(preset);
 	if (!params)
 		return std::nullopt;
 	scale = sane_scale(scale);
-	double c = 0.0, s = 0.0;
-	for (std::size_t i = 1; i < nodes.size(); ++i) {
-		if (clipping::is_invented_node_id(nodes[i - 1].id) &&
-				clipping::is_invented_node_id(nodes[i].id))
-			continue;
-		const double dx = static_cast<double>(nodes[i].x) - nodes[i - 1].x;
-		const double dz = static_cast<double>(nodes[i].z) - nodes[i - 1].z;
-		const double segment = std::hypot(dx, dz);
-		if (segment >= 1.0) {
-			const double angle = 4.0 * std::atan2(dz, dx);
-			c += segment * std::cos(angle);
-			s += segment * std::sin(angle);
-		}
-	}
-	const double angle = std::atan2(s, c) / 4.0;
-	const double along_x = std::cos(angle), along_z = std::sin(angle);
-	const double across_x = -along_z, across_z = along_x;
-	auto extent = [&nodes](double dx, double dz) {
-		std::pair<double, double> range{
-				std::numeric_limits<double>::max(), -std::numeric_limits<double>::max()};
-		for (const auto &node : nodes) {
-			const double p = dx * node.x + dz * node.z;
-			range.first = std::min(range.first, p);
-			range.second = std::max(range.second, p);
-		}
-		return range;
-	};
-	const auto eu = extent(along_x, along_z);
-	const auto ev = extent(across_x, across_z);
-	if (nodes.empty())
-		return std::nullopt;
-	const bool use_u = eu.second - eu.first >= ev.second - ev.first;
-	const double ax = use_u ? along_x : across_x;
-	const double az = use_u ? along_z : across_z;
-	const double cx = use_u ? across_x : along_x;
-	const double cz = use_u ? across_z : along_z;
-	const auto ea = use_u ? eu : ev;
-	const auto ec = use_u ? ev : eu;
+	const double ax = frame.along.first;
+	const double az = frame.along.second;
+	const double cx = frame.across.first;
+	const double cz = frame.across.second;
+	const auto ea = frame.along_range;
+	const auto ec = frame.across_range;
 	const double width = params->strip_blocks(scale, mix(id ^ 0x57171D7AULL));
 	const double length = std::max(params->length_m * scale, MIN_LENGTH_BLOCKS);
 	const auto n_across = std::max<std::int64_t>(

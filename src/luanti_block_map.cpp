@@ -1322,6 +1322,12 @@ LuantiNode to_luanti_node(
 		return {"mcl_trees:stripped_warped", 0};
 	case 526:
 		return {"mcl_trees:bark_stripped_warped", 0};
+	case 527:
+		return {"air", 0};
+	case 528:
+		return {"mcl_wool:lime", 0};
+	case 529:
+		return {"mcl_colorblocks:concrete_powder_lime", 0};
 	default:
 		return {"mcl_core:stone", 0};
 	}

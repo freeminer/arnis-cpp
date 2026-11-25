@@ -1,18 +1,32 @@
 #include "landmarks.h"
+#include "args.h"
 #include "assets_root.h"
 #include "../../arnis_adapter.h"
 #include "models_3d/pipeline.h"
 #include "structures/schem_decoder.h"
 #include "structures/elizabeth_tower.h"
 #include "structures/hollywood_sign.h"
+#include "structures/stonehenge.h"
+#include "structures/colosseum.h"
+#include "structures/brandenburger_tor.h"
+#include "structures/elbphilharmonie.h"
+#include "structures/sydney_opera_house.h"
+#include "structures/reichstag.h"
+#include "element_processing/connected_blocks.h"
+#include "ground_decoration.h"
 #include "unicode_text.h"
 #include "world_editor/floor_state.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <exception>
+#include <iostream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <numeric>
+#include <string_view>
 #include <tuple>
 
 namespace arnis::landmarks
@@ -47,9 +61,12 @@ std::vector<std::pair<int, int>> points(const ProcessedElement &element)
 		for (const auto &node : element.as_way().nodes)
 			result.push_back({node.x, node.z});
 	else if (element.is_relation())
-		for (const auto &member : element.as_relation().members)
+		for (const auto &member : element.as_relation().members) {
+			if (!member.way)
+				continue;
 			for (const auto &node : member.way->nodes)
 				result.push_back({node.x, node.z});
+		}
 	return result;
 }
 
@@ -61,22 +78,6 @@ bool replaceable(const ProcessedElement &element)
 	const auto leisure = tag(element, "leisure");
 	return leisure == "stadium" || leisure == "pitch" || leisure == "track" ||
 		   leisure == "sports_centre";
-}
-
-std::vector<std::pair<int, int>> regions_around(int x, int z, int radius)
-{
-	// Rust's region-key conversion floors across zero.  A signed right shift
-	// truncates differently on some hosts (and is implementation-defined), so
-	// keep the landmark residency set correct for western/southern coordinates.
-	auto region_floor = [](int value) {
-		const auto wide = static_cast<long long>(value);
-		return static_cast<int>(wide >= 0 ? wide / 512 : -((-wide + 511) / 512));
-	};
-	std::vector<std::pair<int, int>> out;
-	for (int rz = region_floor(z - radius); rz <= region_floor(z + radius); ++rz)
-		for (int rx = region_floor(x - radius); rx <= region_floor(x + radius); ++rx)
-			out.push_back({rx, rz});
-	return out;
 }
 
 std::pair<double, double> rotate(double x, double z, double degrees)
@@ -107,6 +108,53 @@ std::shared_ptr<const structures::PalettizedSchematic> hollywood_sign_model()
 	return model;
 }
 
+std::shared_ptr<const structures::PalettizedSchematic> stonehenge_model()
+{
+	static const auto model = std::make_shared<const structures::PalettizedSchematic>(
+			structures::stonehenge::build());
+	return model;
+}
+
+std::shared_ptr<const structures::PalettizedSchematic> colosseum_model()
+{
+	static const auto model = std::make_shared<const structures::PalettizedSchematic>(
+			structures::colosseum::build());
+	return model;
+}
+
+std::shared_ptr<const structures::PalettizedSchematic> brandenburger_tor_model()
+{
+	static const auto model = std::make_shared<const structures::PalettizedSchematic>(
+			structures::brandenburger_tor::build());
+	return model;
+}
+
+std::shared_ptr<const structures::PalettizedSchematic> elbphilharmonie_model()
+{
+	static const auto model = std::make_shared<const structures::PalettizedSchematic>(
+			structures::elbphilharmonie::build());
+	return model;
+}
+
+std::shared_ptr<const structures::PalettizedSchematic> sydney_opera_house_model()
+{
+	static const auto model = std::make_shared<const structures::PalettizedSchematic>(
+			structures::sydney_opera_house::build());
+	return model;
+}
+
+std::shared_ptr<const structures::PalettizedSchematic> reichstag_model()
+{
+	static const auto model = std::make_shared<const structures::PalettizedSchematic>(
+			structures::reichstag::build());
+	return model;
+}
+
+int scaled_ground_offset(const Landmark &landmark, double scale)
+{
+	return static_cast<int>(std::lround(landmark.ground_offset * scale));
+}
+
 int median_base_y(WorldEditor &editor, const Placement &placement, double scale,
 		double rotation_degrees)
 {
@@ -126,7 +174,7 @@ int median_base_y(WorldEditor &editor, const Placement &placement, double scale,
 							int(std::lround(placement.world_z + dz))));
 		}
 	std::nth_element(levels.begin(), levels.begin() + levels.size() / 2, levels.end());
-	return std::max(levels[levels.size() / 2] + 1 + landmark.ground_offset,
+	return std::max(levels[levels.size() / 2] + 1 + scaled_ground_offset(landmark, scale),
 			world_editor::min_y() + 2);
 }
 
@@ -134,12 +182,14 @@ using ModelVoxel = structures::ColumnVoxel;
 
 struct LandmarkModel
 {
-	std::shared_ptr<const structures::PalettizedSchematic> schematic;
+	std::shared_ptr<structures::PalettizedSchematic> schematic;
 	// Sorted indices make columns contiguous without duplicating the compact
 	// palette-indexed voxel records held by the shared asset cache.
 	std::vector<std::uint32_t> voxel_order;
 	std::vector<std::pair<std::uint32_t, std::uint32_t>> columns;
 	std::vector<std::uint8_t> excavated;
+	std::vector<std::uint32_t> terrain_parts;
+	std::size_t terrain_part_count = 0;
 	int min_x = 0, max_x = -1, min_z = 0, max_z = -1, max_y = 0;
 
 	std::size_t slot(int x, int z) const
@@ -162,11 +212,266 @@ struct LandmarkModel
 	}
 };
 
-LandmarkModel make_model(std::shared_ptr<const structures::PalettizedSchematic> schematic,
+constexpr std::uint32_t DRAPED_COLUMN = std::numeric_limits<std::uint32_t>::max();
+
+struct ModelColumn
+{
+	const std::uint32_t *indices = nullptr;
+	std::size_t count = 0;
+};
+
+struct CoveredColumns
+{
+	std::vector<ModelColumn> columns;
+	std::uint32_t part = DRAPED_COLUMN;
+};
+
+std::pair<double, double> to_model_xz(const Placement &placement, double scale,
+		double rotation_degrees, double wx, double wz)
+{
+	const double dx = (wx - placement.world_x) / scale;
+	const double dz = (wz - placement.world_z) / scale;
+	const auto [rx, rz] = rotate(dx, dz, -rotation_degrees);
+	return {placement.landmark->anchor_x + rx, placement.landmark->anchor_z + rz};
+}
+
+std::pair<double, double> to_world_xz(const Placement &placement, double scale,
+		double rotation_degrees, double mx, double mz)
+{
+	const auto [dx, dz] = rotate((mx - placement.landmark->anchor_x) * scale,
+			(mz - placement.landmark->anchor_z) * scale, rotation_degrees);
+	return {placement.world_x + dx, placement.world_z + dz};
+}
+
+std::optional<CoveredColumns> covering_columns(const LandmarkModel &model,
+		const Placement &placement, double scale, double rotation_degrees, int wx, int wz)
+{
+	auto at = [&](int x, int z) -> std::optional<std::pair<ModelColumn, std::uint32_t>> {
+		auto [indices, count] = model.column(x, z);
+		if (!indices || count == 0)
+			return std::nullopt;
+		return std::pair{
+				ModelColumn{indices, count}, model.terrain_parts[model.slot(x, z)]};
+	};
+	auto [mx, mz] = to_model_xz(placement, scale, rotation_degrees,
+			static_cast<double>(wx) + 0.5, static_cast<double>(wz) + 0.5);
+	auto centre = [&]() -> std::optional<CoveredColumns> {
+		auto value =
+				at(static_cast<int>(std::floor(mx)), static_cast<int>(std::floor(mz)));
+		if (!value)
+			return std::nullopt;
+		return CoveredColumns{{value->first}, value->second};
+	};
+	if (scale >= 1.0)
+		return centre();
+
+	const std::array<std::pair<double, double>, 4> corners{
+			{{0.0, 0.0}, {1.0, 0.0}, {0.0, 1.0}, {1.0, 1.0}}};
+	std::array<std::pair<double, double>, 4> source_corners;
+	for (std::size_t i = 0; i < corners.size(); ++i)
+		source_corners[i] = to_model_xz(placement, scale, rotation_degrees,
+				wx + corners[i].first, wz + corners[i].second);
+	auto span = [&](bool x_axis) {
+		double low = std::numeric_limits<double>::infinity();
+		double high = -std::numeric_limits<double>::infinity();
+		for (const auto &[x, z] : source_corners) {
+			const double value = x_axis ? x : z;
+			low = std::min(low, value);
+			high = std::max(high, value);
+		}
+		return std::pair{
+				static_cast<int>(std::floor(low)), static_cast<int>(std::ceil(high))};
+	};
+	const auto [x0, x1] = span(true);
+	const auto [z0, z1] = span(false);
+	CoveredColumns covered;
+	std::vector<std::pair<ModelColumn, std::uint32_t>> ranked;
+	bool found = false;
+	for (int z = z0; z <= z1; ++z)
+		for (int x = x0; x <= x1; ++x) {
+			auto [cx, cz] = to_world_xz(placement, scale, rotation_degrees,
+					static_cast<double>(x) + 0.5, static_cast<double>(z) + 0.5);
+			if (static_cast<int>(std::floor(cx)) != wx ||
+					static_cast<int>(std::floor(cz)) != wz)
+				continue;
+			// Rust distinguishes an empty model cell from a world cell that no
+			// model-cell centre reaches. The latter may use the centre-sample
+			// fallback; the former must remain empty.
+			found = true;
+			if (auto column = at(x, z))
+				ranked.push_back(*column);
+		}
+	if (ranked.empty()) {
+		if (found)
+			return std::nullopt;
+		return centre();
+	}
+	auto rank = [&](const auto &entry) {
+		const auto &column = entry.first;
+		const auto highest = model.voxel(column.indices[column.count - 1]).y;
+		return std::pair{highest, column.count};
+	};
+	std::stable_sort(ranked.begin(), ranked.end(),
+			[&](const auto &a, const auto &b) { return rank(a) < rank(b); });
+	covered.part = ranked.back().second;
+	covered.columns.reserve(ranked.size());
+	for (const auto &[column, part] : ranked) {
+		(void)part;
+		covered.columns.push_back(column);
+	}
+	return covered;
+}
+
+struct ComposedColumn
+{
+	int low = 0;
+	std::vector<std::optional<std::uint8_t>> layers;
+};
+
+ComposedColumn compose_columns(const LandmarkModel &model,
+		const std::vector<ModelColumn> &columns, int ground_y, double scale,
+		const std::vector<BlockWithProperties> &palette)
+{
+	const auto offset = [scale](int dy) {
+		return static_cast<int>(std::lround(dy * scale));
+	};
+	ComposedColumn out;
+	out.low = std::numeric_limits<int>::max();
+	for (const auto &column : columns)
+		out.low = std::min(out.low, offset(model.voxel(column.indices[0]).y - ground_y));
+	if (out.low == std::numeric_limits<int>::max())
+		out.low = 0;
+	std::vector<std::uint8_t> classes;
+	for (const auto &column : columns)
+		for (std::size_t i = 0; i < column.count; ++i) {
+			const auto &voxel = model.voxel(column.indices[i]);
+			const int dy = voxel.y - ground_y;
+			const int start = offset(dy);
+			const int end = std::max(start + 1, offset(dy + 1));
+			const auto &block = palette[voxel.palette_slot];
+			const auto &loose = ground_decoration::loose_plant_blocks();
+			const std::uint8_t block_class =
+					block.block == block_definitions::AIR ? 0
+					: std::find(loose.begin(), loose.end(), block.block) != loose.end()
+							? 1
+					: block.properties ? 2
+									   : 3;
+			for (int y = start; y < end; ++y) {
+				const auto index = static_cast<std::size_t>(y - out.low);
+				if (out.layers.size() <= index) {
+					out.layers.resize(index + 1);
+					classes.resize(index + 1, 0);
+				}
+				if (!out.layers[index] || block_class >= classes[index]) {
+					out.layers[index] = voxel.palette_slot;
+					classes[index] = block_class;
+				}
+			}
+		}
+	return out;
+}
+
+bool sturdy(const WorldEditor &editor, Block block)
+{
+	static constexpr std::string_view thin[] = {"air", "light", "water", "lava", "fire",
+			"soul_fire", "ladder", "rail", "snow", "scaffolding", "anvil", "hopper",
+			"grindstone", "lectern", "chain", "iron_chain", "cobweb", "vine", "cauldron",
+			"chest", "bell", "short_grass", "tall_grass", "fern", "large_fern",
+			"dead_bush", "lantern", "soul_lantern", "torch", "end_rod", "lightning_rod",
+			"flower_pot", "cactus", "bamboo", "sugar_cane", "lily_pad", "kelp",
+			"seagrass", "poppy", "dandelion", "allium", "cornflower", "sunflower",
+			"lilac", "peony", "lily_of_the_valley", "barrier", "carved_pumpkin",
+			"jack_o_lantern", "melon", "pumpkin"};
+	static constexpr std::string_view thin_kinds[] = {"slab", "stairs", "wall", "fence",
+			"gate", "pane", "bars", "trapdoor", "door", "carpet", "button", "plate",
+			"torch", "banner", "sign", "leaves", "head", "skull", "bed", "candle",
+			"pickle", "sapling", "tulip", "orchid", "bluet", "daisy", "bush", "flower",
+			"box"};
+	// Also recognize backend blocks not represented by a canonical Arnis constant.
+	// Do not return "sturdy" here: backend aliases can obscure the canonical type
+	// checked by the block-ID tables below.
+	if (const auto name = editor.block_name(block)) {
+		std::string_view short_name(*name);
+		if (const auto colon = short_name.find(':'); colon != std::string_view::npos)
+			short_name.remove_prefix(colon + 1);
+		if (short_name.starts_with("potted_"))
+			return false;
+		if (std::find(std::begin(thin), std::end(thin), short_name) != std::end(thin))
+			return false;
+		const auto underscore = short_name.rfind('_');
+		const auto kind = underscore == std::string_view::npos
+								  ? short_name
+								  : short_name.substr(underscore + 1);
+		if (std::find(std::begin(thin_kinds), std::end(thin_kinds), kind) !=
+				std::end(thin_kinds))
+			return false;
+	}
+	using namespace block_definitions;
+	static const Block thin_blocks[] = {AIR, WATER, LAVA, FIRE, LIGHT, RAIL, POWERED_RAIL,
+			IRON_BARS, CHAIN_X, OAK_LEAVES, BIRCH_LEAVES, SPRUCE_LEAVES, DARK_OAK_LEAVES,
+			JUNGLE_LEAVES, ACACIA_LEAVES, CHERRY_LEAVES, LADDER, SNOW_LAYER, SCAFFOLDING,
+			ANVIL, HOPPER, GRINDSTONE, LECTERN, COBWEB, VINE, CAULDRON, CHEST, GRASS,
+			FERN, DEAD_BUSH, LANTERN, SOUL_LANTERN, END_ROD, LIGHTNING_ROD, FLOWER_POT,
+			CACTUS, SUGAR_CANE, LILY_PAD, KELP, SEAGRASS, BLUE_FLOWER, CORNFLOWER, ALLIUM,
+			LILY_OF_THE_VALLEY, RED_FLOWER, YELLOW_FLOWER, BARRIER, MELON, PUMPKIN,
+			REDSTONE_TORCH, TALL_GRASS_BOTTOM, TALL_GRASS_TOP, SUNFLOWER_LOWER,
+			SUNFLOWER_UPPER, LILAC_LOWER, LILAC_UPPER, PEONY_LOWER, PEONY_UPPER,
+			ORANGE_TULIP, RED_TULIP, OXEYE_DAISY};
+	static const Block thin_shapes[] = {ACACIA_TRAPDOOR, ANDESITE_SLAB, ANDESITE_STAIRS,
+			BAMBOO_SLAB, BAMBOO_STAIRS, BIRCH_BUTTON, BIRCH_DOOR, BIRCH_FENCE,
+			BIRCH_FENCE_GATE, BIRCH_PRESSURE_PLATE, BIRCH_TRAPDOOR, BLACKSTONE_SLAB,
+			BLACKSTONE_STAIRS, BRICK_SLAB, BRICK_STAIRS, CHERRY_SLAB, CHERRY_STAIRS,
+			COBBLED_DEEPSLATE_SLAB, COBBLED_DEEPSLATE_STAIRS, COBBLESTONE_SLAB,
+			COBBLESTONE_STAIRS, CRIMSON_SLAB, CRIMSON_STAIRS, CUT_SANDSTONE_SLAB,
+			CYAN_CARPET, DARK_OAK_BUTTON, DARK_OAK_DOOR_LOWER, DARK_OAK_DOOR_UPPER,
+			DARK_OAK_FENCE, DARK_OAK_FENCE_GATE, DARK_OAK_PRESSURE_PLATE, DARK_OAK_SLAB,
+			DARK_OAK_STAIRS, DARK_OAK_TRAPDOOR, DARK_PRISMARINE_SLAB,
+			DARK_PRISMARINE_STAIRS, DEEPSLATE_BRICK_STAIRS, DEEPSLATE_TILE_SLAB,
+			DEEPSLATE_TILE_STAIRS, DIORITE_STAIRS, EARTH_FENCE_BARBED,
+			EARTH_FENCE_CHAINLINK, EARTH_FENCE_PICKET, EARTH_FENCE_WROUGHT,
+			END_STONE_BRICK_SLAB, END_STONE_BRICK_STAIRS, GRANITE_STAIRS, GREEN_CARPET,
+			IRON_DOOR, IRON_TRAPDOOR, JUNGLE_FENCE, JUNGLE_SLAB, JUNGLE_STAIRS,
+			JUNGLE_TRAPDOOR, LIGHT_BLUE_CARPET, LIGHT_GRAY_CARPET, MANGROVE_SLAB,
+			MANGROVE_STAIRS, MOSSY_COBBLESTONE_SLAB, MOSSY_COBBLESTONE_STAIRS,
+			MOSSY_STONE_BRICK_SLAB, MOSSY_STONE_BRICK_STAIRS, MUD_BRICK_SLAB,
+			MUD_BRICK_STAIRS, NETHER_BRICK_FENCE, NETHER_BRICK_SLAB, NETHER_BRICK_STAIRS,
+			OAK_BUTTON, OAK_DOOR, OAK_DOOR_UPPER, OAK_FENCE, OAK_FENCE_GATE,
+			OAK_PRESSURE_PLATE, OAK_SLAB, OAK_SLAB_TOP, OAK_STAIRS, OAK_TRAPDOOR,
+			OAK_TRAPDOOR_OPEN_EAST, OAK_TRAPDOOR_OPEN_NORTH, OAK_TRAPDOOR_OPEN_SOUTH,
+			OAK_TRAPDOOR_OPEN_WEST, PALE_OAK_TRAPDOOR, POLISHED_ANDESITE_SLAB,
+			POLISHED_ANDESITE_STAIRS, POLISHED_BLACKSTONE_BRICK_STAIRS,
+			POLISHED_BLACKSTONE_BUTTON, POLISHED_BLACKSTONE_PRESSURE_PLATE,
+			POLISHED_BLACKSTONE_SLAB, POLISHED_DEEPSLATE_SLAB, POLISHED_DEEPSLATE_STAIRS,
+			POLISHED_DIORITE_SLAB, POLISHED_DIORITE_STAIRS, POLISHED_GRANITE_SLAB,
+			POLISHED_GRANITE_STAIRS, PURPUR_SLAB, PURPUR_STAIRS, QUARTZ_SLAB_TOP,
+			QUARTZ_STAIRS, RED_NETHER_BRICK_SLAB, RED_NETHER_BRICK_STAIRS, SEA_PICKLE,
+			SMOOTH_QUARTZ_SLAB, SMOOTH_QUARTZ_STAIRS, SMOOTH_RED_SANDSTONE_SLAB,
+			SMOOTH_SANDSTONE_STAIRS, SMOOTH_STONE_SLAB, SPRUCE_BUTTON, SPRUCE_DOOR_LOWER,
+			SPRUCE_DOOR_UPPER, SPRUCE_FENCE, SPRUCE_FENCE_GATE, SPRUCE_SLAB,
+			SPRUCE_STAIRS, SPRUCE_TRAPDOOR, STONE_BLOCK_SLAB, STONE_BRICK_SLAB,
+			STONE_BRICK_STAIRS, STONE_BUTTON, STONE_PRESSURE_PLATE, STONE_STAIRS,
+			WARPED_SLAB, WARPED_STAIRS, WARPED_TRAPDOOR, WAXED_CUT_COPPER_STAIRS,
+			WAXED_EXPOSED_CUT_COPPER_SLAB, WAXED_EXPOSED_CUT_COPPER_STAIRS,
+			WAXED_OXIDIZED_CUT_COPPER_SLAB, WAXED_OXIDIZED_CUT_COPPER_STAIRS, WHITE_BED};
+	static const Block thin_walls[] = {ANDESITE_WALL, BLACKSTONE_WALL, BRICK_WALL,
+			COBBLESTONE_WALL, DEEPSLATE_TILE_WALL, DIORITE_WALL, END_STONE_BRICK_WALL,
+			MOSSY_COBBLESTONE_WALL, MOSSY_STONE_BRICK_WALL, NETHER_BRICK_WALL,
+			POLISHED_DEEPSLATE_WALL, SANDSTONE_WALL, STONE_BRICK_WALL};
+	const auto listed = [block](const Block *begin, const Block *end) {
+		return std::find(begin, end, block) != end;
+	};
+	return !listed(std::begin(thin_blocks), std::end(thin_blocks)) &&
+		   !listed(std::begin(thin_shapes), std::end(thin_shapes)) &&
+		   !listed(std::begin(thin_walls), std::end(thin_walls));
+}
+
+LandmarkModel make_model(const WorldEditor &editor,
+		std::shared_ptr<const structures::PalettizedSchematic> schematic,
 		const Landmark &landmark)
 {
 	LandmarkModel model;
-	model.schematic = std::move(schematic);
+	if (schematic)
+		model.schematic = std::make_shared<structures::PalettizedSchematic>(*schematic);
 	if (!model.schematic || model.schematic->voxels.empty())
 		return model;
 	const auto &voxels = model.schematic->voxels;
@@ -178,6 +483,68 @@ LandmarkModel make_model(std::shared_ptr<const structures::PalettizedSchematic> 
 		model.min_z = std::min(model.min_z, int(voxel.z));
 		model.max_z = std::max(model.max_z, int(voxel.z));
 		model.max_y = std::max(model.max_y, int(voxel.y));
+	}
+	// Sponge schematics preserve authored palettes, but most viewers do not
+	// recalculate fence/wall/pane states. Rebuild those states from neighboring
+	// schematic voxels before indexing columns, matching Rust's model pass.
+	{
+		using Cell = std::tuple<std::int16_t, std::int16_t, std::int16_t>;
+		std::map<Cell, std::uint8_t> cells;
+		for (const auto &voxel : voxels)
+			cells.emplace(Cell{voxel.x, voxel.y, voxel.z}, voxel.palette_slot);
+		std::map<std::pair<std::uint8_t, std::array<bool, 4>>, std::uint8_t> joined_slots;
+		const std::array<std::pair<int, int>, 4> sides{
+				{{0, -1}, {0, 1}, {1, 0}, {-1, 0}}};
+		for (auto &voxel : model.schematic->voxels) {
+			const auto authored_slot = voxel.palette_slot;
+			const auto block = model.schematic->palette[authored_slot].block;
+			if (!connected_blocks::is_connectable(editor, block))
+				continue;
+			std::array<bool, 4> joined{};
+			for (std::size_t i = 0; i < sides.size(); ++i) {
+				const auto [dx, dz] = sides[i];
+				auto neighbour = cells.find(Cell{voxel.x + dx, voxel.y, voxel.z + dz});
+				if (neighbour == cells.end())
+					continue;
+				const auto other = model.schematic->palette[neighbour->second].block;
+				joined[i] = connected_blocks::joins(editor, block, other) ||
+							sturdy(editor, other);
+			}
+			auto key = std::make_pair(authored_slot, joined);
+			auto found = joined_slots.find(key);
+			if (found != joined_slots.end()) {
+				voxel.palette_slot = found->second;
+				continue;
+			}
+			if (model.schematic->palette.size() >= 256)
+				continue;
+			auto fresh = connected_blocks::joined(editor, block, joined);
+			const auto &authored = model.schematic->palette[authored_slot];
+			if (authored.properties) {
+				auto properties =
+						fresh.properties ? *fresh.properties : BlockProperties{};
+				for (const auto *side : {"north", "south", "east", "west"}) {
+					auto old = authored.properties->find(side);
+					auto current = properties.find(side);
+					if (old != authored.properties->end() && old->second == "tall" &&
+							current != properties.end() && current->second == "low")
+						current->second = "tall";
+				}
+				for (const auto *key_name : {"up", "waterlogged"}) {
+					auto old = authored.properties->find(key_name);
+					if (old != authored.properties->end() && old->second == "true" &&
+							properties.contains(key_name))
+						properties[key_name] = "true";
+				}
+				fresh.properties =
+						BlockWithProperties::intern_properties(std::move(properties));
+			}
+			const auto next_slot =
+					static_cast<std::uint8_t>(model.schematic->palette.size());
+			model.schematic->palette.push_back(std::move(fresh));
+			joined_slots.emplace(std::move(key), next_slot);
+			voxel.palette_slot = next_slot;
+		}
 	}
 	const auto width = static_cast<std::size_t>(model.max_x - model.min_x + 1);
 	const auto length = static_cast<std::size_t>(model.max_z - model.min_z + 1);
@@ -215,45 +582,51 @@ LandmarkModel make_model(std::shared_ptr<const structures::PalettizedSchematic> 
 		}
 		start = end;
 	}
+	if (landmark.on_terrain) {
+		model.terrain_parts.assign(cell_count, DRAPED_COLUMN);
+		std::vector<std::uint8_t> standing(cell_count, 0);
+		for (std::size_t slot = 0; slot < cell_count; ++slot) {
+			const auto [first, count] = model.columns[slot];
+			if (count == 0)
+				continue;
+			const auto &highest =
+					model.voxel(static_cast<std::uint32_t>(first + count - 1));
+			standing[slot] = highest.y > landmark.ground_y + 1;
+		}
+		std::vector<std::size_t> stack;
+		for (std::size_t start = 0; start < cell_count; ++start) {
+			if (!standing[start] || model.terrain_parts[start] != DRAPED_COLUMN)
+				continue;
+			const auto part = static_cast<std::uint32_t>(model.terrain_part_count++);
+			model.terrain_parts[start] = part;
+			stack.push_back(start);
+			while (!stack.empty()) {
+				const auto current = stack.back();
+				stack.pop_back();
+				const auto x = static_cast<int>(current % width);
+				const auto z = static_cast<int>(current / width);
+				for (int dz = -1; dz <= 1; ++dz)
+					for (int dx = -1; dx <= 1; ++dx) {
+						const int nx = x + dx, nz = z + dz;
+						if (nx < 0 || nz < 0 || nx >= static_cast<int>(width) ||
+								nz >= static_cast<int>(length))
+							continue;
+						const auto next = static_cast<std::size_t>(nz) * width + nx;
+						if (!standing[next] || model.terrain_parts[next] != DRAPED_COLUMN)
+							continue;
+						model.terrain_parts[next] = part;
+						stack.push_back(next);
+					}
+			}
+		}
+	}
 
 	// Flood the non-marker cells from the model boundary; enclosed space is the
 	// landmark interior. This mirrors Rust's marker-ring excavation semantics.
 	if (marker_blocks.empty()) {
 		model.excavated.assign(cell_count, 1);
 	} else {
-		std::vector<std::uint8_t> outside(cell_count, 0);
-		std::vector<std::size_t> stack;
-		stack.reserve(cell_count);
-		auto push = [&](std::size_t index) {
-			if (!marker[index] && !outside[index]) {
-				outside[index] = 1;
-				stack.push_back(index);
-			}
-		};
-		for (std::size_t x = 0; x < width; ++x) {
-			push(x);
-			push((length - 1) * width + x);
-		}
-		for (std::size_t z = 0; z < length; ++z) {
-			push(z * width);
-			push(z * width + width - 1);
-		}
-		while (!stack.empty()) {
-			const auto index = stack.back();
-			stack.pop_back();
-			const auto x = index % width, z = index / width;
-			if (x > 0)
-				push(index - 1);
-			if (x + 1 < width)
-				push(index + 1);
-			if (z > 0)
-				push(index - width);
-			if (z + 1 < length)
-				push(index + width);
-		}
-		model.excavated.resize(cell_count);
-		for (std::size_t i = 0; i < cell_count; ++i)
-			model.excavated[i] = !outside[i];
+		model.excavated = fill_enclosed(marker, width, length);
 		const auto radius =
 				static_cast<std::size_t>(std::max(0, landmark.ground_overlap));
 		if (radius) {
@@ -282,22 +655,47 @@ LandmarkModel make_model(std::shared_ptr<const structures::PalettizedSchematic> 
 const std::vector<Landmark> &catalogue()
 {
 	static const std::vector<Landmark> entries = {
-			{"Olympiastadion M\xC3\xBCnchen", "Q131610", {{"way", 419656920}},
-					"assets/structures/landmarks/olympiastadion_munich.schem", 48.1731012,
-					11.5464833, 224.5, 238.0, 12, -20,
-					{"green_wool", "green_stained_hardened_clay"}, 10, 135., 145., 240,
-					76},
-			{"Olympiahalle", "Q48849", {{"way", 303099272}},
-					"assets/structures/landmarks/olympiahalle_munich.schem", 48.1749058,
-					11.5500308, 115., 130., 0, -9, {"white_concrete"}, 0, 95., 75., 160,
-					70},
-			{"Olympia-Schwimmhalle", "Q3882013", {{"way", 227012665}},
+			{"Olympiastadion M\xC3\xBCnchen", "Q131610",
+					{{"way", 419656920}, {"way", 117479842}, {"way", 117479843},
+							{"way", 117479845}, {"way", 117479850}, {"way", 117479852},
+							{"way", 117479855}, {"way", 117479856}, {"way", 117479858}},
+					"assets/structures/landmarks/olympiastadion_munich.schem", 48.1731023,
+					11.5464961, 189.5, 201.5, 3, -9, {"light_gray_concrete"}, 1, 135.,
+					145., 217, 84},
+			{"Olympiahalle", "Q48849",
+					{{"way", 303099272}, {"way", 15805226}, {"way", 302726370},
+							{"way", 117477621}, {"way", 117470701}, {"way", 117468801},
+							{"way", 117468806}, {"way", 117470696}, {"way", 117470697},
+							{"way", 117470698}, {"way", 117470700}, {"way", 117470703},
+							{"way", 117470705}, {"way", 117470707}, {"way", 117470708},
+							{"way", 117470709}, {"way", 117470711}, {"way", 117470712},
+							{"way", 117470713}, {"way", 117470714}, {"way", 117477617},
+							{"way", 117479853}, {"way", 117523417}, {"way", 117523419},
+							{"way", 117524350}, {"way", 118239000}, {"way", 118241446},
+							{"way", 118241447}, {"way", 118241448}, {"way", 118241449},
+							{"way", 118241450}, {"way", 118241451}, {"way", 360117190},
+							{"way", 360117191}, {"way", 360117192}, {"way", 360117193},
+							{"way", 360117194}, {"way", 360341546}, {"way", 360341549},
+							{"way", 360341552}, {"way", 360341554}, {"way", 360341560},
+							{"way", 360341561}, {"way", 360341564}},
+					"assets/structures/landmarks/olympiahalle_munich.schem", 48.1749248,
+					11.5500614, 222.2, 176.3, 13, 0, {"polished_basalt"}, 0, 60., 50.,
+					238, 61},
+			{"Olympia-Schwimmhalle", "Q3882013",
+					{{"way", 227012665}, {"way", 15805217}, {"way", 117468809},
+							{"way", 117470710}, {"way", 117479859}, {"way", 118153987},
+							{"way", 118153988}, {"way", 118153989}, {"way", 118153990},
+							{"way", 118153991}, {"way", 118153992}, {"way", 118153993},
+							{"way", 118161792}, {"way", 118161796}, {"way", 269819552},
+							{"way", 117468804}, {"way", 117468800}, {"way", 117468805},
+							{"way", 117468808}, {"way", 117468810}, {"way", 360117188},
+							{"way", 360117189}, {"way", 360341557}},
 					"assets/structures/landmarks/olympia_schwimmhalle_munich.schem",
-					48.1735723, 11.5514797, 99., 126.5, 0, -6, {"glass"}, 0, 50., 70.,
-					160, 79},
+					48.1735528, 11.5515367, 97.9, 114.9, 12, 0, {"polished_basalt"}, 0,
+					40., 55., 135, 69},
 			{"Olympiaturm", "Q599148", {{"way", 164084344}},
-					"assets/structures/landmarks/olympiaturm_munich.schem", 48.1744095,
-					11.5537401, 11.5, 13.5, 0, 0, {}, 0, 22., 22., 30, 288},
+					"assets/structures/landmarks/olympiaturm_munich.schem", 48.1744171,
+					11.5537557, 15.5, 15.5, 0, 0, {}, 0, 22., 22., 22, 291},
 			{"Elizabeth Tower", "Q41225", {{"way", 123557148}}, nullptr, 51.5007012,
 					-0.1245730, 8.5, 8.5, 0, 0, {}, 0, 8.0, 8.0, 13, 96,
 					&elizabeth_tower_model},
@@ -309,14 +707,153 @@ const std::vector<Landmark> &catalogue()
 					structures::hollywood_sign::ANCHOR_X,
 					structures::hollywood_sign::ANCHOR_Z,
 					structures::hollywood_sign::GROUND, 0, {}, 0, 56.0, 10.0, 58, 14,
-					&hollywood_sign_model},
+					&hollywood_sign_model, true},
+			{"Stonehenge", "Q39671",
+					{{"node", 11959515807}, {"node", 11959515808}, {"node", 11959515809},
+							{"node", 11959515810}},
+					nullptr, 51.1788604, -1.8262036, structures::stonehenge::CENTRE_X,
+					structures::stonehenge::CENTRE_Z, structures::stonehenge::GROUND, 0,
+					{}, 0, 62.0, 62.0, 162, 8, &stonehenge_model, true},
+			{"Colosseum", "Q10285", {{"relation", 1834818}}, nullptr, 41.8902368,
+					12.4923291, structures::colosseum::CX, structures::colosseum::CZ,
+					structures::colosseum::GROUND, -1, {"tuff"}, 0, 92.0, 80.0, 100, 49,
+					&colosseum_model},
+			{"Brandenburger Tor", "Q82425", {{"way", 518071791}, {"relation", 7288267}},
+					nullptr, 52.5162719, 13.3777022,
+					structures::brandenburger_tor::GATE_X + 0.5,
+					structures::brandenburger_tor::GATE_Z + 0.5, 0, 0, {}, 0, 30.0, 38.0,
+					46, 26, &brandenburger_tor_model},
+			{"Elbphilharmonie", "Q673223", {{"way", 24981342}}, nullptr, 53.5412506,
+					9.9841032, 60.0, 44.5, structures::elbphilharmonie::GROUND, 0, {}, 0,
+					57.5, 41.5, 72, 100, &elbphilharmonie_model},
+			{"Sydney Opera House", "Q45178", {{"relation", 9596872}}, nullptr,
+					-33.8570246, 151.2151918, 90.0, 105.0,
+					structures::sydney_opera_house::GROUND, -1, {}, 0, 72.0, 102.0, 155,
+					64, &sydney_opera_house_model},
+			{"Reichstagsgebäude", "Q151897", {{"relation", 2201742}}, nullptr, 52.5185957,
+					13.3760984, structures::reichstag::ANCHOR_X,
+					structures::reichstag::ANCHOR_Z, structures::reichstag::GROUND, 0, {},
+					0, 64.0, 74.0, 92, 53, &reichstag_model},
+			{"Cristo Redentor", "Q79961",
+					{{"node", 4919986733}, {"relation", 16147269}, {"way", 105667349},
+							{"way", 1447517217}, {"way", 1447517218}, {"way", 1447517219},
+							{"way", 1447517220}, {"way", 1021319646}, {"way", 1021319647},
+							{"way", 1021319651}, {"way", 1021319652}, {"way", 1021319653},
+							{"way", 274557377}, {"way", 274562791}},
+					"assets/structures/landmarks/christ_the_redeemer.schem", -22.9519173,
+					-43.2104585, 21.5, 24.5, 1, -38, {}, 0, 20., 18., 32, 76, nullptr,
+					true, false},
+			{"Taj Mahal", "Q9141", {{"way", 375257537}, {"relation", 11089173}},
+					"assets/structures/landmarks/taj_mahal.schem", 27.1735380, 78.0421000,
+					154.5, 223.5, 7, -1, {}, 0, 155., 224., 275, 76},
+			{"Parthenon", "Q10288",
+					{{"way", 910010406}, {"relation", 4423249}, {"way", 386428494},
+							{"way", 386428497}, {"way", 386428499}, {"way", 386428502},
+							{"way", 386428503}, {"way", 386428506}, {"way", 386428509},
+							{"way", 386428510}, {"way", 386428512}, {"way", 386428519},
+							{"way", 386428521}, {"way", 386428524}, {"way", 386428527},
+							{"way", 386428530}, {"way", 386428540}, {"way", 386428542},
+							{"way", 386428543}, {"way", 386428547}, {"way", 386428549},
+							{"way", 386428552}, {"way", 386428562}, {"way", 386428564},
+							{"way", 386428579}, {"way", 386428580}, {"way", 386428590},
+							{"way", 386428591}, {"way", 386428598}, {"way", 386428600},
+							{"way", 386428602}, {"way", 386428632}, {"way", 386428644},
+							{"way", 386428651}, {"way", 386428654}, {"way", 386428655},
+							{"way", 386428686}, {"way", 386428693}, {"way", 386428708},
+							{"way", 386428711}, {"way", 386428713}, {"way", 386428720},
+							{"way", 386428737}, {"way", 386428741}, {"way", 386428742}},
+					"assets/structures/landmarks/parthenon.schem", 37.9715034, 23.7266177,
+					41.0, 27.0, 3, 0, {}, 0, 37.5, 20.5, 50, 18},
+			{"Arc de Triomphe", "Q64436", {{"way", 226413508}},
+					"assets/structures/landmarks/arc_de_triomphe.schem", 48.8737788,
+					2.2950387, 23.784, 29.451, 2, 0, {}, 0, 26., 28., 40, 50},
+			{"Mount Rushmore", "Q83497",
+					{{"way", 550692883}, {"node", 357100300}, {"way", 823076723},
+							{"node", 11872642649}, {"node", 11872642650},
+							{"node", 11872642651}, {"node", 11872642652}},
+					"assets/structures/landmarks/mount_rushmore.schem", 43.8786493,
+					-103.4587754, 68., 93., 41, 0, {}, 0, 64., 89., 116, 85, nullptr,
+					false, true},
+			{"Eiffel Tower", "Q243",
+					{{"way", 5013364}, {"way", 69034127}, {"way", 69034135},
+							{"way", 69034179}, {"way", 69034180}, {"relation", 4114839},
+							{"relation", 4114842}, {"way", 308021389}, {"way", 308145239},
+							{"way", 308145258}, {"way", 308145259}, {"way", 308687744},
+							{"way", 308687745}, {"way", 308687748}, {"way", 308687752},
+							{"way", 308687753}, {"way", 308689164}, {"way", 308689165},
+							{"way", 308689166}, {"way", 308689167}, {"way", 1462597762},
+							{"way", 1462597763}, {"way", 1462597764},
+							{"way", 1462597765}},
+					"assets/structures/landmarks/eiffel_tower.schem", 48.8582600,
+					2.2944998, 92., 92., 2, 0, {}, 0, 66., 66., 90, 330},
+			{"Gateway Arch", "Q2027162", {{"node", 4004558403}, {"relation", 12813920}},
+					"assets/structures/landmarks/gateway_arch.schem", 38.6246080,
+					-90.1849757, 37.5, 95.5, 3, 0, {}, 0, 37., 95., 98, 192},
+			{"Space Needle", "Q5317", {{"way", 12903132}, {"relation", 19745997}},
+					"assets/structures/landmarks/space_needle.schem", 47.6205039,
+					-122.3492839, 25.5, 25.5, 2, 0, {}, 0, 22., 22., 23, 186},
 	};
 	return entries;
 }
 
+bool has_landmark(const std::string &qid)
+{
+	return std::any_of(catalogue().begin(), catalogue().end(),
+			[&](const Landmark &landmark) { return qid == landmark.qid; });
+}
+
+bool placed(const Args &args)
+{
+	return args.resolved_props().has(structures::Prop::Landmark) &&
+		   !args.skip_objects() && args.buildings;
+}
+
+std::vector<std::uint8_t> fill_enclosed(
+		const std::vector<std::uint8_t> &mask, std::size_t span_x, std::size_t span_z)
+{
+	if (!span_x || !span_z || span_x > mask.size() / span_z ||
+			mask.size() != span_x * span_z)
+		return {};
+	std::vector<std::uint8_t> outside(mask.size(), 0);
+	std::vector<std::size_t> stack;
+	stack.reserve(mask.size());
+	auto push = [&](std::size_t i) {
+		if (!mask[i] && !outside[i]) {
+			outside[i] = 1;
+			stack.push_back(i);
+		}
+	};
+	for (std::size_t x = 0; x < span_x; ++x) {
+		push(x);
+		push((span_z - 1) * span_x + x);
+	}
+	for (std::size_t z = 0; z < span_z; ++z) {
+		push(z * span_x);
+		push(z * span_x + span_x - 1);
+	}
+	while (!stack.empty()) {
+		const auto i = stack.back();
+		stack.pop_back();
+		const auto x = i % span_x, z = i / span_x;
+		if (x > 0)
+			push(i - 1);
+		if (x + 1 < span_x)
+			push(i + 1);
+		if (z > 0)
+			push(i - span_x);
+		if (z + 1 < span_z)
+			push(i + span_x);
+	}
+	std::vector<std::uint8_t> filled(mask.size());
+	for (std::size_t i = 0; i < mask.size(); ++i)
+		filled[i] = mask[i] || !outside[i];
+	return filled;
+}
+
 PrescanResult prescan(const std::vector<ProcessedElement> &elements,
 		const std::vector<WorldAnchor> &anchors, const WorldBounds &world_bounds,
-		double scale, double rotation_degrees, const std::vector<Key> &already_suppressed)
+		double scale, double rotation_degrees, const std::vector<Key> &already_suppressed,
+		std::optional<double> relief_blocks_per_meter)
 {
 	PrescanResult result;
 	if (scale <= 0.0 || !std::isfinite(scale) || !std::isfinite(rotation_degrees))
@@ -338,9 +875,16 @@ PrescanResult prescan(const std::vector<ProcessedElement> &elements,
 				anchor->z + radius < world_bounds.min_z ||
 				anchor->z - radius > world_bounds.max_z)
 			continue;
+		if (landmark.requires_true_relief &&
+				(!relief_blocks_per_meter || !std::isfinite(*relief_blocks_per_meter) ||
+						std::abs(*relief_blocks_per_meter / scale - 1.0) > 0.02)) {
+			std::cout << "  Left out " << landmark.name
+					  << ": it needs the terrain at its real height\n";
+			continue;
+		}
 		const Placement placement{&landmark, anchor->x, anchor->z};
 		result.placements.push_back(placement);
-		auto regions = regions_around(anchor->x, anchor->z, radius);
+		auto regions = models_3d::region_keys_around(anchor->x, anchor->z, radius);
 		result.deferred_regions.insert(
 				result.deferred_regions.end(), regions.begin(), regions.end());
 		for (const auto &element : elements) {
@@ -363,10 +907,12 @@ PrescanResult prescan(const std::vector<ProcessedElement> &elements,
 				sum_x += x;
 				sum_z += z;
 			}
-			const double dx =
-					(sum_x / static_cast<double>(geometry.size()) - anchor->x) / scale;
-			const double dz =
-					(sum_z / static_cast<double>(geometry.size()) - anchor->z) / scale;
+			// Rust centroid_xz returns integer coordinates, truncating the mean
+			// toward zero before transforming it back into model space.
+			const auto centroid_x = sum_x / static_cast<long long>(geometry.size());
+			const auto centroid_z = sum_z / static_cast<long long>(geometry.size());
+			const double dx = (static_cast<double>(centroid_x) - anchor->x) / scale;
+			const double dz = (static_cast<double>(centroid_z) - anchor->z) / scale;
 			// Rust maps world-space feature centres back into the schematic's
 			// coordinate frame before testing its replacement rectangle. This
 			// inverse rotation is essential for rotated Arnis maps; an axis-aligned
@@ -415,21 +961,36 @@ bool place(WorldEditor &editor, const Placement &placement, double scale,
 			!editor.place_prop(structures::Prop::Landmark))
 		return false;
 	std::shared_ptr<const structures::PalettizedSchematic> schematic;
-	if (placement.landmark->built_model) {
-		schematic = placement.landmark->built_model();
-	} else {
-		try {
+	try {
+		if (placement.landmark->built_model) {
+			schematic = placement.landmark->built_model();
+		} else {
 			schematic =
 					structures::load_palettized_cached(asset_path(*placement.landmark));
-		} catch (...) {
-			return false;
 		}
+	} catch (const std::exception &e) {
+		std::cerr << "Warning: " << placement.landmark->name
+				  << " model failed to load: " << e.what() << '\n';
+		return false;
 	}
-	if (!schematic)
+	if (!schematic) {
+		std::cerr << "Warning: " << placement.landmark->name
+				  << " model failed to load: no schematic was returned\n";
 		return false;
-	const auto model = make_model(std::move(schematic), *placement.landmark);
-	if (!model.schematic || model.schematic->voxels.empty() || model.columns.empty())
+	}
+	LandmarkModel model;
+	try {
+		model = make_model(editor, std::move(schematic), *placement.landmark);
+	} catch (const std::exception &e) {
+		std::cerr << "Warning: " << placement.landmark->name
+				  << " model failed to load: " << e.what() << '\n';
 		return false;
+	}
+	if (!model.schematic || model.schematic->voxels.empty() || model.columns.empty()) {
+		std::cerr << "Warning: " << placement.landmark->name
+				  << " model failed to load: no mapped blocks\n";
+		return false;
+	}
 	const int base = median_base_y(editor, placement, scale, rotation_degrees);
 	const auto [min_x, min_z] = editor.get_min_coords();
 	const auto [max_x, max_z] = editor.get_max_coords();
@@ -473,7 +1034,7 @@ bool place(WorldEditor &editor, const Placement &placement, double scale,
 	const int clear_top =
 			base + static_cast<int>(std::lround(
 						   (model.max_y - placement.landmark->ground_y + 1) * scale));
-	const int foundation_floor = std::max(world_floor, base - 64);
+	constexpr int max_foundation_depth = 64;
 	const unsigned property_rotation =
 			static_cast<unsigned>((std::llround(rotation_degrees / 90.0) % 4 + 4) % 4);
 	std::vector<BlockWithProperties> rotated_palette;
@@ -486,6 +1047,82 @@ bool place(WorldEditor &editor, const Placement &placement, double scale,
 		rotated_palette.emplace_back(block.block, std::move(properties));
 	}
 	const std::optional<std::vector<Block>> empty_replacements{std::vector<Block>{}};
+	if (placement.landmark->on_terrain) {
+		std::vector<std::pair<int, int>> part_ground(model.terrain_part_count,
+				{std::numeric_limits<int>::min(), std::numeric_limits<int>::min()});
+		for (int wz = world_min_z; wz <= world_max_z; ++wz)
+			for (int wx = world_min_x; wx <= world_max_x; ++wx) {
+				auto covered = covering_columns(
+						model, placement, scale, rotation_degrees, wx, wz);
+				if (!covered || covered->columns.empty() ||
+						covered->part == DRAPED_COLUMN)
+					continue;
+				const auto &column = covered->columns.back();
+				auto &ground = part_ground[covered->part];
+				const int terrain = editor.get_ground_level(wx, wz);
+				ground.second = std::max(ground.second, terrain);
+				for (std::size_t i = 0; i < column.count; ++i)
+					if (model.voxel(column.indices[i]).y ==
+							placement.landmark->ground_y) {
+						ground.first = std::max(ground.first, terrain);
+						break;
+					}
+			}
+		std::size_t terrain_placed = 0;
+		const int terrain_height = model.max_y - placement.landmark->ground_y + 1;
+		for (int wz = world_min_z; wz <= world_max_z; ++wz)
+			for (int wx = world_min_x; wx <= world_max_x; ++wx) {
+				auto covered = covering_columns(
+						model, placement, scale, rotation_degrees, wx, wz);
+				if (!covered || covered->columns.empty())
+					continue;
+				const auto &bearing_column = covered->columns.back();
+				const int terrain = editor.get_ground_level(wx, wz);
+				int ground = terrain;
+				if (covered->part != DRAPED_COLUMN) {
+					const auto [bearing, any] = part_ground[covered->part];
+					ground = bearing != std::numeric_limits<int>::min() ? bearing : any;
+					if (ground == std::numeric_limits<int>::min())
+						ground = terrain;
+				}
+				const int column_base =
+						ground + 1 + scaled_ground_offset(*placement.landmark, scale);
+				auto composed = compose_columns(model, covered->columns,
+						placement.landmark->ground_y, scale, rotated_palette);
+				const int bottom = column_base + composed.low;
+				const int top = bottom + static_cast<int>(composed.layers.size());
+				const int clear_top = std::max(top,
+						column_base +
+								static_cast<int>(std::lround(terrain_height * scale)));
+				for (int y = std::max(terrain + 1, world_floor);
+						y <= clear_top && y <= world_ceiling; ++y)
+					if (editor.get_block_absolute(wx, y, wz))
+						editor.set_block_absolute(
+								AIR, wx, y, wz, std::nullopt, empty_replacements);
+
+				std::optional<std::uint8_t> footing;
+				if (covered->part != DRAPED_COLUMN &&
+						model.voxel(bearing_column.indices[0]).y <
+								placement.landmark->ground_y)
+					footing = static_cast<std::uint8_t>(
+							model.voxel(bearing_column.indices[0]).palette_slot);
+				const int below = footing ? std::max(bottom - terrain - 1, 0) : 0;
+				const int first_y = bottom - below;
+				for (int layer = -below; layer < static_cast<int>(composed.layers.size());
+						++layer) {
+					const int y = first_y + layer + below;
+					const auto slot =
+							layer < 0 ? footing
+									  : composed.layers[static_cast<std::size_t>(layer)];
+					if (!slot || y < world_floor || y > world_ceiling)
+						continue;
+					editor.set_block_with_properties_absolute(rotated_palette[*slot], wx,
+							y, wz, std::nullopt, empty_replacements);
+					++terrain_placed;
+				}
+			}
+		return terrain_placed > 0;
+	}
 	std::size_t placed = 0;
 	for (int wz = world_min_z; wz <= world_max_z; ++wz)
 		for (int wx = world_min_x; wx <= world_max_x; ++wx) {
@@ -496,27 +1133,35 @@ bool place(WorldEditor &editor, const Placement &placement, double scale,
 			if (!column || !count)
 				continue;
 			const int column_low = model.schematic->voxels[column[0]].y;
-			const int column_bottom =
-					base + static_cast<int>(std::lround(
-								   (column_low - placement.landmark->ground_y) * scale));
-			const int column_top = std::max(column_bottom + 1,
-					base + static_cast<int>(std::lround(
-								   (model.schematic->voxels[column[count - 1]].y + 1 -
-										   placement.landmark->ground_y) *
-								   scale)));
 			const auto index = model.slot(model_x, model_z);
 			const int terrain = editor.get_ground_level(wx, wz);
-			const int clear_from = model.excavated[index]
-										   ? std::min(column_bottom, terrain + 1)
-								   : column_top > terrain ? terrain + 1
-														  : clear_top;
+			const int column_base = base;
+			const int column_clear_top = clear_top;
+			const int column_bottom =
+					column_base +
+					static_cast<int>(std::lround(
+							(column_low - placement.landmark->ground_y) * scale));
+			const int column_top =
+					column_base + static_cast<int>(std::lround(
+										  (model.schematic->voxels[column[count - 1]].y +
+												  1 - placement.landmark->ground_y) *
+										  scale));
+			const bool span = column_low > placement.landmark->ground_y + 2;
+			const int clear_from =
+					model.excavated[index] ? (span ? column_bottom
+												   : std::min(column_bottom, terrain + 1))
+					: column_top > terrain
+							? (span ? std::max(column_bottom, terrain + 1) : terrain + 1)
+							: clear_top;
 			for (int y = std::max(clear_from, world_floor);
-					y < clear_top && y <= world_ceiling; ++y)
+					y < column_clear_top && y <= world_ceiling; ++y)
 				if (editor.get_block_absolute(wx, y, wz))
 					editor.set_block_absolute(
 							AIR, wx, y, wz, std::nullopt, empty_replacements);
 
 			if (column_low <= placement.landmark->ground_y + 2) {
+				const int foundation_floor =
+						std::max(world_floor, column_bottom - max_foundation_depth);
 				for (int y = column_bottom - 1;
 						y >= foundation_floor && y >= world_floor &&
 						!editor.get_block_absolute(wx, y, wz);
@@ -526,13 +1171,14 @@ bool place(WorldEditor &editor, const Placement &placement, double scale,
 			}
 			for (std::size_t i = 0; i < count; ++i) {
 				const auto &voxel = model.schematic->voxels[column[i]];
-				const int y0 =
-						base + static_cast<int>(std::lround(
+				const int y0 = column_base +
+							   static_cast<int>(std::lround(
 									   (voxel.y - placement.landmark->ground_y) * scale));
 				const int y1 = std::max(y0 + 1,
-						base + static_cast<int>(std::lround(
-									   (voxel.y + 1 - placement.landmark->ground_y) *
-									   scale)));
+						column_base +
+								static_cast<int>(std::lround(
+										(voxel.y + 1 - placement.landmark->ground_y) *
+										scale)));
 				const auto &block = rotated_palette[voxel.palette_slot];
 				for (int y = std::max(y0, world_floor); y < y1 && y <= world_ceiling;
 						++y) {

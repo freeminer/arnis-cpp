@@ -61,6 +61,7 @@
 #include "cache_root.h"
 #include "building_suppression.h"
 #include "element_processing/historic.h"
+#include "element_processing/statues.h"
 #include "element_processing/relation_area.h"
 #include "element_processing/aerialways.h"
 #include "element_processing/attractions.h"
@@ -120,6 +121,8 @@
 #include "floodfill_cache.h"
 #include "ground_generation.h"
 #include "projection/projection_spec.h"
+#include "coordinate_system/geographic/llpoint.h"
+#include "map_transformation/rotate/rotator.h"
 #include "ecoregion.h"
 #include "land_cover/land_cover.h"
 #include "ore_generation.h"
@@ -454,7 +457,7 @@ build_crossing_schedules(std::unordered_map<std::uint64_t, OpenCrossingInfo> &cr
 void add_footpath_crossings(
 		std::vector<element_processing::level_crossings::CrossingSchedule> &schedules,
 		const std::vector<ProcessedElement> &elements,
-		const trains::TrainRouteNetwork &train_network)
+		const trains::TrainRouteNetwork &train_network, double metres)
 {
 	using Point = std::pair<double, double>;
 	struct Segment
@@ -467,7 +470,7 @@ void add_footpath_crossings(
 		double sine{};
 	};
 	constexpr double CELL = 64.0;
-	constexpr double MIN_SINE = 0.3420201433256687; // sin(20 degrees)
+	constexpr double MIN_SINE = 0.42261826174069944; // sin(25 degrees)
 	const auto cell = [=](double value) {
 		return static_cast<int>(std::floor(value / CELL));
 	};
@@ -477,23 +480,64 @@ void add_footpath_crossings(
 			return std::nullopt;
 		return Point{x / length, z / length};
 	};
+	const auto heading = [&](const std::vector<Point> &points,
+								 const std::vector<double> &arcs, std::size_t node) {
+		const auto at = [&](double distance) {
+			std::size_t segment = 0;
+			double offset = distance;
+			if (distance <= 0.0) {
+				segment = 0;
+			} else if (distance >= arcs.back()) {
+				segment = points.size() - 2;
+				offset = arcs.back() - arcs[segment] + distance - arcs.back();
+			} else {
+				const auto upper = std::upper_bound(arcs.begin(), arcs.end(), distance);
+				segment = static_cast<std::size_t>(upper - arcs.begin() - 1);
+				offset = distance - arcs[segment];
+			}
+			const double dx = points[segment + 1].first - points[segment].first;
+			const double dz = points[segment + 1].second - points[segment].second;
+			const double length = std::hypot(dx, dz);
+			if (length <= 1e-9)
+				return points[segment];
+			return Point{points[segment].first + dx * offset / length,
+					points[segment].second + dz * offset / length};
+		};
+		const auto before = at(arcs[node] - 1.5);
+		const auto after = at(arcs[node] + 1.5);
+		return unit(after.first - before.first, after.second - before.second)
+				.value_or(Point{1.0, 0.0});
+	};
 	std::vector<Segment> tracks;
 	std::map<std::pair<int, int>, std::vector<std::size_t>> grid;
+	std::unordered_map<std::uint64_t, Point> on_track;
 	for (const auto &element : elements) {
 		if (!element.is_way())
 			continue;
 		const auto &way = element.as_way();
 		const auto railway = way.tags.get("railway");
-		const bool rail = railway == "rail" || railway == "light_rail" ||
-						  railway == "tram" || railway == "subway" ||
-						  railway == "narrow_gauge" || railway == "preserved";
-		if (!rail || way.nodes.size() < 2 || way.tags.get("area") == "yes" ||
-				(way.tags.contains("bridge") && way.tags.get("bridge") != "no") ||
-				(way.tags.contains("tunnel") && way.tags.get("tunnel") != "no"))
+		if (railway != "rail" && railway != "light_rail" && railway != "tram" &&
+				railway != "subway" && railway != "narrow_gauge" &&
+				railway != "preserved")
 			continue;
+		if (!railways::is_at_grade_track(way))
+			continue;
+		std::vector<Point> points;
+		std::vector<double> arcs{0.0};
+		points.reserve(way.nodes.size());
+		for (const auto &node : way.nodes) {
+			points.emplace_back(node.x + 0.5, node.z + 0.5);
+			if (points.size() > 1) {
+				const auto &a = points[points.size() - 2];
+				const auto &b = points.back();
+				arcs.push_back(
+						arcs.back() + std::hypot(b.first - a.first, b.second - a.second));
+			}
+		}
+		for (std::size_t i = 0; i < way.nodes.size(); ++i)
+			on_track[way.nodes[i].id] = heading(points, arcs, i);
 		for (std::size_t i = 1; i < way.nodes.size(); ++i) {
-			const Segment segment{{way.nodes[i - 1].x + 0.5, way.nodes[i - 1].z + 0.5},
-					{way.nodes[i].x + 0.5, way.nodes[i].z + 0.5}};
+			const Segment segment{points[i - 1], points[i]};
 			const auto index = tracks.size();
 			for (int gx = cell(std::min(segment.a.first, segment.b.first));
 					gx <= cell(std::max(segment.a.first, segment.b.first)); ++gx)
@@ -533,13 +577,30 @@ void add_footpath_crossings(
 		const auto &way = element.as_way();
 		if (way.nodes.size() < 2 ||
 				!element_processing::pedestrians::walk_density(way.tags) ||
-				highways::cars::drivable(way.tags) || way.tags.get("area") == "yes" ||
+				highways::cars::drivable(way.tags) ||
 				(way.tags.contains("bridge") && way.tags.get("bridge") != "no") ||
 				(way.tags.contains("tunnel") && way.tags.get("tunnel") != "no"))
 			continue;
+		std::vector<Point> points;
+		std::vector<double> arcs{0.0};
+		points.reserve(way.nodes.size());
+		for (const auto &node : way.nodes) {
+			points.emplace_back(node.x + 0.5, node.z + 0.5);
+			if (points.size() > 1) {
+				const auto &a = points[points.size() - 2];
+				const auto &b = points.back();
+				arcs.push_back(
+						arcs.back() + std::hypot(b.first - a.first, b.second - a.second));
+			}
+		}
+		for (std::size_t i = 0; i < way.nodes.size(); ++i) {
+			const auto track = on_track.find(way.nodes[i].id);
+			if (track != on_track.end())
+				add_hit(points[i], heading(points, arcs, i), track->second);
+		}
 		for (std::size_t i = 1; i < way.nodes.size(); ++i) {
-			const Point a{way.nodes[i - 1].x + 0.5, way.nodes[i - 1].z + 0.5};
-			const Point b{way.nodes[i].x + 0.5, way.nodes[i].z + 0.5};
+			const Point a = points[i - 1];
+			const Point b = points[i];
 			const auto path = unit(b.first - a.first, b.second - a.second);
 			if (!path)
 				continue;
@@ -580,11 +641,28 @@ void add_footpath_crossings(
 	for (const auto &hit : hits)
 		positions.push_back({hit.at.first, hit.at.second});
 	const auto served = train_network.tracks_at(positions, 2.0);
+	const double cluster_reach = 16.0 * metres / 2.0;
+	std::vector<std::optional<std::size_t>> crossing_at(hits.size());
 	for (std::size_t i = 0; i < hits.size() && i < served.size(); ++i) {
 		if (served[i].empty())
 			continue;
-		const auto crossing = static_cast<std::uint32_t>(schedules.size());
-		element_processing::level_crossings::CrossingSchedule schedule;
+		std::optional<std::size_t> crossing_index;
+		for (std::size_t j = 0; j < i; ++j) {
+			if (!crossing_at[j])
+				continue;
+			if (std::hypot(hits[i].at.first - hits[j].at.first,
+						hits[i].at.second - hits[j].at.second) <= cluster_reach) {
+				crossing_index = crossing_at[j];
+				break;
+			}
+		}
+		if (!crossing_index) {
+			crossing_index = schedules.size();
+			schedules.emplace_back();
+		}
+		crossing_at[i] = crossing_index;
+		auto &schedule = schedules[*crossing_index];
+		const auto crossing = static_cast<std::uint32_t>(*crossing_index);
 		schedule.walk_stops.push_back({crossing, hits[i].at, hits[i].track});
 		for (const auto &track : served[i]) {
 			const auto duplicate = std::find_if(
@@ -595,7 +673,6 @@ void add_footpath_crossings(
 			if (duplicate == schedule.tracks.end())
 				schedule.tracks.push_back({track.service, track.at, 3.0 / hits[i].sine});
 		}
-		schedules.push_back(std::move(schedule));
 	}
 }
 
@@ -1478,7 +1555,7 @@ std::optional<double> ground_fill_area(const ProcessedElement &element)
 			return std::nullopt;
 		bool fills = false;
 		if (swimming_pools::is_swimming_pool(tags) || golf::claims(tags) ||
-				camp_sites::claims(tags))
+				cemetery::claims(tags) || camp_sites::claims(tags))
 			fills = true;
 		else if (tags.contains("landuse"))
 			fills = landuse_paints_ground(tags);
@@ -1505,7 +1582,6 @@ std::optional<double> ground_fill_area(const ProcessedElement &element)
 				area_kind == element_processing::RelationArea::Golf ||
 				area_kind == element_processing::RelationArea::Grounds ||
 				area_kind == element_processing::RelationArea::Pool ||
-				area_kind == element_processing::RelationArea::Parking ||
 				(area_kind == element_processing::RelationArea::Landuse &&
 						element_processing::landuse_paints_ground(tags));
 		if (!draws_ground)
@@ -1983,11 +2059,11 @@ namespace leisure
 void generate_leisure(WorldEditor &editor, const ProcessedWay &way, const Args &args,
 		FloodFillCache const &flood_fill_cache,
 		BuildingFootprintBitmap const &building_footprints,
-		const bridges::BridgeSurfaceMap &bridge_surface);
+		const bridges::BridgeSurfaceMap &bridge_surface, const RoadMaskBitmap &road_mask);
 void generate_leisure_from_relation(WorldEditor &editor, const ProcessedRelation &rel,
 		const Args &args, FloodFillCache const &flood_fill_cache,
 		BuildingFootprintBitmap const &building_footprints,
-		const bridges::BridgeSurfaceMap &bridge_surface);
+		const bridges::BridgeSurfaceMap &bridge_surface, const RoadMaskBitmap &road_mask);
 }
 
 namespace water_areas
@@ -2021,6 +2097,9 @@ void generate_railways(WorldEditor &editor, const ProcessedWay &element,
 		const railways::RailJoins &rail_joins);
 CoordinateBitmap collect_at_grade_rail_mask(
 		const std::vector<ProcessedElement> &elements, const XZBBox &xzbbox);
+CoordinateBitmap collect_rail_bed(
+		const std::vector<ProcessedElement> &elements, const XZBBox &xzbbox, int reach);
+constexpr int BALLAST_REACH = 3;
 void add_tunnel_footprint(const std::vector<ProcessedElement> &elements,
 		const XZBBox &xzbbox, CoordinateBitmap &footprint);
 std::vector<highways::TunnelLight> carve_rail_tunnel_interior(WorldEditor &editor,
@@ -2486,6 +2565,12 @@ bool generate_world(WorldEditor &editor,
 		std::cout << "  Replaced " << dropped_pier_paths
 				  << " footpath(s) with mapped pier decks\n";
 	man_made::drop_doubled_summit_crosses(ordered_source_elements, args.scale);
+	const auto oriented_parking_lots =
+			element_processing::parking_lots::orient_parking_lots(
+					ordered_source_elements);
+	if (oriented_parking_lots > 0)
+		std::cout << "  Oriented " << oriented_parking_lots
+				  << " parking lot(s) along their mapped aisles\n";
 	road_detail::retain(ordered_source_elements, args.road_detail);
 	camp_sites::prepare(ordered_source_elements);
 	allotments::prepare(ordered_source_elements, args.scale);
@@ -2504,6 +2589,15 @@ bool generate_world(WorldEditor &editor,
 	// built so every downstream generation pass sees the same element set.
 	const auto geo = editor.geographic_bounds();
 	const double centre_lat = (geo[0] + geo[1]) * .5, centre_lon = (geo[2] + geo[3]) * .5;
+	const geographic::LLBBox generation_geographic_bbox(geo[0], geo[2], geo[1], geo[3]);
+	const auto tree_ground_frame =
+			GroundFrame::from_args(args, generation_geographic_bbox);
+	const auto &tree_anchor_bbox = tree_ground_frame.anchor ? *tree_ground_frame.anchor
+															: generation_geographic_bbox;
+	const double tree_anchor_lat =
+			(tree_anchor_bbox.min().lat() + tree_anchor_bbox.max().lat()) * .5;
+	const double tree_anchor_lon =
+			(tree_anchor_bbox.min().lng() + tree_anchor_bbox.max().lng()) * .5;
 	auto [min_x, min_z] = editor.get_min_coords();
 	auto [max_x, max_z] = editor.get_max_coords();
 	::XZBBox xzbbox(min_x, min_z, max_x, max_z);
@@ -2640,11 +2734,10 @@ bool generate_world(WorldEditor &editor,
 		}
 	}
 	if (editor.ground) {
-		// Rust derives the snow threshold from the generated area's bbox center,
-		// including for One World extensions.
-		const geographic::LLBBox geographic_bbox(geo[0], geo[2], geo[1], geo[3]);
-		const auto ground_frame = GroundFrame::from_args(args, geographic_bbox);
-		const double snow_line_lat = ground_frame.anchor_lat(geographic_bbox);
+		// Rust derives the snow threshold from the whole One World job bbox, so
+		// separately generated pieces do not choose different snow lines.
+		const double snow_line_lat =
+				tree_ground_frame.anchor_lat(generation_geographic_bbox);
 		editor.ground->set_snow_line_for_latitude(snow_line_lat);
 	}
 	// Rust loads the global ecoregion raster as a source, then builds and keeps
@@ -2669,11 +2762,21 @@ bool generate_world(WorldEditor &editor,
 		scanned.report();
 		custom_tree_pack = std::make_shared<const trees::PackDir>(std::move(scanned));
 	}
+	std::shared_ptr<const ecoregion::EcoMap> job_ecoregions;
+	if (tree_ground_frame.anchor && args.body == CelestialBody::Earth) {
+		auto job_frame = GroundFrame::from_args(args, *tree_ground_frame.anchor);
+		if (job_frame.world_dims)
+			job_ecoregions = job_frame.ecoregions(*tree_ground_frame.anchor,
+					job_frame.world_dims->first, job_frame.world_dims->second);
+	}
 	std::optional<std::string> dominant_tree_realm;
 	std::vector<std::uint16_t> area_ecoregion_ids;
 	bool ecoregion_map_has_gaps = true;
-	if (editor.ground && editor.ground->ecoregion_map()) {
-		const auto &ecoregions = editor.ground->ecoregion_map();
+	const auto *tree_ecoregions =
+			job_ecoregions ? job_ecoregions.get()
+						   : (editor.ground ? editor.ground->ecoregion_map() : nullptr);
+	if (tree_ecoregions) {
+		const auto *ecoregions = tree_ecoregions;
 		if (ecoregions->is_local()) {
 			// Area-local maps are small and vary with the current bbox, so their
 			// summary must be computed from this map.
@@ -2733,7 +2836,7 @@ bool generate_world(WorldEditor &editor,
 		dominant_tree_realm = *args.tree_realm;
 		area_ecoregion_ids.clear();
 	}
-	const double abs_centre_lat = std::abs(centre_lat);
+	const double abs_centre_lat = std::abs(tree_anchor_lat);
 	const bool unmapped_palms = ecoregion_map_has_gaps && abs_centre_lat <= 35.0;
 	const bool any_area_ecoregion_allows_palms = std::any_of(
 			area_ecoregion_ids.begin(), area_ecoregion_ids.end(), [&](std::uint16_t id) {
@@ -2744,11 +2847,10 @@ bool generate_world(WorldEditor &editor,
 			!forced_tree_realm && !unmapped_palms && !any_area_ecoregion_allows_palms;
 	if (!args.legacy_trees) {
 		const auto selector = cached_region_selector(tree_pack_root,
-				dominant_tree_realm.value_or(""), centre_lat, centre_lon, args.scale,
-				area_floor, args.max_tree_size,
-				editor.ground ? editor.ground->elevation_blocks_per_meter : 0.0,
-				area_ecoregion_ids, exclude_palms, false, args.tree_size_weights,
-				custom_tree_pack);
+				dominant_tree_realm.value_or(""), tree_anchor_lat, tree_anchor_lon,
+				args.scale, area_floor, args.max_tree_size,
+				editor.ground_blocks_per_meter(), area_ecoregion_ids, exclude_palms,
+				false, args.tree_size_weights, custom_tree_pack);
 		if (selector)
 			shared_selector = selector;
 		if (shared_selector) {
@@ -2760,10 +2862,22 @@ bool generate_world(WorldEditor &editor,
 			cache::provider_cache_root("wikidata"));
 	models_3d::three_dmr::Client three_dmr_provider(cache::provider_cache_root("3dmr"));
 	// Landmarks use their matched OSM feature's projected centre as the world
-	// anchor.  This keeps the C++ mapgen host independent of Rust's geographic
-	// projection plumbing while preserving the same suppression/late-placement
-	// ordering.
+	// anchor when the host does not supply a mapgen projection. Prefer the
+	// canonical geographic anchor, as Rust does, so an absent or clipped OSM
+	// feature cannot prevent a catalogue landmark from being placed.
 	std::vector<landmarks::WorldAnchor> landmark_anchors;
+	const auto landmark_geo = editor.geographic_bounds();
+	const geographic::LLBBox landmark_bbox(
+			landmark_geo[0], landmark_geo[2], landmark_geo[1], landmark_geo[3]);
+	const auto landmark_projection = projection::ProjectionSpec::from_args(args);
+	std::optional<std::pair<coordinate_system::CoordTransformer, cartesian::XZBBoxRect>>
+			landmark_transformer;
+	try {
+		landmark_transformer = landmark_projection.transformer(landmark_bbox);
+	} catch (const std::exception &) {
+		// The matched-geometry fallback below remains available to hosts whose
+		// geographic extent cannot be transformed by the selected projection.
+	}
 	auto normalize_qid = [](std::string value) {
 		const auto first = value.find_first_not_of(" \t\r\n");
 		if (first == std::string::npos)
@@ -2786,9 +2900,27 @@ bool generate_world(WorldEditor &editor,
 					static_cast<int>(position.Y)});
 			continue;
 		}
-		// Standalone library callers without a mapgen projection retain the
-		// geometry-based fallback; embedded Freeminer generation takes the
-		// canonical geographic-anchor path above.
+		if (landmark_transformer) {
+			const auto [transformer, before_rotation] = *landmark_transformer;
+			const auto [projected_x, projected_z] = transformer.transform_point_f64(
+					geographic::LLPoint(landmark.latitude, landmark.longitude));
+			const auto project_integer = [&](double value) {
+				return landmark_projection.kind == projection::ProjectionKind::Local
+							   ? static_cast<int>(value)
+							   : static_cast<int>(std::floor(value));
+			};
+			const int point_x = project_integer(projected_x);
+			const int point_z = project_integer(projected_z);
+			const auto rotation_bbox = cartesian::XZBBox::rect_from_min_max(
+					before_rotation.min().x, before_rotation.min().z,
+					before_rotation.max().x, before_rotation.max().z);
+			const auto [x, z] = map_transformation::rotate::rotate_xz_point(
+					point_x, point_z, args.rotation, rotation_bbox);
+			landmark_anchors.push_back({landmark.qid, x, z});
+			continue;
+		}
+		// If projection setup failed, retain a geometry-based fallback rather
+		// than making landmark resolution itself fatal to generation.
 		for (const auto &element : elements) {
 			auto wikidata = element.tags().find("wikidata");
 			const auto key = std::pair<std::string, std::uint64_t>{
@@ -2825,14 +2957,13 @@ bool generate_world(WorldEditor &editor,
 	}
 	const auto [landmark_min_x, landmark_min_z] = editor.get_min_coords();
 	const auto [landmark_max_x, landmark_max_z] = editor.get_max_coords();
-	auto landmark_plan =
-			args.buildings && args.resolved_props().has(structures::Prop::Landmark) &&
-							!args.skip_objects()
-					? landmarks::prescan(elements, landmark_anchors,
-							  {landmark_min_x, landmark_min_z, landmark_max_x,
-									  landmark_max_z},
-							  args.scale, args.rotation)
-					: landmarks::PrescanResult{};
+	auto landmark_plan = landmarks::placed(args)
+								 ? landmarks::prescan(elements, landmark_anchors,
+										   {landmark_min_x, landmark_min_z,
+												   landmark_max_x, landmark_max_z},
+										   args.scale, args.rotation, {},
+										   editor.elevation_blocks_per_meter())
+								 : landmarks::PrescanResult{};
 	auto provider_suppression = landmark_plan.suppressed;
 	// Match Rust's prescan ordering: 3DMR claims first, then Wikidata claims,
 	// before stadiums decide which remaining OSM geometry they can replace.
@@ -2873,6 +3004,10 @@ bool generate_world(WorldEditor &editor,
 			projection_spec.clip_bbox({{min_x, min_z}, {max_x, max_z}});
 	const ::XZBBox clip_bbox(padded_clip.min().x, padded_clip.min().z,
 			padded_clip.max().x, padded_clip.max().z);
+	// Rust's coarse ground marks are shared across the extract and all tile workers.
+	// Initialize the same grid before element dispatch so feature processors can mark
+	// footprints without racing to allocate it on a worker.
+	editor.init_ground_marks(clip_bbox);
 	std::optional<interior_uses::InteriorUseIndex> interior_use_index;
 	if (args.interior)
 		interior_use_index.emplace(
@@ -3044,28 +3179,140 @@ bool generate_world(WorldEditor &editor,
 	// Elements may have been removed above (runway/water footprints), and the
 	// caller's legacy bitmap is bounded to the original extract, not clip_bbox.
 	// Rebuild from the final elements so vegetation and structures agree at seams.
-	const BuildingFootprintBitmap building_footprints =
-			flood_fill_cache.collect_building_footprints(elements, clip_bbox);
+	const auto building_footprint_masks =
+			flood_fill_cache.collect_building_and_wall_footprints(elements, clip_bbox);
+	const auto &building_footprints = building_footprint_masks.first;
+	const auto &wall_footprints = building_footprint_masks.second;
 	// Rust materializes the lazy one-bit-per-world-column ESA water mask after
 	// ground/shoreline preparation and before terrain workers start. This also
 	// keeps the call harmless when a backend supplied no land-cover data.
 	if (editor.ground)
 		editor.ground->warm_water_blend();
+	const auto water_areas = std::make_shared<const CoordinateBitmap>(
+			flood_fill_cache.collect_water_areas(elements, clip_bbox));
+	editor.set_water_areas(water_areas);
 	auto road_mask_owner =
 			std::make_shared<RoadMaskBitmap>(highways::collect_road_surface_coords(
 					elements, editor, clip_bbox, args.scale, args.water_detail));
 	auto &road_mask = *road_mask_owner;
+	// Rust prepares garden land from the complete element set before placement.
+	// Use cached polygon fills here so tile-local ground passes see the same shared
+	// coarse residential/grounds masks, including ways whose surface is left to ESA.
+	auto garden_land = std::make_shared<GardenLand>(clip_bbox);
+	garden_land->streets =
+			std::make_shared<CoordinateBitmap>(highways::collect_garden_streets(elements,
+					editor, clip_bbox, args.scale, args.water_detail, flood_fill_cache));
+	const auto area_fill = [&](const ProcessedWay &way, bool grounds, bool residential,
+								   bool streets) {
+		if (way.nodes.size() < 4 || way.nodes.front().x != way.nodes.back().x ||
+				way.nodes.front().z != way.nodes.back().z)
+			return;
+		const auto fill = flood_fill_cache.get_or_compute(way, args.timeout_ref());
+		if (grounds)
+			garden_land->grounds.set_points(*fill);
+		if (residential)
+			garden_land->residential.set_points(*fill);
+		if (streets)
+			garden_land->streets->set_points(*fill);
+	};
+	const auto classify_garden_area = [&](const tags_t &tags, bool relation) {
+		const auto landuse = tags.get("landuse");
+		const auto amenity = tags.get("amenity");
+		const auto parking = tags.get("parking");
+		const bool grounds = landuse == "commercial" || landuse == "retail" ||
+							 landuse == "education" || amenity == "school" ||
+							 amenity == "college" || amenity == "university" ||
+							 amenity == "hospital" || amenity == "clinic" ||
+							 amenity == "townhall";
+		const bool residential = landuse == "residential";
+		const bool streets =
+				tags.contains("area:highway") || tags.get("place") == "square" ||
+				amenity == "marketplace" ||
+				(relation && amenity == "parking" && !tags.contains("building") &&
+						parking != "multi-storey" && parking != "underground" &&
+						parking != "rooftop") ||
+				(tags.contains("highway") && (relation || tags.get("area") == "yes"));
+		return std::array<bool, 3>{grounds, residential, streets};
+	};
+	for (const auto &element : elements) {
+		if (element.is_way()) {
+			const auto &way = element.as_way();
+			const auto selected = classify_garden_area(way.tags, false);
+			if (selected[0] || selected[1] || selected[2])
+				area_fill(way, selected[0], selected[1], selected[2]);
+		} else if (element.is_relation()) {
+			const auto &relation = element.as_relation();
+			const auto selected = classify_garden_area(relation.tags, true);
+			if (!(selected[0] || selected[1] || selected[2]))
+				continue;
+			// Rust merges split outer and inner members into closed rings before
+			// rasterizing area masks. Filling each relation member independently
+			// silently drops open fragments, leaving gardens and paved grounds
+			// unclassified whenever OSM splits a multipolygon boundary.
+			std::vector<std::vector<ProcessedNode>> outer_rings, inner_rings;
+			for (const auto &member : relation.members) {
+				if (!member.way)
+					continue;
+				if (member.role == ProcessedMemberRole::Outer)
+					outer_rings.push_back(member.way->nodes);
+				else if (member.role == ProcessedMemberRole::Inner)
+					inner_rings.push_back(member.way->nodes);
+			}
+			merge_way_segments(outer_rings);
+			merge_way_segments(inner_rings);
+			ProcessedRelation rings_relation;
+			rings_relation.id = relation.id;
+			rings_relation.tags = relation.tags;
+			std::uint64_t synthetic_way_id = std::numeric_limits<std::uint64_t>::max();
+			for (auto &nodes : inner_rings) {
+				if (nodes.size() < 4 || nodes.front().x != nodes.back().x ||
+						nodes.front().z != nodes.back().z)
+					continue;
+				ProcessedWay way{};
+				way.id = synthetic_way_id--;
+				way.nodes = std::move(nodes);
+				way.tags = relation.tags;
+				rings_relation.members.emplace_back(
+						std::move(way), ProcessedMemberRole::Inner);
+			}
+			const InnerRings holes_by_ring(rings_relation);
+			for (auto &nodes : outer_rings) {
+				if (nodes.size() < 4 || nodes.front().x != nodes.back().x ||
+						nodes.front().z != nodes.back().z)
+					continue;
+				ProcessedWay outer{};
+				outer.id = synthetic_way_id--;
+				outer.nodes = std::move(nodes);
+				auto fill = flood_fill_cache.get_or_compute(outer, args.timeout_ref());
+				const auto holes = flood_fill_cache.holes_in(
+						outer, holes_by_ring, args.timeout_ref());
+				const auto visible = holes ? without_holes(*fill, &*holes) : *fill;
+				if (selected[0])
+					garden_land->grounds.set_points(visible);
+				if (selected[1])
+					garden_land->residential.set_points(visible);
+				if (selected[2])
+					garden_land->streets->set_points(visible);
+			}
+		}
+	}
+	editor.set_garden_land(garden_land);
+	const auto building_neighbour_heights =
+			buildings::tagged_neighbour_heights(elements, args.scale);
+	const auto attached_building_insets = buildings::plan_attached_steps(
+			elements, flood_fill_cache, building_footprints, args.scale);
 	// Build sidewalk-to-road strips from the same tagged geometry and final masks
 	// consumed by rendering. Fold their cells into the shared road mask before
 	// vegetation, water and subsequent feature placement read sealed surfaces.
 	auto sealed = flood_fill_cache.collect_sealed_surfaces(elements, road_mask);
-	const auto &strip_blockers = sealed ? *sealed : road_mask;
+	const auto kerb_blockers =
+			flood_fill_cache.collect_kerb_blockers(elements, clip_bbox);
 	const auto kerb_ways = element_processing::kerb_strips::KerbWays::stamp(
 			elements, editor, clip_bbox, args.scale);
 	auto kerb_strips =
 			std::make_shared<const element_processing::kerb_strips::KerbStrips>(
 					kerb_ways.strips(editor, args.scale, road_mask, building_footprints,
-							strip_blockers));
+							kerb_blockers));
 	for (const auto &[x, z] : kerb_strips->cells()) {
 		road_mask.set(x, z);
 		if (sealed)
@@ -3114,8 +3361,9 @@ bool generate_world(WorldEditor &editor,
 	if (editor.ground && editor.ground->laser_trees_wanted()) {
 		const auto keep_clear = collect_tree_keep_clear(elements, xzbbox, args.scale,
 				water_detail::channel_width_cap(args.water_detail, args.scale), 1,
-				[&editor](const tags_t &, int x, int z) {
-					return structures::fountain::point_columns(editor, x, z);
+				[&](const tags_t &tags, int x, int z) {
+					return structures::fountain::node_columns(
+							editor, tags, x, z, args.scale, road_mask, wall_footprints);
 				});
 		if (keep_clear)
 			editor.set_tree_keep_clear(
@@ -3230,11 +3478,10 @@ bool generate_world(WorldEditor &editor,
 	// on this first generation merely because the async cache was still warming.
 	if (!shared_selector && !args.legacy_trees) {
 		shared_selector = cached_region_selector(tree_pack_root,
-				dominant_tree_realm.value_or(""), centre_lat, centre_lon, args.scale,
-				area_floor, args.max_tree_size,
-				editor.ground ? editor.ground->elevation_blocks_per_meter : 0.0,
-				area_ecoregion_ids, exclude_palms, true, args.tree_size_weights,
-				custom_tree_pack);
+				dominant_tree_realm.value_or(""), tree_anchor_lat, tree_anchor_lon,
+				args.scale, area_floor, args.max_tree_size,
+				editor.ground_blocks_per_meter(), area_ecoregion_ids, exclude_palms, true,
+				args.tree_size_weights, custom_tree_pack);
 		if (shared_selector)
 			editor.set_tree_slot_spacing(shared_selector->slot_spacing(true));
 		if (shared_selector)
@@ -3330,8 +3577,11 @@ bool generate_world(WorldEditor &editor,
 	// Rust plans poles for Java even without the optional cycling data pack;
 	// native block backends need the same signal geometry as well.
 	if (extras.traffic_lights || java_world) {
+		const auto mapped_paths = highways::collect_mapped_path_coords(
+				elements, editor, clip_bbox, args.scale, args.water_detail);
 		editor.traffic_signal_index = highways::SignalIndex::build(elements, args.scale,
-				marking_index.drives_on_left, road_mask, extras.traffic_lights);
+				marking_index.drives_on_left, road_mask, mapped_paths,
+				extras.traffic_lights);
 	} else {
 		editor.traffic_signal_index.reset();
 	}
@@ -3429,6 +3679,15 @@ bool generate_world(WorldEditor &editor,
 			highways::collect_tunnel_internal_endpoints(elements, xzbbox);
 	auto tunnel_portals = highways::collect_tunnel_portals(
 			elements, editor, bridge_structures, tunnel_internal_endpoints, args.scale);
+	std::optional<::XZBBox> tunnel_area;
+	if (args.one_world_run) {
+		tunnel_area.emplace(
+				own_rect.min_x(), own_rect.min_z(), own_rect.max_x(), own_rect.max_z());
+		if (own_rect.outline())
+			tunnel_area = tunnel_area->with_outline(own_rect.outline());
+	}
+	tunnel_portals.plan_bores(elements, editor, tunnel_internal_endpoints, args.scale,
+			tunnel_area ? &*tunnel_area : nullptr);
 	auto open_crossings = collect_open_crossings(elements, args.scale);
 	auto crossing_schedules =
 			extras.cars && editor.train_network
@@ -3437,7 +3696,8 @@ bool generate_world(WorldEditor &editor,
 					: std::vector<
 							  element_processing::level_crossings::CrossingSchedule>{};
 	if (extras.cars && editor.train_network)
-		add_footpath_crossings(crossing_schedules, elements, *editor.train_network);
+		add_footpath_crossings(
+				crossing_schedules, elements, *editor.train_network, args.scale);
 	std::vector<element_processing::level_crossings::WalkStop> crossing_walk_stops;
 	for (const auto &crossing : crossing_schedules)
 		crossing_walk_stops.insert(crossing_walk_stops.end(), crossing.walk_stops.begin(),
@@ -3547,6 +3807,9 @@ bool generate_world(WorldEditor &editor,
 				std::make_shared<const stations::SparseCells>(std::move(tree_clearance)));
 	}
 	editor.station_tunnel_pins = std::move(tunnel_pins);
+	// Solve each connected underground run once before tile dispatch. Per-way
+	// grading can otherwise choose different levels on the same shared node.
+	rail_joins.set_tunnels(railways::plan_rail_tunnels(elements, editor, rail_joins));
 	// fm: Share the resolved network with tile workers, including standalone callers.
 	editor.native_rail_network = railways::advtrains::prepare_network(elements, editor);
 	// ===
@@ -3554,6 +3817,13 @@ bool generate_world(WorldEditor &editor,
 	// Centreline bitmap prevents catenary masts from being stamped into a
 	// neighbouring parallel track, matching the Rust railway pass.
 	auto rail_mask = railways::collect_at_grade_rail_mask(elements, xzbbox);
+	if (editor.ground && editor.ground->has_survey()) {
+		auto rail_bed = std::make_shared<const CoordinateBitmap>(
+				railways::collect_rail_bed(elements, xzbbox, railways::BALLAST_REACH));
+		editor.set_rail_bed(std::move(rail_bed));
+	} else {
+		editor.set_rail_bed(nullptr);
+	}
 
 	// Both the parser-prepared path and direct library callers use the same
 	// geographic suppression/grouping pass as Rust. Reconstructing a reduced
@@ -3561,11 +3831,54 @@ bool generate_world(WorldEditor &editor,
 	// render duplicate building outlines.
 	auto outline_suppression = mode_filter::outline_suppression_for_mode(
 			building_data.outline_suppression, args.mode);
-	std::unordered_set<std::uint64_t> suppressed_building_outlines;
+	std::unordered_set<std::uint64_t> station_skipped_ways;
+	std::unordered_set<std::uint64_t> station_outline_suppressed;
+	std::unordered_set<std::uint64_t> station_taken_ways;
+	std::unordered_set<std::uint64_t> station_taken_relations;
 	auto building_part_groups = building_data.part_groups;
 	for (const auto &[kind, id] : outline_suppression)
-		if (kind == "way")
-			suppressed_building_outlines.insert(id);
+		if (kind == "way") {
+			station_skipped_ways.insert(id);
+			station_outline_suppressed.insert(id);
+		} else if (kind == "relation") {
+			station_taken_relations.insert(id);
+		}
+	auto track_station_taken = [&](const auto &suppressed) {
+		for (const auto &[kind, id] : suppressed) {
+			if (kind == "way") {
+				station_skipped_ways.insert(id);
+				station_taken_ways.insert(id);
+			} else if (kind == "relation") {
+				station_taken_relations.insert(id);
+			}
+		}
+	};
+	station_taken_relations.insert(building_data.suppressed_relations.begin(),
+			building_data.suppressed_relations.end());
+	track_station_taken(landmark_plan.suppressed);
+	if (model_pipeline)
+		track_station_taken(model_pipeline->suppressed());
+	const auto station_mapped_covers =
+			args.mode == GenerationMode::Blueprint
+					? std::vector<stations::MappedCover>{}
+					: stations::collect_mapped_covers(elements, station_surface_groups,
+							  station_skipped_ways, args.timeout);
+	const auto restored_station_buildings = stations::station_buildings(elements,
+			station_mapped_covers, station_surface_groups, station_outline_suppressed,
+			station_taken_ways, station_taken_relations, args.timeout);
+	for (const auto &[piece, part] : restored_station_buildings) {
+		if (part) {
+			if (const auto seed = building_part_groups.find(*part);
+					seed != building_part_groups.end()) {
+				const auto style_seed = seed->second;
+				building_part_groups.emplace(piece.id(), style_seed);
+			}
+		}
+		mode_filtered_elements.push_back(piece);
+	}
+	std::unordered_set<std::uint64_t> station_cover_buildings;
+	for (const auto &cover : station_mapped_covers)
+		station_cover_buildings.insert(cover.id);
 	const auto &suppressed_relations = building_data.suppressed_relations;
 	std::unordered_map<std::uint64_t, std::vector<std::uint64_t>> building_group_members;
 	// Match Rust's grouping key, which clears packed facade, year and housing metadata.
@@ -3984,8 +4297,11 @@ bool generate_world(WorldEditor &editor,
 		// before ground decoration; keep that order so the ground pass sees the
 		// platform deck and does not leave vegetation/details through it.
 		stations::render_surface_platforms(editor, station_surface_groups, elements,
-				bridge_structures, road_mask, building_footprints, min_x, min_z, max_x,
-				max_z);
+				station_mapped_covers, bridge_structures, road_mask, building_footprints,
+				min_x, min_z, max_x, max_z, args.scale);
+		stations::render_mapped_covers(editor, station_mapped_covers,
+				station_surface_groups, elements, road_mask, rail_mask, min_x, min_z,
+				max_x, max_z, args.scale);
 		// Rust reserves underground halls and entrance voids before terrain and
 		// cave generation. Keep the LIGHT placeholders until the final hall pass
 		// below so carving, ores, and decoration cannot claim those cells.
@@ -4156,14 +4472,18 @@ bool generate_world(WorldEditor &editor,
 				if (way.tags.get("amenity") == std::optional<std::string>("fuel"))
 					fuel_stations::generate_station(editor, element, flood_fill_cache,
 							building_footprints, road_mask, args.scale, args.timeout);
+			} else if ((way.tags.contains("building") ||
+							   way.tags.contains("building:part")) &&
+					   station_cover_buildings.contains(way.id)) {
+				// The station surface pass owns mapped platform covers in every mode.
 			} else if (args.mode == GenerationMode::Blueprint &&
 					   (way.tags.contains("building") ||
 							   way.tags.contains("building:part"))) {
 				blueprint::generate_outline(editor, way);
 			} else if (way.tags.contains("building") ||
 					   way.tags.contains("building:part")) {
-				if (suppressed_building_outlines.find(way.id) ==
-						suppressed_building_outlines.end()) {
+				if (station_outline_suppressed.find(way.id) ==
+						station_outline_suppressed.end()) {
 					std::optional<ProcessedWay> facade_way;
 					const ProcessedWay *render_way = &way;
 					if (const auto inherited =
@@ -4183,7 +4503,8 @@ bool generate_world(WorldEditor &editor,
 									: std::optional<std::uint64_t>(group->second),
 							&road_mask, &building_footprints, &building_group_members,
 							interior_use_index ? &*interior_use_index : nullptr,
-							&rail_passages);
+							&rail_passages, &building_neighbour_heights,
+							&attached_building_insets);
 					if (editor.signage_enabled())
 						signage::generate_building_signage(editor, *render_way, anchor);
 					if (way.tags.get("amenity") == std::optional<std::string>("fuel"))
@@ -4215,7 +4536,7 @@ bool generate_world(WorldEditor &editor,
 				}
 				if (editor.signage_enabled())
 					signage::generate_highway_way_signage(
-							editor, way, building_footprints);
+							editor, way, building_footprints, road_mask);
 			} else if (way.tags.get("amenity") == std::optional<std::string>("fuel")) {
 				fuel_stations::generate_station(editor, element, flood_fill_cache,
 						building_footprints, road_mask, args.scale, args.timeout);
@@ -4245,10 +4566,11 @@ bool generate_world(WorldEditor &editor,
 				amenities::generate_amenities(editor, element, args, flood_fill_cache,
 						road_mask, bridge_surface);
 				if (editor.signage_enabled() && way.tags.get("amenity") == "parking")
-					signage::generate_parking_signage(editor, way, road_mask);
+					signage::generate_parking_signage(
+							editor, way, building_footprints, road_mask);
 			} else if (way.tags.contains("leisure")) {
 				leisure::generate_leisure(editor, way, args, flood_fill_cache,
-						building_footprints, bridge_surface);
+						building_footprints, bridge_surface, road_mask);
 			} else if (way.tags.contains("barrier")) {
 				barriers::generate_barriers(editor, element, bridge_surface,
 						barrier_clearance, building_footprints);
@@ -4288,8 +4610,8 @@ bool generate_world(WorldEditor &editor,
 			} else if (way.tags.get("service") ==
 					   std::optional<std::string>(std::string("siding"))) {
 				highways::generate_siding(editor, way, bridge_surface);
-			} else if (historic::is_artwork_figure(way.tags)) {
-				historic::generate_artwork_figure(editor, way);
+			} else if (const auto form = statues::form(way.tags); form) {
+				statues::place_on_way(editor, way, *form);
 			} else if (way.tags.get("tomb") ==
 					   std::optional<std::string>(std::string("pyramid"))) {
 				historic::generate_pyramid(editor, way, args, flood_fill_cache);
@@ -4315,14 +4637,37 @@ bool generate_world(WorldEditor &editor,
 				release_task_fills(task_index);
 				return;
 			}
+			// Point fountains may sink a basin across a tile boundary. Assign the
+			// point to every tile within its model reach and let each tile place the
+			// owned columns; otherwise that neighboring tile's terrain pass covers
+			// the basin and leaves a dry hole in the fountain.
+			if (!editor.owns(node.x, node.z) &&
+					structures::fountain::node_spread(node.tags, args.scale)) {
+				const auto natural = node.tags.get("natural");
+				const bool claimed_before =
+						node.tags.contains("door") || node.tags.contains("entrance") ||
+						(natural == "tree") || attractions::claims(node.tags) ||
+						man_made::is_summit_cross(node.tags);
+				if (!claimed_before)
+					structures::fountain::place_node(editor, node.tags, node.x, node.z,
+							args.scale, road_mask, wall_footprints);
+				return;
+			}
 			const auto crossing = open_crossings.find(node.id);
+			const bool crossing_has_sign =
+					crossing != open_crossings.end() && !crossing->second.roads.empty() &&
+					!crossing->second.rails.empty() &&
+					(crossing->second.barrier.value_or(
+							 crossing->second.service_heavy.value_or(
+									 crossing->second.heavy_track)) ||
+							crossing->second.light.value_or(true));
+			if (editor.signage_enabled())
+				signage::generate_node_signage(
+						editor, node, building_footprints, road_mask, crossing_has_sign);
 			place_open_level_crossing(editor, node,
 					crossing == open_crossings.end() ? nullptr : &crossing->second,
 					road_mask, marking_index.drives_on_left, crossing_models,
 					java_world && !crossing_models);
-			if (editor.signage_enabled())
-				signage::generate_node_signage(
-						editor, node, building_footprints, road_mask);
 
 			if (node.tags.contains("door") || node.tags.contains("entrance")) {
 				doors::generate_doors(editor, node);
@@ -4339,6 +4684,10 @@ bool generate_world(WorldEditor &editor,
 			} else if (node.tags.get("amenity") == std::optional<std::string>("fuel")) {
 				fuel_stations::generate_station(editor, element, flood_fill_cache,
 						building_footprints, road_mask, args.scale, args.timeout);
+			} else if (node.tags.get("amenity") ==
+					   std::optional<std::string>("fountain")) {
+				structures::fountain::place_node(editor, node.tags, node.x, node.z,
+						args.scale, road_mask, wall_footprints);
 			} else if (node.tags.contains("amenity")) {
 				amenities::generate_amenities(editor, element, args, flood_fill_cache,
 						road_mask, bridge_surface);
@@ -4356,8 +4705,6 @@ bool generate_world(WorldEditor &editor,
 				cemetery::generate_mapped_grave(editor, node, building_footprints);
 			} else if (camp_sites::is_pitch(node.tags)) {
 				camp_sites::generate_pitch_node(editor, node);
-			} else if (historic::is_artwork_figure(node.tags)) {
-				historic::generate_artwork_figure(editor, node);
 			} else if (node.tags.contains("tourism")) {
 				tourisms::generate_tourisms(editor, node, road_mask);
 			} else if (node.tags.contains("man_made")) {
@@ -4430,20 +4777,21 @@ bool generate_world(WorldEditor &editor,
 						way_with_relation_tags.id = member.way->id;
 						way_with_relation_tags.nodes = member.way->nodes;
 						way_with_relation_tags.tags = rel.tags;
-						if (cemetery::claims(rel.tags))
-							cemetery::cemetery_area(editor, way_with_relation_tags, args,
-									flood_fill_cache, building_footprints, road_mask,
-									bridge_surface, holes ? &*holes : nullptr);
-						else if (camp_sites::claims(rel.tags))
+						if (camp_sites::claims(rel.tags))
 							camp_sites::camp_area(editor, way_with_relation_tags,
 									flood_fill_cache, building_footprints, road_mask,
 									args.timeout, holes ? &*holes : nullptr);
+						else
+							cemetery::cemetery_area(editor, way_with_relation_tags, args,
+									flood_fill_cache, building_footprints, road_mask,
+									bridge_surface, holes ? &*holes : nullptr);
 					}
 					break;
 				}
 				case element_processing::RelationArea::Leisure:
 					leisure::generate_leisure_from_relation(editor, rel, args,
-							flood_fill_cache, building_footprints, bridge_surface);
+							flood_fill_cache, building_footprints, bridge_surface,
+							road_mask);
 					break;
 				case element_processing::RelationArea::Natural:
 					natural::generate_natural_from_relation(editor, rel, args,
@@ -4469,6 +4817,9 @@ bool generate_world(WorldEditor &editor,
 						lot.tags = rel.tags;
 						element_processing::parking_lots::generate_parking_lot(editor,
 								lot, args, flood_fill_cache, holes ? &*holes : nullptr);
+						if (editor.signage_enabled())
+							signage::generate_parking_signage(
+									editor, lot, building_footprints, road_mask);
 					}
 					break;
 				}
@@ -4775,8 +5126,12 @@ bool generate_world(WorldEditor &editor,
 		// Rust renders station surfaces and reserves hall/entrance voids in the
 		// sequential path too; finish_ground_tile is only used by regional passes.
 		stations::render_surface_platforms(editor, station_surface_groups, elements,
-				bridge_structures, road_mask, building_footprints, xzbbox.min_x(),
-				xzbbox.min_z(), xzbbox.max_x(), xzbbox.max_z());
+				station_mapped_covers, bridge_structures, road_mask, building_footprints,
+				xzbbox.min_x(), xzbbox.min_z(), xzbbox.max_x(), xzbbox.max_z(),
+				args.scale);
+		stations::render_mapped_covers(editor, station_mapped_covers,
+				station_surface_groups, elements, road_mask, rail_mask, xzbbox.min_x(),
+				xzbbox.min_z(), xzbbox.max_x(), xzbbox.max_z(), args.scale);
 		if (editor.station_tunnel_pins)
 			station_voids = stations::render_underground_halls(
 					editor, *editor.station_tunnel_pins);
@@ -5257,6 +5612,48 @@ bool generate_world(WorldEditor &editor,
 				};
 				record_surface(editor.written_cells);
 				record_surface(editor.tile_merged_written_cells);
+				// The Rust Java backend records every chunk it serializes, including
+				// columns that were already present in an extending world. The C++
+				// library has no serialization callback, so written-cell sets alone
+				// would omit untouched existing columns. Fill only those missing
+				// samples from the editor's final world view; generated columns keep
+				// the faster exact write-set path above.
+				const int surface_min_y = world_editor::min_y();
+				const int surface_max_y = world_editor::world_max_y();
+				for (std::size_t iz = 0; iz < disaster_surface->height(); ++iz) {
+					const auto z64 = std::int64_t(disaster_surface->z_origin()) +
+									 std::int64_t(iz) * disaster_surface->step() +
+									 disaster_surface->step() / 2;
+					if (z64 < std::numeric_limits<int>::min() ||
+							z64 > std::numeric_limits<int>::max())
+						continue;
+					const int z = static_cast<int>(z64);
+					for (std::size_t ix = 0; ix < disaster_surface->width(); ++ix) {
+						const auto x64 = std::int64_t(disaster_surface->x_origin()) +
+										 std::int64_t(ix) * disaster_surface->step() +
+										 disaster_surface->step() / 2;
+						if (x64 < std::numeric_limits<int>::min() ||
+								x64 > std::numeric_limits<int>::max())
+							continue;
+						const int x = static_cast<int>(x64);
+						if (disaster_surface->column(x, z).kind !=
+								datapack::disasters::ColumnKind::Outside)
+							continue;
+						for (int y = surface_max_y; y >= surface_min_y; --y) {
+							const auto block = editor.get_block_absolute(x, y, z);
+							if (!block)
+								continue;
+							const auto name = editor.block_name(*block);
+							const auto block_class =
+									datapack::disasters::Surface::classify(
+											name.value_or(std::string{}));
+							if (block_class == datapack::disasters::SurfaceClass::Pass)
+								continue;
+							disaster_surface->observe(x, y, z, block_class);
+							break;
+						}
+					}
+				}
 				disaster_highest_surface = disaster_surface->highest();
 				if (const auto affine = editor.ground->elevation_affine())
 					disaster_sea_y =

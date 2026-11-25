@@ -75,6 +75,11 @@ std::pair<std::vector<std::vector<double>>, ElevationAffine> scale_to_minecraft_
 		const AffinePolicy &policy = {},
 		const std::function<void(std::string_view)> &message = {}, int top_reserve = 0);
 
+ElevationAffine scale_to_minecraft_in_place(std::vector<std::vector<double>> &heights,
+		double scale, int ground_level, int min_ground_level, bool disable_height_limit,
+		int extended_max_y, const AffinePolicy &policy = {},
+		const std::function<void(std::string_view)> &message = {}, int top_reserve = 0);
+
 int top_reserve_for(const std::vector<std::vector<double>> &heights,
 		const std::vector<std::pair<double, double>> &models, double scale,
 		double model_scale, int ground_level, int min_ground_level,

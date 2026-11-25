@@ -92,6 +92,19 @@ bool place_named_structure(
 
 namespace fountain
 {
+// Maximum horizontal reach of a point-mapped fountain, including its anchor
+// nudge. Used by tile assignment so every tile touched by a sunk basin gets
+// the fountain pass after that tile's terrain pass.
+std::optional<int> node_spread(const tags_t &tags, double scale);
+void place_node(WorldEditor &, const tags_t &, int x, int z, double scale,
+		const CoordinateBitmap &roads, const CoordinateBitmap &wall_footprints);
+void place_area(
+		WorldEditor &, const tags_t &, const std::vector<std::pair<int, int>> &cells);
+std::vector<std::pair<int, int>> with_ring(const std::vector<std::pair<int, int>> &fill,
+		const std::vector<std::pair<int, int>> &ring);
+std::vector<std::pair<int, int>> node_columns(const WorldEditor &, const tags_t &, int x,
+		int z, double scale, const CoordinateBitmap &roads,
+		const CoordinateBitmap &wall_footprints);
 void place(WorldEditor &editor, int x, int z, std::size_t area_cells);
 std::vector<std::pair<int, int>> point_columns(const WorldEditor &editor, int x, int z);
 }

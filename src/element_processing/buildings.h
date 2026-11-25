@@ -20,6 +20,14 @@ class InteriorUseIndex;
 namespace buildings
 {
 
+using NeighbourHeights = std::unordered_map<std::uint64_t, std::vector<double>>;
+using InsetPlan = std::unordered_map<std::uint64_t, std::optional<std::vector<bool>>>;
+
+NeighbourHeights tagged_neighbour_heights(
+		const std::vector<ProcessedElement> &elements, double scale);
+InsetPlan plan_attached_steps(const std::vector<ProcessedElement> &elements,
+		const FloodFillCache &cache, const CoordinateBitmap &footprints, double scale);
+
 // Shared underground predicate used by building generation and blueprint
 // outlines, matching Rust's is_underground_building helper.
 bool is_underground_building(const tags_t &tags);
@@ -144,6 +152,8 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 		const std::unordered_map<std::uint64_t, std::vector<std::uint64_t>>
 				*group_members = nullptr,
 		const interior_uses::InteriorUseIndex *interior_index = nullptr,
-		const railways::RailPassages *rail_passages = nullptr);
+		const railways::RailPassages *rail_passages = nullptr,
+		const NeighbourHeights *neighbour_heights = nullptr,
+		const InsetPlan *inset_plan = nullptr);
 }
 }

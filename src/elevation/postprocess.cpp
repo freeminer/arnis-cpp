@@ -1909,6 +1909,20 @@ std::pair<std::vector<std::vector<double>>, ElevationAffine> scale_to_minecraft_
 		const AffinePolicy &policy,
 		const std::function<void(std::string_view)> &message_callback, int top_reserve)
 {
+	auto out = in;
+	const auto affine = scale_to_minecraft_in_place(out, scale, ground_level,
+			min_ground_level, disable_height_limit, extended_max_y, policy,
+			message_callback, top_reserve);
+	return {std::move(out), affine};
+}
+
+ElevationAffine scale_to_minecraft_in_place(std::vector<std::vector<double>> &heights,
+		double scale, int ground_level, int min_ground_level, bool disable_height_limit,
+		int extended_max_y, const AffinePolicy &policy,
+		const std::function<void(std::string_view)> &message_callback, int top_reserve)
+{
+	const auto &in = heights;
+	auto &out = heights;
 	const int ceiling = terrain_ceiling(disable_height_limit, extended_max_y);
 	const int fit_ceiling = ceiling - std::max(0, top_reserve);
 	std::optional<FitRange> fit;
@@ -1957,25 +1971,8 @@ std::pair<std::vector<std::vector<double>>, ElevationAffine> scale_to_minecraft_
 	}
 	const double base = affine.ground_level;
 	const double upper = ceiling;
-	std::vector<std::vector<double>> out = in;
-	// Match Rust's Rayon row mapping. Elevation grids can contain millions of
-	// cells, and each output row is independent of every other row.
-	parallel_rows(0, in.size(), [&](std::size_t y) {
-		for (std::size_t x = 0; x < in[y].size(); ++x) {
-			const double value = in[y][x];
-			double mapped;
-			if (fit) {
-				const double relative =
-						fit->height_range > 0.0
-								? (value - affine.min_height_m) / fit->height_range
-								: 0.0;
-				mapped = base + relative * fit->scaled_range;
-			} else {
-				mapped = affine.y_for_metres(value);
-			}
-			out[y][x] = std::clamp(mapped, base, upper);
-		}
-	});
+	// The fixed-band warning is measured against source metres. Count it before
+	// overwriting the grid so this in-place path has the same diagnostic as Rust.
 	if (policy.kind == AffinePolicy::Kind::Fixed) {
 		std::vector<std::pair<std::size_t, std::size_t>> row_counts(in.size());
 		parallel_rows(0, in.size(), [&](std::size_t y) {
@@ -2013,6 +2010,24 @@ std::pair<std::vector<std::vector<double>>, ElevationAffine> scale_to_minecraft_
 			}
 		}
 	}
+	// Match Rust's Rayon row mapping. Elevation grids can contain millions of
+	// cells, and each output row is independent of every other row.
+	parallel_rows(0, in.size(), [&](std::size_t y) {
+		for (std::size_t x = 0; x < in[y].size(); ++x) {
+			const double value = in[y][x];
+			double mapped;
+			if (fit) {
+				const double relative =
+						fit->height_range > 0.0
+								? (value - affine.min_height_m) / fit->height_range
+								: 0.0;
+				mapped = base + relative * fit->scaled_range;
+			} else {
+				mapped = affine.y_for_metres(value);
+			}
+			out[y][x] = std::clamp(mapped, base, upper);
+		}
+	});
 	double top = base;
 	if (fit)
 		top = affine.ground_level + fit->scaled_range;
@@ -2027,7 +2042,7 @@ std::pair<std::vector<std::vector<double>>, ElevationAffine> scale_to_minecraft_
 			top = std::max(top, row_top);
 	}
 	world_editor::set_terrain_top_y(static_cast<int>(std::lround(std::min(top, upper))));
-	return {std::move(out), affine};
+	return affine;
 }
 
 std::pair<std::vector<std::vector<double>>, ElevationAffine> scale_to_minecraft_reserving(

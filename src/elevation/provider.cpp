@@ -7,6 +7,7 @@
 #include "../coordinate_system/geographic/llbbox.h"
 #include "../progress.h"
 #include "../telemetry.h"
+#include "../net.h"
 #include <cmath>
 #include <utility>
 #include <fstream>
@@ -104,6 +105,7 @@ RawElevationGrid fetch_raw_with_fallback(
 			}
 			return raw;
 		} catch (const std::exception &error) {
+			net::note_uncached("elevation (" + std::string(provider.name()) + ")");
 			if (!has_fallback)
 				throw;
 			const std::string warning =
@@ -114,6 +116,7 @@ RawElevationGrid fetch_raw_with_fallback(
 			telemetry::send_log(telemetry::LogLevel::Warning, warning);
 			progress::emit_gui_progress_update(10.0, "Downloading data...");
 		} catch (...) {
+			net::note_uncached("elevation (" + std::string(provider.name()) + ")");
 			if (!has_fallback)
 				throw;
 			const std::string warning =

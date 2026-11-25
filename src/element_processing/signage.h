@@ -109,16 +109,18 @@ std::optional<decals::DecalKey> house_number(const tags_t &tags, SignageLevel le
 void generate_building_signage(world_editor::WorldEditor &editor, const ProcessedWay &way,
 		const std::optional<building_facade::FacadeAnchor> &anchor);
 void generate_node_signage(world_editor::WorldEditor &editor, const ProcessedNode &node,
-		const BuildingFootprintBitmap &footprints, const RoadMaskBitmap &road_mask);
+		const BuildingFootprintBitmap &footprints, const RoadMaskBitmap &road_mask,
+		bool crossing_has_sign = false);
 void generate_node_facade_signage(world_editor::WorldEditor &editor,
 		const ProcessedNode &node, const BuildingFootprintBitmap &footprints,
 		const RoadMaskBitmap &road_mask);
 void generate_power_signage(world_editor::WorldEditor &editor, const ProcessedWay &way,
 		const RoadMaskBitmap &road_mask);
 void generate_highway_way_signage(world_editor::WorldEditor &editor,
-		const ProcessedWay &way, const BuildingFootprintBitmap &footprints);
-void generate_parking_signage(world_editor::WorldEditor &editor, const ProcessedWay &way,
+		const ProcessedWay &way, const BuildingFootprintBitmap &footprints,
 		const RoadMaskBitmap &road_mask);
+void generate_parking_signage(world_editor::WorldEditor &editor, const ProcessedWay &way,
+		const BuildingFootprintBitmap &footprints, const RoadMaskBitmap &road_mask);
 
 // Billboard and advertising support
 bool generate_billboard(

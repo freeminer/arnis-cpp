@@ -7,6 +7,7 @@
 #include "../water_depth.h"
 #include "palette.h"
 #include "../colors.h"
+#include "../landmarks.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -20,7 +21,6 @@
 #include <optional>
 #include <thread>
 #include <unordered_map>
-#include <queue>
 
 namespace arnis::models_3d
 {
@@ -92,32 +92,7 @@ void clear_trees_under_model(
 	for (const auto &voxel : voxels)
 		inside[static_cast<std::size_t>(voxel.position[2] - min_z) * width +
 				static_cast<std::size_t>(voxel.position[0] - min_x)] = 1;
-	std::queue<std::pair<int, int>> outside;
-	const auto enqueue = [&](int x, int z) {
-		auto &value = inside[static_cast<std::size_t>(z) * width + x];
-		if (value == 0) {
-			value = 2;
-			outside.emplace(x, z);
-		}
-	};
-	for (int x = 0; x < static_cast<int>(width); ++x) {
-		enqueue(x, 0);
-		enqueue(x, static_cast<int>(height) - 1);
-	}
-	for (int z = 0; z < static_cast<int>(height); ++z) {
-		enqueue(0, z);
-		enqueue(static_cast<int>(width) - 1, z);
-	}
-	while (!outside.empty()) {
-		const auto [x, z] = outside.front();
-		outside.pop();
-		for (const auto &[dx, dz] : {std::pair{1, 0}, {-1, 0}, {0, 1}, {0, -1}}) {
-			const int nx = x + dx, nz = z + dz;
-			if (nx >= 0 && nz >= 0 && nx < static_cast<int>(width) &&
-					nz < static_cast<int>(height))
-				enqueue(nx, nz);
-		}
-	}
+	inside = landmarks::fill_enclosed(inside, width, height);
 	constexpr int tree_sweep_height = 64;
 	const auto within_model_reach = [min_x, max_x, min_z, max_z](int x, int z) {
 		return x >= min_x - TREE_SWEEP_REACH && x <= max_x + TREE_SWEEP_REACH &&
@@ -125,7 +100,7 @@ void clear_trees_under_model(
 	};
 	for (int z = 0; z < static_cast<int>(height); ++z)
 		for (int x = 0; x < static_cast<int>(width); ++x) {
-			if (inside[static_cast<std::size_t>(z) * width + x] == 2)
+			if (!inside[static_cast<std::size_t>(z) * width + x])
 				continue;
 			const int wx = min_x + x, wz = min_z + z;
 			const int ground = editor.get_ground_level(wx, wz);

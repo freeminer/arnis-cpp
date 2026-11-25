@@ -385,6 +385,26 @@ vector<pair<int, int>> build_smoothed_centerline(const ProcessedWay &way)
 	return out;
 }
 
+CoordinateBitmap collect_rail_bed(
+		const vector<ProcessedElement> &elements, const XZBBox &xzbbox, int reach)
+{
+	CoordinateBitmap bed(xzbbox);
+	if (reach < 0)
+		return bed;
+	for (const auto &element : elements) {
+		if (!element.is_way())
+			continue;
+		const auto &way = element.as_way();
+		if (!is_at_grade_track(way))
+			continue;
+		for (const auto &[x, z] : build_smoothed_centerline(way))
+			for (int dx = -reach; dx <= reach; ++dx)
+				for (int dz = -reach; dz <= reach; ++dz)
+					bed.set(x + dx, z + dz);
+	}
+	return bed;
+}
+
 vector<int> rail_bridge_profile(
 		const vector<int> &terrain, int level, bool start_internal, bool end_internal)
 {
@@ -1498,112 +1518,304 @@ void clear_rail_gauge(WorldEditor &editor, const CoordinateBitmap &building_foot
 	}
 }
 
-void generate_rail_tunnel_shell(WorldEditor &editor, const ProcessedWay &element,
-		vector<tuple<int, int, int, bool>> &rail_tunnel_points,
-		const RailJoins &rail_joins)
+std::unordered_map<std::uint64_t, TunnelBore> plan_rail_tunnels(
+		const std::vector<ProcessedElement> &elements, const WorldEditor &editor,
+		const RailJoins &joins)
 {
-	if (!ADVTRAINS_AVAILABLE) {
-		const auto cells = build_connected_centerline(element);
-		const std::size_t n = cells.size();
-		if (n < 2)
-			return;
-		const auto ends = rail_joins.ends(element.id);
+	struct Track
+	{
+		const ProcessedWay *way;
+		TrackCells raster;
+	};
+	std::vector<Track> tracks;
+	for (const auto &element : elements)
+		if (element.is_way() && track_level(element.as_way()) == TrackLevel::Tunnel) {
+			auto raster = track_cells(element.as_way());
+			if (!raster.cells.empty())
+				tracks.push_back({&element.as_way(), std::move(raster)});
+		}
+	std::unordered_map<std::uint64_t, std::size_t> by_id;
+	std::vector<std::array<TrackEnd, 2>> track_ends;
+	track_ends.reserve(tracks.size());
+	for (std::size_t i = 0; i < tracks.size(); ++i) {
+		by_id.emplace(tracks[i].way->id, i);
+		track_ends.push_back(joins.ends(tracks[i].way->id));
+	}
+	const auto ends = [&](std::size_t i) -> const std::array<TrackEnd, 2> & {
+		return track_ends[i];
+	};
+	const auto last = [&](std::size_t i) { return tracks[i].raster.cells.size() - 1; };
+	const auto partner =
+			[&](std::size_t i,
+					std::size_t e) -> std::optional<std::pair<std::size_t, std::size_t>> {
+		const auto &edge = ends(i)[e];
+		if (!edge.into)
+			return std::nullopt;
+		const auto [other_id, at, direction] = *edge.into;
+		const auto found = by_id.find(other_id);
+		if (found == by_id.end())
+			return std::nullopt;
+		const auto o = found->second;
+		const std::size_t oe = direction == 1 && at == 0		  ? 0
+							   : direction == -1 && at == last(o) ? 1
+																  : 2;
+		if (oe > 1)
+			return std::nullopt;
+		const auto back_at = e == 0 ? std::size_t{0} : last(i);
+		const int back_dir = e == 0 ? 1 : -1;
+		const auto opposite = ends(o)[oe].into;
+		if (!opposite || std::get<0>(*opposite) != tracks[i].way->id ||
+				std::get<1>(*opposite) != back_at || std::get<2>(*opposite) != back_dir)
+			return std::nullopt;
+		return std::pair{o, oe};
+	};
+	const auto runs = tunnel_grade::chains(tracks.size(), partner);
+	std::vector<std::pair<std::size_t, std::uint64_t>> run_sizes;
+	std::vector<std::vector<std::uint64_t>> run_nodes;
+	for (const auto &run : runs) {
+		std::size_t cells = 0;
+		std::uint64_t id = std::numeric_limits<std::uint64_t>::max();
+		std::vector<std::uint64_t> nodes;
+		for (const auto &[i, backwards] : run) {
+			(void)backwards;
+			cells += tracks[i].raster.cells.size();
+			id = std::min(id, tracks[i].way->id);
+			for (const auto &node : tracks[i].way->nodes)
+				nodes.push_back(node.id);
+		}
+		run_sizes.emplace_back(cells, id);
+		run_nodes.push_back(std::move(nodes));
+	}
+	std::unordered_map<std::uint64_t, int> solved;
+	tunnel_grade::Beside beside;
+	std::unordered_map<std::uint64_t, TunnelBore> result;
+	for (const auto ri : tunnel_grade::planning_order(run_sizes, run_nodes)) {
+		struct Piece
+		{
+			std::size_t track, start;
+			bool backwards;
+		};
+		std::vector<std::pair<int, int>> path;
+		std::vector<Piece> pieces;
+		for (const auto &[i, backwards] : runs[ri]) {
+			auto own = tracks[i].raster.cells;
+			if (backwards)
+				std::reverse(own.begin(), own.end());
+			const bool overlap =
+					!path.empty() && !own.empty() && path.back() == own.front();
+			pieces.push_back(
+					{i, path.size() - static_cast<std::size_t>(overlap), backwards});
+			path.insert(path.end(), own.begin() + static_cast<std::ptrdiff_t>(overlap),
+					own.end());
+		}
+		const std::size_t n = path.size();
+		if (n == 0)
+			continue;
+		const auto at = [&](const Piece &piece, std::size_t j) {
+			return piece.start + (piece.backwards ? last(piece.track) - j : j);
+		};
+		const auto first = pieces.front(), final = pieces.back();
+		const std::array<const TrackEnd *, 2> outer{
+				&ends(first.track)[first.backwards ? 1 : 0],
+				&ends(final.track)[final.backwards ? 0 : 1]};
 		const int depth = RAIL_TUNNEL_FLOOR_DEPTH;
 		const int lowest = tunnel_grade::lowest_floor();
-		std::vector<int> ground(n), surface(n), deep(n), low_ground(n), ceiling_y(n);
-		std::vector<std::optional<int>> carved_bed(n);
+		std::vector<int> ground(n), low_ground(n);
+		std::vector<std::optional<int>> bed(n), pins(n);
 		for (std::size_t i = 0; i < n; ++i) {
-			ground[i] = editor.get_ground_level(cells[i].first, cells[i].second);
+			const auto [x, z] = path[i];
+			ground[i] = editor.get_ground_level(x, z);
 			low_ground[i] = ground[i];
 			for (int dx = -WALL_RADIUS; dx <= WALL_RADIUS; ++dx)
 				for (int dz = -WALL_RADIUS; dz <= WALL_RADIUS; ++dz)
 					low_ground[i] = std::min(
-							low_ground[i], editor.get_ground_level(cells[i].first + dx,
-												   cells[i].second + dz));
-			carved_bed[i] = editor.lowest_carved_bed(
-					cells[i].first, cells[i].second, WALL_RADIUS);
-			if (carved_bed[i] && *carved_bed[i] >= ground[i])
-				carved_bed[i].reset();
-			const int bed = carved_bed[i].value_or(low_ground[i]);
-			surface[i] = std::min(bed, low_ground[i]);
-			ceiling_y[i] = surface[i] - depth;
-			deep[i] = ceiling_y[i];
+							low_ground[i], editor.get_ground_level(x + dx, z + dz));
+			bed[i] = editor.lowest_carved_bed(x, z, WALL_RADIUS);
+			if (bed[i] && *bed[i] >= ground[i])
+				bed[i].reset();
 		}
-		std::vector<std::optional<int>> pins(n);
+		const std::array<bool, 2> portal{
+				outer[0]->meets_surface, outer[1]->meets_surface};
 		for (std::size_t e = 0; e < 2; ++e) {
-			const auto &end = ends[e];
-			const std::size_t at = e == 0 ? 0 : n - 1;
-			int level = end.meets_surface ? ground[at] : deep[at];
-			if (!end.meets_surface) {
-				const auto [x, z] = cells[at];
-				if (const auto joint = editor.station_tunnel_joint_floor(x, z);
-						joint && *joint < deep[at]) {
-					level = *joint;
-				}
-			}
-			if (end.shared) {
-				const std::size_t next = e == 0 ? 1 : n - 2;
-				if (!pins[at])
-					pins[at] = std::max(level, lowest);
-				if (!pins[next])
-					pins[next] = std::max(level, lowest);
+			if (!portal[e])
+				continue;
+			const auto i = e == 0 ? std::size_t{0} : n - 1;
+			int level = ground[i];
+			if (outer[e]->into)
+				level = editor.station_track_bed(std::get<0>(*outer[e]->into),
+									  path[i].first, path[i].second)
+								.value_or(level);
+			level = std::max(level, lowest);
+			// Rust only pins a portal when it is also a shared junction; otherwise
+			// grade_line's portal constraints shape the approach without forcing it
+			// to the surface at the endpoint.
+			if (outer[e]->shared) {
+				const auto adjacent = e == 0 ? std::min<std::size_t>(1, n - 1)
+											 : n - 1 - std::min<std::size_t>(1, n - 1);
+				if (!pins[i])
+					pins[i] = level;
+				if (!pins[adjacent])
+					pins[adjacent] = level;
 			}
 		}
-		// Use the same stable terrain sample from either side of an area seam.
-		// The portal ramp may have raised `deep`, so derive the seam pin from the
-		// original ground profile instead.
-		for (const auto crossing : rail_joins.edge_crossings(cells)) {
+		for (const auto &piece : pieces) {
+			const auto &way = *tracks[piece.track].way;
+			const auto &way_ends = ends(piece.track);
+			for (std::size_t e = 0; e < 2; ++e) {
+				const auto j = e == 0 ? std::size_t{0} : last(piece.track);
+				const auto i = at(piece, j);
+				if (way_ends[e].shared && !way_ends[e].meets_surface)
+					if (const auto joint = editor.station_tunnel_joint_floor(
+								path[i].first, path[i].second))
+						for (const auto k :
+								{i == 0 ? i : i - 1, i, std::min(i + 1, n - 1)})
+							if (!pins[k])
+								pins[k] = std::max(*joint, lowest);
+			}
+			for (std::size_t j = 0; j < way.nodes.size() &&
+									j < tracks[piece.track].raster.node_cells.size();
+					++j)
+				if (const auto it = solved.find(way.nodes[j].id); it != solved.end()) {
+					const auto i = at(piece, tracks[piece.track].raster.node_cells[j]);
+					pins[i] = it->second;
+					if (i == 0 || i + 1 == n)
+						pins[i == 0 ? std::min<std::size_t>(1, n - 1)
+									: n - std::min<std::size_t>(2, n)] = it->second;
+				}
+		}
+		for (const auto crossing : joins.edge_crossings(path)) {
 			const auto lower =
-					cells[crossing[0]] < cells[crossing[1]] ? crossing[0] : crossing[1];
+					path[crossing[0]] < path[crossing[1]] ? crossing[0] : crossing[1];
 			const int level = std::max(ground[lower] - depth, lowest);
 			for (const auto i : crossing)
 				if (!pins[i])
 					pins[i] = level;
 		}
-		std::vector<std::optional<std::pair<int, bool>>> station_pins(n);
-		for (std::size_t i = 0; i < n; ++i) {
-			const auto [x, z] = cells[i];
-			station_pins[i] = editor.station_tunnel_pin(element.id, x, z);
-			if (station_pins[i])
-				pins[i] = station_pins[i]->first;
+		for (const auto &piece : pieces) {
+			const auto id = tracks[piece.track].way->id;
+			for (std::size_t j = 0; j < tracks[piece.track].raster.cells.size(); ++j) {
+				const auto [x, z] = tracks[piece.track].raster.cells[j];
+				if (const auto station = editor.station_tunnel_pin(id, x, z))
+					pins[at(piece, j)] = station->first;
+			}
 		}
-		const std::array<bool, 2> portal{ends[0].meets_surface, ends[1].meets_surface};
-		std::vector<std::optional<double>> fixed(n);
 		std::vector<double> ceiling(n), top(n);
+		std::vector<std::optional<double>> fixed(n);
 		for (std::size_t i = 0; i < n; ++i) {
-			ceiling[i] = ceiling_y[i];
-			top[i] = carved_bed[i] ? ceiling[i] : ground[i];
+			ceiling[i] = std::min(bed[i].value_or(low_ground[i]), low_ground[i]) - depth;
+			top[i] = bed[i] ? ceiling[i] : ground[i];
 			if (pins[i])
 				fixed[i] = *pins[i];
 		}
 		const auto bore = tunnel_grade::Bore::make(n, depth, 0.04, 0.25, lowest);
 		const auto target = tunnel_grade::grade_line(ceiling, top, fixed, portal, bore);
-		const auto straight = straight_cells(cells,
-				ends[0].beyond.empty() ? std::nullopt
-									   : std::optional(ends[0].beyond.front()),
-				ends[1].beyond.empty() ? std::nullopt
-									   : std::optional(ends[1].beyond.front()));
+		const auto shared = beside.pins(path, target, 2 * WALL_RADIUS, portal);
+		std::vector<double> adjusted = target;
+		if (std::any_of(shared.begin(), shared.end(),
+					[](const auto &v) { return v.has_value(); })) {
+			for (std::size_t i = 0; i < n; ++i)
+				if (!fixed[i] && shared[i])
+					fixed[i] = shared[i];
+			adjusted = tunnel_grade::grade_line(ceiling, top, fixed, portal, bore);
+		}
+		const auto straight = straight_cells(path,
+				outer[0]->beyond.empty() ? std::nullopt
+										 : std::optional(outer[0]->beyond.front()),
+				outer[1]->beyond.empty() ? std::nullopt
+										 : std::optional(outer[1]->beyond.front()));
 		const auto floors = rail_profile(
 				straight,
 				[&](std::size_t i) {
-					return pins[i] ? std::pair{*pins[i], *pins[i]} : [&] {
-						const int aim = static_cast<int>(std::lround(target[i]));
-						const int hi = std::max(std::min(ground[i], aim + 10), lowest);
-						return std::pair{std::min(std::max(aim - 10, lowest), hi), hi};
-					}();
+					if (pins[i])
+						return std::pair{*pins[i], *pins[i]};
+					const int aim = static_cast<int>(std::lround(adjusted[i]));
+					const int hi = std::max(std::min(ground[i], aim + 10), lowest);
+					return std::pair{std::min(std::max(aim - 10, lowest), hi), hi};
 				},
 				[&](std::size_t i, int y) {
-					return std::abs(static_cast<double>(y) - target[i]);
+					return std::abs(static_cast<double>(y) - adjusted[i]);
 				},
 				2.5);
-		std::vector<bool> bare(n, false);
+		std::vector<bool> bare(n), open;
 		for (std::size_t i = 0; i < n; ++i)
 			bare[i] = floors[i] + INTERIOR_HEIGHT + 1 >= low_ground[i];
-		const auto portal_open =
-				tunnel_grade::portal_cuttings(bare, portal, tunnel_grade::CUTTING_GAP);
-		std::vector<bool> shut(n, false);
-		for (std::size_t i = 0; i < n; ++i)
-			shut[i] = bare[i] && !portal_open[i];
+		open = tunnel_grade::portal_cuttings(bare, portal, tunnel_grade::CUTTING_GAP);
+		std::vector<double> levels(floors.begin(), floors.end());
+		beside.add(path, levels);
+		for (const auto &piece : pieces) {
+			const auto i = piece.track;
+			const auto &way = *tracks[i].way;
+			for (std::size_t j = 0;
+					j < way.nodes.size() && j < tracks[i].raster.node_cells.size(); ++j)
+				solved[way.nodes[j].id] =
+						floors[at(piece, tracks[i].raster.node_cells[j])];
+			const auto past = [&](std::size_t e) -> std::optional<int> {
+				const auto end_i = at(piece, e == 0 ? 0 : last(i));
+				const bool before = (e == 0) != piece.backwards;
+				if (before)
+					return end_i > 0 ? std::optional<int>(floors[end_i - 1])
+									 : std::nullopt;
+				return end_i + 1 < n ? std::optional<int>(floors[end_i + 1])
+									 : std::nullopt;
+			};
+			TunnelBore planned;
+			planned.floors.reserve(last(i) + 1);
+			planned.open.reserve(last(i) + 1);
+			planned.shut.reserve(last(i) + 1);
+			for (std::size_t j = 0; j <= last(i); ++j) {
+				const auto k = at(piece, j);
+				planned.floors.push_back(floors[k]);
+				planned.open.push_back(open[k]);
+				planned.shut.push_back(bare[k] && !open[k]);
+			}
+			planned.beyond = {past(0), past(1)};
+			result.emplace(way.id, std::move(planned));
+		}
+	}
+	return result;
+}
+
+void generate_rail_tunnel_shell(WorldEditor &editor, const ProcessedWay &element,
+		vector<tuple<int, int, int, bool>> &rail_tunnel_points,
+		const RailJoins &rail_joins)
+{
+	if (!ADVTRAINS_AVAILABLE) {
+		const auto track_raster = track_cells(element);
+		const auto &cells = track_raster.cells;
+		const std::size_t n = cells.size();
+		if (n == 0)
+			return;
+		const auto ends = rail_joins.ends(element.id);
+		std::unordered_map<std::uint64_t, TunnelBore> local_tunnels;
+		const TunnelBore *network_bore = rail_joins.tunnel(element.id);
+		if (!network_bore || network_bore->floors.size() != n ||
+				network_bore->open.size() != n || network_bore->shut.size() != n) {
+			local_tunnels =
+					plan_rail_tunnels({ProcessedElement(element)}, editor, rail_joins);
+			if (const auto found = local_tunnels.find(element.id);
+					found != local_tunnels.end())
+				network_bore = &found->second;
+		}
+		if (!network_bore || network_bore->floors.size() != n ||
+				network_bore->open.size() != n || network_bore->shut.size() != n)
+			return;
+		const auto &floors = network_bore->floors;
+		const auto &portal_open = network_bore->open;
+		const auto &shut = network_bore->shut;
+		std::vector<std::optional<std::pair<int, bool>>> station_pins(n);
+		for (std::size_t i = 0; i < n; ++i) {
+			const auto [x, z] = cells[i];
+			station_pins[i] = editor.station_tunnel_pin(element.id, x, z);
+		}
+		std::optional<std::tuple<std::pair<int, int>, int>> before;
+		if (!ends[0].beyond.empty())
+			before = std::tuple{ends[0].beyond.front(),
+					network_bore->beyond[0].value_or(floors.front())};
+		std::optional<std::tuple<std::pair<int, int>, int>> after;
+		if (!ends[1].beyond.empty())
+			after = std::tuple{ends[1].beyond.front(),
+					network_bore->beyond[1].value_or(floors.back())};
+		const auto shapes = rail_shapes(cells, floors, before, after);
 		const auto faces = rail_portal_faces(cells, ends);
 		for (std::size_t i = 0; i < n; ++i) {
 			const auto [x, z] = cells[i];
@@ -1645,25 +1857,12 @@ void generate_rail_tunnel_shell(WorldEditor &editor, const ProcessedWay &element
 			if (floors[i] <= world_editor::min_y())
 				continue;
 			const auto [x, z] = cells[i];
-			const auto prev = i ? std::optional(cells[i - 1])
-							  : ends[0].beyond.empty()
-									  ? std::nullopt
-									  : std::optional(ends[0].beyond.front());
-			const auto next = i + 1 < n ? std::optional(cells[i + 1])
-							  : ends[1].beyond.empty()
-									  ? std::nullopt
-									  : std::optional(ends[1].beyond.front());
-			const int prev_y = i ? floors[i - 1] : pins.front().value_or(floors.front());
-			const int next_y =
-					i + 1 < n ? floors[i + 1] : pins.back().value_or(floors.back());
-			const Block rail = determine_rail_with_slope(
-					{x, z}, prev, next, prev_y, floors[i], next_y);
 			editor.set_block_absolute(POLISHED_DEEPSLATE, x, floors[i], z,
 					std::optional<std::vector<Block>>{*replace}, nullopt);
 			const bool lays = !(i == 0 && ends[0].shared && !ends[0].owns) &&
 							  !(i + 1 == n && ends[1].shared && !ends[1].owns);
 			if (lays)
-				editor.set_block_absolute(rail, x, floors[i] + 1, z,
+				editor.set_block_absolute(shapes[i], x, floors[i] + 1, z,
 						std::optional<std::vector<Block>>{*replace}, nullopt);
 			editor.register_buried_rail(element.id, x, z, floors[i] + 1);
 		}

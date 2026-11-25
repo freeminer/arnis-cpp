@@ -285,12 +285,11 @@ bool BridgeSurfaceMap::over_grade_way(int, int) const
 	// grade-crossing index can make this exact; false preserves raised decks.
 	return false;
 }
-
-bool is_bridge_way(const ProcessedWay &way) {
-	if (way.tags.get("indoor") == std::optional<std::string>("yes") ||
-			way.tags.get("aeroway") == std::optional<std::string>("jet_bridge"))
+bool is_bridge_way(const ProcessedWay &way)
+{
+	if (way.tags.get("indoor") == "yes" || way.tags.get("aeroway") == "jet_bridge")
 		return false;
-	return way.tags.contains("bridge") || way.tags.contains("layer");
+	return way.tags.contains("bridge") && way.tags.get("bridge") != "no";
 }
 
 } // namespace bridges

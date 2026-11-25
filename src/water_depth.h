@@ -13,6 +13,7 @@
 #include "floodfill_cache.h"
 #include "args.h"
 #include "river_bed.h"
+#include "element_processing/tunnel_grade.h"
 
 namespace arnis::bridges
 {
@@ -32,7 +33,7 @@ namespace arnis::water_depth
 // for the water and river-bed passes that will run later.
 void set_crossing_carve(water_detail::CarveDepth carve);
 
-inline constexpr int BORE_ROOM = 8;
+inline constexpr int BORE_ROOM = 7 + tunnel_grade::FLOOR_GUARD;
 inline constexpr int MAX_WATER_DEPTH = 6;
 // Keep every block that can obstruct an underwater bore in one shared set,
 // matching Rust's water_depth::BORE_SHELL. Water carving uses this to leave
@@ -76,6 +77,7 @@ public:
 	}
 	bool has_river() const { return !river_.empty(); }
 	bool reaches(int x, int z, int radius) const;
+	bool has_depth_at(int x, int z) const;
 	int depth_at(int x, int z) const;
 	int body_max_7x7(int x, int z) const;
 	bool deeper_than_crust() const { return deeper_than_crust_; }

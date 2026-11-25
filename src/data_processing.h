@@ -42,7 +42,8 @@ enum class WorldFormat
 {
 	JavaAnvil,
 	BedrockMcWorld,
-	LuantiWorld
+	LuantiWorld,
+	HytaleWorld
 };
 using OutlineSuppression =
 		std::unordered_set<std::pair<std::string, std::uint64_t>, PairHashStringUint>;
@@ -111,6 +112,8 @@ inline const char *format_name(WorldFormat f)
 		return "bedrock";
 	case WorldFormat::LuantiWorld:
 		return "luanti";
+	case WorldFormat::HytaleWorld:
+		return "hytale";
 	}
 	return "unknown";
 }
@@ -122,6 +125,8 @@ inline const char *format_extension(WorldFormat f)
 	case WorldFormat::BedrockMcWorld:
 		return "mcworld";
 	case WorldFormat::LuantiWorld:
+		return "world";
+	case WorldFormat::HytaleWorld:
 		return "world";
 	}
 	return "";

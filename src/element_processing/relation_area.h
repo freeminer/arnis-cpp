@@ -1,6 +1,8 @@
 #pragma once
 
 #include "../osm_parser.h"
+#include "../strict_parse.h"
+#include "raceways.h"
 
 #include <algorithm>
 #include <array>
@@ -42,22 +44,18 @@ inline bool parking_lot_surface(const tags_t &tags)
 {
 	if (tags.get("amenity") != "parking" || tags.contains("building"))
 		return false;
-	for (const auto key : {"parking", "location"}) {
-		const auto value = tags.get(key);
-		if (value == "underground" || value == "multi-storey" || value == "rooftop" ||
-				value == "roof")
-			return false;
-	}
+	const auto parking = tags.get("parking");
+	if (parking == "underground" || parking == "multi-storey" || parking == "rooftop")
+		return false;
+	const auto location = tags.get("location");
+	if (location == "underground" || location == "roof" || location == "rooftop")
+		return false;
 	for (const auto key : {"layer", "level"}) {
 		const auto value = tags.get(key);
 		if (value.empty())
 			continue;
-		try {
-			if (std::stoi(value) < 0)
-				return false;
-		} catch (...) {
-			// Match Rust's parse::<i32>().ok(): malformed levels are not below ground.
-		}
+		if (strict_parse::i32(value).value_or(0) < 0)
+			return false;
 	}
 	return true;
 }
@@ -78,13 +76,13 @@ inline std::optional<RelationArea> relation_area(const tags_t &tags)
 					tags.at("golf") == "tee" || tags.at("golf") == "rough" ||
 					tags.at("golf") == "bunker" || tags.at("golf") == "driving_range") &&
 			!tags.contains("building") && !tags.contains("building:part") &&
-			!tags.contains("highway") && tags.get("natural") != "water" &&
-			tags.get("natural") != "wetland")
+			!tags.contains("highway") && !tags.contains("water") &&
+			tags.get("natural") != "water" && tags.get("natural") != "wetland")
 		return RelationArea::Golf;
 	const auto tourism = tags.get("tourism");
 	if (tourism == "camp_site" || tourism == "caravan_site" ||
-			tags.get("landuse") == "cemetery" || tags.get("amenity") == "grave_yard" ||
-			tags.get("cemetery") == "sector")
+			(!tags.contains("landuse") && (tags.get("amenity") == "grave_yard" ||
+												  tags.get("cemetery") == "sector")))
 		return RelationArea::Grounds;
 	if (tags.contains("natural"))
 		return RelationArea::Natural;
@@ -92,36 +90,8 @@ inline std::optional<RelationArea> relation_area(const tags_t &tags)
 		return RelationArea::Landuse;
 	if (tags.get("leisure") == "park")
 		return RelationArea::Leisure;
-	if (tags.get("leisure") == "track" &&
-			(tags.get("area") == "yes" || tags.get("type") == "multipolygon")) {
-		const auto sport = tags.get("sport");
-		for (std::size_t begin = 0; begin <= sport.size();) {
-			const auto sep = sport.find(';', begin);
-			const auto end = sep == std::string::npos ? sport.size() : sep;
-			const std::string_view item(sport.data() + begin, end - begin);
-			const auto [a, b] =
-					item.find_first_not_of(" \t\n\r\f\v") == std::string_view::npos
-							? std::pair{item.size(), item.size()}
-							: std::pair{item.find_first_not_of(" \t\n\r\f\v"),
-									  item.find_last_not_of(" \t\n\r\f\v") + 1};
-			const auto discipline = item.substr(a, b - a);
-			if (discipline == "motor" || discipline == "motorsport" ||
-					discipline == "motor_racing" || discipline == "motorcycle_racing" ||
-					discipline == "auto_racing" || discipline == "drag_racing" ||
-					discipline == "karting" || discipline == "kart" ||
-					discipline == "go_kart" || discipline == "go-kart" ||
-					discipline == "motocross" || discipline == "enduro" ||
-					discipline == "supercross" || discipline == "speedway" ||
-					discipline == "bmx" || discipline == "dirt_bike" ||
-					discipline == "rc_car" || discipline == "model" ||
-					discipline == "model_car" || discipline == "modelrace" ||
-					discipline == "rc")
-				return RelationArea::Leisure;
-			if (sep == std::string::npos)
-				break;
-			begin = sep + 1;
-		}
-	}
+	if (tags.get("leisure") == "track" && raceways::track_area_block(tags))
+		return RelationArea::Leisure;
 	if (tags.contains("man_made"))
 		return RelationArea::ManMade;
 	if (parking_lot_surface(tags))

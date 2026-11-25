@@ -520,6 +520,15 @@ std::vector<AerowayStrip> merge_aeroways(const std::vector<Segment> &segments)
 	std::vector<std::vector<std::size_t>> groups(segments.size());
 	for (std::size_t i = 0; i < segments.size(); ++i)
 		groups[find_root(i)].push_back(i);
+	// Match Rust's stable source order: spacing and MAX_PLANES make the
+	// resulting group order observable when placements compete or are capped.
+	std::stable_sort(groups.begin(), groups.end(), [](const auto &a, const auto &b) {
+		if (a.empty())
+			return false;
+		if (b.empty())
+			return true;
+		return a.front() < b.front();
+	});
 	std::vector<AerowayStrip> result;
 	for (const auto &group : groups) {
 		if (group.empty())

@@ -41,6 +41,10 @@ arnis::biome::Climate from_koppen_class(unsigned char c);
 // Missing or malformed bundled data deliberately falls back to Temperate.
 arnis::biome::Climate classify(double latitude, double longitude);
 arnis::biome::Climate classify_warped(double latitude, double longitude);
+// Moist tropical ecoregions retain green-season plant behavior during the
+// Köppen dry season, matching Climate::for_plants in Rust.
+arnis::biome::Climate for_plants(arnis::biome::Climate climate,
+		const std::optional<arnis::ecoregion::Ecoregion> &ecoregion);
 double koppen_cell_degrees();
 arnis::biome::Climate classify_bbox(double min_latitude, double min_longitude,
 		double max_latitude, double max_longitude);

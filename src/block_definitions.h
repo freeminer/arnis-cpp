@@ -298,6 +298,8 @@ extern Block PEONY_LOWER;
 extern Block PEONY_UPPER;
 extern Block YELLOW_WOOL;
 extern Block LIME_CONCRETE;
+extern Block LIME_WOOL;
+extern Block LIME_CONCRETE_POWDER;
 extern Block CYAN_WOOL;
 extern Block GRAY_WOOL;
 extern Block BLUE_CONCRETE;

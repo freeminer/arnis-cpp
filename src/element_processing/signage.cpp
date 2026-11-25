@@ -450,7 +450,7 @@ std::optional<std::pair<int, int>> get_nearest_road_block(
 void place_roadside_sign(world_editor::WorldEditor &editor, const char *kind,
 		const std::vector<std::pair<int, int>> &cells, std::size_t idx, int half_width,
 		const decals::DecalKey &key, bool reverse,
-		const BuildingFootprintBitmap &footprints)
+		const BuildingFootprintBitmap &footprints, const RoadMaskBitmap &road_mask)
 {
 	if (cells.size() < 3 || !editor.signage_context)
 		return;
@@ -479,20 +479,66 @@ void place_roadside_sign(world_editor::WorldEditor &editor, const char *kind,
 	}
 	const double px = decals::drives_on_left(ctx.region) ? dz : -dz;
 	const double pz = decals::drives_on_left(ctx.region) ? -dx : dx;
-	for (int k = 0; k < 5; ++k) {
-		const double offset = half_width + 2 + k;
-		const int sx = x + static_cast<int>(std::round(px * offset));
-		const int sz = z + static_cast<int>(std::round(pz * offset));
-		if (!editor.owns(sx, sz) || ctx.carriageway.contains(sx, sz))
-			continue;
-		if (footprints.contains(sx, sz) || editor.is_lc_water(sx, sz))
-			continue;
-		const std::int8_t facing = facing_for_dir(-dx, -dz);
-		if (place_post(editor, sx, sz, key, false, false, facing)) {
-			const int head = editor.get_absolute_y(sx, 0, sz) + 3;
-			ctx.note(kind, sx, head, sz);
-			return;
+	const auto ground_if_free = [&](int sx, int sz) -> std::optional<int> {
+		if (editor.on_carriageway(sx, sz) || footprints.contains(sx, sz) ||
+				editor.is_lc_water(sx, sz))
+			return std::nullopt;
+		const int ground = editor.get_absolute_y(sx, 0, sz);
+		for (int dy = 1; dy <= 3; ++dy) {
+			if (editor.cell_has_frame(sx, ground + dy, sz))
+				return std::nullopt;
+			const auto block = editor.get_block_absolute(sx, ground + dy, sz);
+			if (block && *block != block_definitions::AIR)
+				return std::nullopt;
 		}
+		return ground;
+	};
+	const auto free_beside = [&](int cx, int cz) {
+		std::vector<std::tuple<int, int, int>> positions;
+		for (int k = 0; k < 5; ++k) {
+			const double offset = half_width + 2 + k;
+			const int sx = cx + static_cast<int>(std::round(px * offset));
+			const int sz = cz + static_cast<int>(std::round(pz * offset));
+			if (const auto ground = ground_if_free(sx, sz))
+				positions.emplace_back(sx, sz, *ground);
+		}
+		return positions;
+	};
+	const auto off_road = [&](const auto &candidate) {
+		return !road_mask.contains(std::get<0>(candidate), std::get<1>(candidate));
+	};
+	auto here = free_beside(x, z);
+	std::optional<std::tuple<int, int, int>> selected;
+	if (const auto found = std::find_if(here.begin(), here.end(), off_road);
+			found != here.end())
+		selected = *found;
+	if (!selected) {
+		for (const int shift : {2, -2, 4, -4, 6, -6}) {
+			const auto shifted = static_cast<std::ptrdiff_t>(idx) + shift;
+			if (shifted < 0 || shifted >= static_cast<std::ptrdiff_t>(cells.size()))
+				continue;
+			const auto [cx, cz] = cells[static_cast<std::size_t>(shifted)];
+			if (!editor.owns(cx, cz))
+				continue;
+			auto candidates = free_beside(cx, cz);
+			const auto found =
+					std::find_if(candidates.begin(), candidates.end(), off_road);
+			if (found != candidates.end()) {
+				selected = *found;
+				break;
+			}
+		}
+	}
+	if (!selected && !here.empty())
+		selected = here.front();
+	if (!selected)
+		return;
+	const auto [sx, sz, ground] = *selected;
+	(void)ground;
+	const std::int8_t facing = facing_for_dir(-dx, -dz);
+	if (place_post(editor, sx, sz, key, false, false, facing)) {
+		const int head = editor.get_absolute_y(sx, 0, sz) + 3;
+		ctx.note(kind, sx, head, sz);
 	}
 }
 
@@ -1133,10 +1179,8 @@ bool place_post(world_editor::WorldEditor &editor, int x, int z,
 		}
 		return true;
 	}
-	editor.set_block_absolute(block_definitions::STREETS_POLE, x, ground + 1, z,
-			std::nullopt, std::nullopt);
-	editor.set_block_absolute(block_definitions::STREETS_POLE, x, ground + 2, z,
-			std::nullopt, std::nullopt);
+	editor.set_block_absolute(block_definitions::STONE_BRICK_WALL, x, ground + 1, z);
+	editor.set_block_absolute(block_definitions::STONE_BRICK_WALL, x, ground + 2, z);
 	const int head = ground + 3;
 	// Prefer street_signs' purpose-built mesh and pole mount. Text-bearing signs
 	// receive the same generated metadata as default/signs_lib wall signs.
@@ -1406,7 +1450,8 @@ void generate_node_facade_signage(world_editor::WorldEditor &editor,
 }
 
 void generate_node_signage(world_editor::WorldEditor &editor, const ProcessedNode &node,
-		const BuildingFootprintBitmap &footprints, const RoadMaskBitmap &road_mask)
+		const BuildingFootprintBitmap &footprints, const RoadMaskBitmap &road_mask,
+		bool crossing_has_sign)
 {
 	if (!editor.signage_enabled() || !editor.signage_context ||
 			!editor.owns(node.x, node.z))
@@ -1534,7 +1579,8 @@ void generate_node_signage(world_editor::WorldEditor &editor, const ProcessedNod
 				ctx.note("stop/give-way/crossing signs", sx, *head, sz);
 		}
 	};
-	generate_highway_node_sign();
+	if (!crossing_has_sign)
+		generate_highway_node_sign();
 
 	const auto railway = tags.get("railway");
 	if (railway == "level_crossing" || railway.empty())
@@ -1770,13 +1816,13 @@ static void place_street_name_post(world_editor::WorldEditor &editor,
 }
 
 void generate_highway_way_signage(world_editor::WorldEditor &editor,
-		const ProcessedWay &way, const BuildingFootprintBitmap &footprints)
+		const ProcessedWay &way, const BuildingFootprintBitmap &footprints,
+		const RoadMaskBitmap &road_mask)
 {
 	// Highway signage: speed limit signs, route shields, cycleway signs, no-entry and periodic signs
 	if (!editor.signage_enabled() || !editor.signage_context || way.nodes.size() < 2)
 		return;
 	const auto &ctx = *editor.signage_context;
-	const auto &road_mask = ctx.carriageway;
 
 	// Skip elevated/deck/tunnel/layer!=0 highways
 	const auto bridge = way.tags.find("bridge");
@@ -1834,7 +1880,7 @@ void generate_highway_way_signage(world_editor::WorldEditor &editor,
 	// Place cycleway signs (if cycleway, place just these and return)
 	if (signs.cycleway.has_value()) {
 		place_roadside_sign(editor, "cycleway signs", cells, 6, half_width,
-				signs.cycleway.value(), false, footprints);
+				signs.cycleway.value(), false, footprints, road_mask);
 		return;
 	}
 
@@ -1842,10 +1888,10 @@ void generate_highway_way_signage(world_editor::WorldEditor &editor,
 	if (signs.speed.has_value()) {
 		{
 			place_roadside_sign(editor, "speed limits", cells, 8, half_width,
-					signs.speed.value(), reversed, footprints);
+					signs.speed.value(), reversed, footprints, road_mask);
 			if (!oneway && cells.size() >= 60) {
 				place_roadside_sign(editor, "speed limits", cells, cells.size() - 9,
-						half_width, signs.speed.value(), true, footprints);
+						half_width, signs.speed.value(), true, footprints, road_mask);
 			}
 		}
 	}
@@ -1854,10 +1900,10 @@ void generate_highway_way_signage(world_editor::WorldEditor &editor,
 	if (signs.no_entry.has_value()) {
 		if (reversed) {
 			place_roadside_sign(editor, "no-entry signs", cells, 4, half_width,
-					signs.no_entry.value(), false, footprints);
+					signs.no_entry.value(), false, footprints, road_mask);
 		} else if (oneway) {
 			place_roadside_sign(editor, "no-entry signs", cells, cells.size() - 5,
-					half_width, signs.no_entry.value(), true, footprints);
+					half_width, signs.no_entry.value(), true, footprints, road_mask);
 		}
 	}
 
@@ -1866,12 +1912,12 @@ void generate_highway_way_signage(world_editor::WorldEditor &editor,
 		if (cells.size() >= 120 || way.id % 3 == 0)
 			place_roadside_sign(editor, "route shields", cells,
 					std::min<std::size_t>(40, cells.size() / 2), half_width,
-					signs.shield.value(), false, footprints);
+					signs.shield.value(), false, footprints, road_mask);
 
 		std::size_t pos = 250;
 		while (pos + 30 < cells.size()) {
 			place_roadside_sign(editor, "route shields", cells, pos, half_width,
-					signs.shield.value(), false, footprints);
+					signs.shield.value(), false, footprints, road_mask);
 			pos += 250;
 		}
 	}
@@ -1881,7 +1927,7 @@ void generate_highway_way_signage(world_editor::WorldEditor &editor,
 }
 
 void generate_parking_signage(world_editor::WorldEditor &editor, const ProcessedWay &way,
-		const RoadMaskBitmap &road_mask)
+		const BuildingFootprintBitmap &footprints, const RoadMaskBitmap &road_mask)
 {
 	// Parking lot: a "P" post at the first outline node, off the road.
 	if (!editor.signage_enabled())
@@ -1895,28 +1941,60 @@ void generate_parking_signage(world_editor::WorldEditor &editor, const Processed
 		return;
 
 	const auto &node = way.nodes.front();
-	const int x = node.x;
-	const int z = node.z;
-
-	// Don't place on carriageway
-	if (road_mask.contains(x, z))
+	if (editor.on_carriageway(node.x, node.z) || !editor.owns(node.x, node.z))
 		return;
-
-	if (!editor.owns(x, z))
-		return;
-
+	int x = node.x;
+	int z = node.z;
+	if (road_mask.contains(x, z)) {
+		constexpr int reach = 6;
+		std::vector<std::pair<int, int>> offsets;
+		for (int dx = -reach; dx <= reach; ++dx)
+			for (int dz = -reach; dz <= reach; ++dz)
+				if (dx * dx + dz * dz <= reach * reach)
+					offsets.emplace_back(dx, dz);
+		std::stable_sort(
+				offsets.begin(), offsets.end(), [](const auto &a, const auto &b) {
+					return a.first * a.first + a.second * a.second <
+						   b.first * b.first + b.second * b.second;
+				});
+		const auto available = [&](int cx, int cz) {
+			if (!editor.owns(cx, cz) || road_mask.contains(cx, cz) ||
+					editor.on_carriageway(cx, cz) || footprints.contains(cx, cz) ||
+					editor.is_lc_water(cx, cz))
+				return false;
+			const int base = editor.get_absolute_y(cx, 0, cz);
+			for (int dy = 1; dy <= 3; ++dy)
+				if (editor.cell_has_frame(cx, base + dy, cz))
+					return false;
+				else if (const auto block = editor.get_block_absolute(cx, base + dy, cz);
+						 block && *block != block_definitions::AIR)
+					return false;
+			return true;
+		};
+		const auto found =
+				std::find_if(offsets.begin(), offsets.end(), [&](const auto &d) {
+					return available(node.x + d.first, node.z + d.second);
+				});
+		if (found != offsets.end()) {
+			x += found->first;
+			z += found->second;
+		}
+	}
 	const int ground = editor.get_absolute_y(x, 0, z);
 	for (int dy = 1; dy <= 3; ++dy) {
 		if (editor.cell_has_frame(x, ground + dy, z))
 			return;
-		const auto block = editor.get_block_absolute(x, ground + dy, z);
-		if (block && *block != AIR)
+		if (const auto block = editor.get_block_absolute(x, ground + dy, z);
+				block && *block != block_definitions::AIR)
 			return;
 	}
 	const int head = ground + 3;
-	editor.set_block_absolute(block_definitions::STONE_BRICK_WALL, x, ground + 1, z);
-	editor.set_block_absolute(block_definitions::STONE_BRICK_WALL, x, ground + 2, z);
-	editor.set_block_absolute(block_definitions::LIGHT_GRAY_CONCRETE, x, head, z);
+	editor.set_block_absolute(block_definitions::STREETS_POLE, x, ground + 1, z,
+			std::nullopt, std::nullopt);
+	editor.set_block_absolute(block_definitions::STREETS_POLE, x, ground + 2, z,
+			std::nullopt, std::nullopt);
+	editor.set_block_absolute(block_definitions::LIGHT_GRAY_CONCRETE, x, head, z,
+			std::nullopt, std::nullopt);
 	const auto placed_head = editor.get_block_absolute(x, head, z);
 	if (!placed_head || *placed_head == block_definitions::AIR)
 		return;

@@ -11,6 +11,7 @@
 
 #include "coordinate_system/geographic/llbbox.h"
 #include "coordinate_system/cartesian/xzbbox/rectangle.h"
+#include "projection/web_mercator.h"
 
 namespace arnis
 {
@@ -40,10 +41,18 @@ inline constexpr const char *PREVIEW_DIR = "arnis_one_world/previews";
 inline constexpr const char *DEFAULT_WORLD_NAME = "Arnis One World";
 inline constexpr std::uint32_t MANIFEST_VERSION = 4;
 inline constexpr int CLIP_PAD_BLOCKS = 128;
+// Each independently generated piece includes this many neighbouring blocks
+// as a working halo, while only its owned rectangle is committed.
+inline constexpr int PIECE_HALO_BLOCKS = 32;
+static_assert(PIECE_HALO_BLOCKS % 16 == 0);
 inline int ground_pad_blocks(double scale)
 {
 	return std::max(96, int(std::ceil(100.0 * scale))) + CLIP_PAD_BLOCKS;
 }
+// The bounds generated for one independently built piece: grow its owned
+// rectangle by the shared halo, but never beyond the original selection.
+cartesian::XZBBoxRect piece_build_rect(
+		const cartesian::XZBBoxRect &rect, const cartesian::XZBBoxRect &selection);
 inline double stable(double value, int decimals)
 {
 	const double factor = std::pow(10.0, decimals);
@@ -156,6 +165,11 @@ struct Manifest
 	bool valid(std::string *error = nullptr) const;
 };
 std::uint64_t existing_chunks(const std::filesystem::path &, int, int, int, int);
+// Projection frame selected for a requested area: the existing world's frame,
+// or the frame a new world would use. This is read-only and takes no lock.
+std::optional<projection::WebMercatorProjection> frame_for(
+		const std::filesystem::path &world_dir, const geographic::LLBBox &requested,
+		const Args &args, std::string *error = nullptr);
 std::optional<std::filesystem::path> safe_preview_path(
 		const std::filesystem::path &, const std::string &);
 struct RunContext

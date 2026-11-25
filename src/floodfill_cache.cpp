@@ -240,6 +240,154 @@ bool is_planted_way(const ProcessedWay &way)
 		   (leisure->second == "park" || leisure->second == "garden");
 }
 
+} // namespace
+
+namespace
+{
+
+std::vector<std::vector<ProcessedNode>> closed_relation_rings(
+		const ProcessedRelation &relation, ProcessedMemberRole role, const XZBBox &bbox);
+
+bool is_below_ground(const tags_t &tags)
+{
+	return strict_parse::i32(tags.get("layer")).value_or(0) < 0;
+}
+
+bool is_fountain_basin(const tags_t &tags)
+{
+	if (tags.get("amenity") != "fountain")
+		return false;
+	const auto fountain = tags.get("fountain");
+	std::size_t begin = 0;
+	while (begin <= fountain.size()) {
+		const auto end = fountain.find(';', begin);
+		const auto value = std::string_view(fountain).substr(
+				begin, end == std::string::npos ? std::string::npos : end - begin);
+		const auto first = value.find_first_not_of(" \t\n\r\f\v");
+		const auto last = value.find_last_not_of(" \t\n\r\f\v");
+		if (first != std::string_view::npos &&
+				value.substr(first, last - first + 1) == "splash_pad")
+			return false;
+		if (end == std::string::npos)
+			break;
+		begin = end + 1;
+	}
+	return true;
+}
+
+std::vector<std::pair<int32_t, int32_t>> ring_points(
+		const std::vector<ProcessedNode> &ring)
+{
+	std::vector<std::pair<int32_t, int32_t>> points;
+	points.reserve(ring.size());
+	for (const auto &node : ring)
+		points.emplace_back(node.x, node.z);
+	return points;
+}
+
+} // namespace
+
+CoordinateBitmap FloodFillCache::collect_water_areas(
+		const std::vector<ProcessedElement> &elements, const XZBBox &xzbbox) const
+{
+	CoordinateBitmap water(xzbbox);
+	bool any = false;
+	for (const auto &element : elements) {
+		if (!element.is_relation())
+			continue;
+		const auto &relation = element.as_relation();
+		if (element_processing::relation_area(relation.tags) !=
+						element_processing::RelationArea::Water ||
+				is_below_ground(relation.tags))
+			continue;
+		const auto outers =
+				closed_relation_rings(relation, ProcessedMemberRole::Outer, xzbbox);
+		const auto inners =
+				closed_relation_rings(relation, ProcessedMemberRole::Inner, xzbbox);
+		CoordinateBitmap islands(xzbbox);
+		for (const auto &ring : inners)
+			for (const auto &[x, z] : flood_fill_area(ring_points(ring), nullptr))
+				islands.set(x, z);
+		for (const auto &ring : outers) {
+			for (const auto &[x, z] : flood_fill_area(ring_points(ring), nullptr)) {
+				if (!islands.contains(x, z)) {
+					water.set(x, z);
+					any = true;
+				}
+			}
+		}
+	}
+
+	std::vector<uint64_t> ways;
+	for (const auto &element : elements) {
+		if (!element.is_way())
+			continue;
+		const auto &way = element.as_way();
+		const bool water_area =
+				way.tags.get("natural") == "water" || way.tags.get("natural") == "bay" ||
+				way.tags.get("waterway") == "dock" ||
+				way.tags.get("waterway") == "riverbank" || is_fountain_basin(way.tags);
+		if (water_area && !is_below_ground(way.tags) && contains(way.id))
+			ways.push_back(way.id);
+	}
+	for (std::size_t offset = 0; offset < ways.size(); offset += PREPASS_BATCH) {
+		const auto end = std::min(ways.size(), offset + PREPASS_BATCH);
+		std::vector<FloodFillResult> fills(end - offset);
+		parallel_for_indices(fills.size(),
+				[&](std::size_t i) { fills[i] = transient_fill(ways[offset + i]); });
+		for (const auto &fill : fills) {
+			if (!fill)
+				continue;
+			for (const auto &[x, z] : *fill) {
+				water.set(x, z);
+				any = true;
+			}
+		}
+	}
+	if (!any)
+		return CoordinateBitmap::new_empty();
+	return water;
+}
+
+CoordinateBitmap FloodFillCache::collect_kerb_blockers(
+		const std::vector<ProcessedElement> &elements, const XZBBox &xzbbox) const
+{
+	CoordinateBitmap blockers(xzbbox);
+	std::vector<uint64_t> area_ids;
+	for (const auto &element : elements) {
+		if (!element.is_way())
+			continue;
+		const auto &way = element.as_way();
+		const auto barrier = way.tags.get("barrier");
+		if (!barrier.empty() && barrier != "kerb" && barrier != "no") {
+			for (std::size_t i = 1; i < way.nodes.size(); ++i) {
+				for (const auto &[x, y, z] : bresenham_line(way.nodes[i - 1].x, 0,
+							 way.nodes[i - 1].z, way.nodes[i].x, 0, way.nodes[i].z)) {
+					(void)y;
+					blockers.set(x, z);
+				}
+			}
+		} else if (contains(way.id) &&
+				   (is_sealed_surface_way(way) || is_planted_way(way))) {
+			area_ids.push_back(way.id);
+		}
+	}
+	for (std::size_t offset = 0; offset < area_ids.size(); offset += PREPASS_BATCH) {
+		const auto end = std::min(area_ids.size(), offset + PREPASS_BATCH);
+		std::vector<FloodFillResult> fills(end - offset);
+		parallel_for_indices(fills.size(),
+				[&](std::size_t i) { fills[i] = transient_fill(area_ids[offset + i]); });
+		for (const auto &fill : fills)
+			if (fill)
+				for (const auto &[x, z] : *fill)
+					blockers.set(x, z);
+	}
+	return blockers;
+}
+
+namespace
+{
+
 bool relation_fills_members(const ProcessedRelation &relation)
 {
 	const auto area = element_processing::relation_area(relation.tags);
@@ -403,6 +551,23 @@ bool is_underground_building(const Tags &tags)
 		   !tags.contains("building:levels");
 }
 
+template <typename Tags>
+bool walls_to_ground(const Tags &tags)
+{
+	if (const auto building = tags.find("building");
+			building != tags.end() &&
+			(building->second == "roof" || building->second == "carport"))
+		return false;
+	for (const char *key : {"min_level", "building:min_level", "min_height"}) {
+		if (const auto it = tags.find(key); it != tags.end()) {
+			const auto value = strict_parse::f64(it->second);
+			if (value && *value > 0.0)
+				return false;
+		}
+	}
+	return true;
+}
+
 template <typename Apply>
 void for_relation_ring_cells(const ProcessedRelation &relation, ProcessedMemberRole role,
 		const XZBBox &xzbbox, Apply apply)
@@ -514,6 +679,13 @@ void CoordinateBitmap::set(int32_t x, int32_t z)
 		bits_[byte_index] |= mask;
 		++count_;
 	}
+}
+
+void CoordinateBitmap::set_points(
+		const std::vector<std::pair<std::int32_t, std::int32_t>> &points)
+{
+	for (const auto &[x, z] : points)
+		set(x, z);
 }
 
 void CoordinateBitmap::clear(int32_t x, int32_t z)
@@ -1041,6 +1213,7 @@ bool FloodFillCache::way_needs_flood_fill(const ProcessedWay &way)
 	auto it_amenity = way.tags.find("amenity");
 	auto it_natural = way.tags.find("natural");
 	auto it_highway = way.tags.find("highway");
+	auto it_waterway = way.tags.find("waterway");
 	auto it_area = way.tags.find("area");
 	auto it_tomb = way.tags.find("tomb");
 	auto it_tourism = way.tags.find("tourism");
@@ -1072,11 +1245,14 @@ bool FloodFillCache::way_needs_flood_fill(const ProcessedWay &way)
 						   it_source != way.tags.end() && it_source->second == "solar";
 
 	const bool waterfront = is_waterfront(way.tags);
+	const bool mapped_waterway_area =
+			it_waterway != way.tags.end() &&
+			(it_waterway->second == "dock" || it_waterway->second == "riverbank");
 	const bool needed = has_building || has_building_part || has_landuse || has_leisure ||
 						has_amenity || natural_not_tree || (has_highway && area_yes) ||
 						highways::is_aeroway_area(way) || golf::claims(way.tags) ||
 						camp_site || cemetery || tomb_pyramid || waterfront ||
-						solar_generator;
+						solar_generator || mapped_waterway_area;
 	return needed && !fill_goes_unread(way);
 }
 
@@ -1275,8 +1451,15 @@ FloodFillResult FloodFillCache::get_or_compute_element(const ProcessedElement &e
 BuildingFootprintBitmap FloodFillCache::collect_building_footprints(
 		const std::vector<ProcessedElement> &elements, const XZBBox &xzbbox) const
 {
+	return collect_building_and_wall_footprints(elements, xzbbox).first;
+}
 
+std::pair<BuildingFootprintBitmap, BuildingFootprintBitmap>
+FloodFillCache::collect_building_and_wall_footprints(
+		const std::vector<ProcessedElement> &elements, const XZBBox &xzbbox) const
+{
 	BuildingFootprintBitmap footprints(xzbbox);
+	BuildingFootprintBitmap wall_footprints(xzbbox);
 
 	// Relations are applied first: merged outer rings mark the footprint and
 	// merged inner rings cut courtyards back out. Standalone ways are applied
@@ -1292,6 +1475,7 @@ BuildingFootprintBitmap FloodFillCache::collect_building_footprints(
 					(it_type != rel.tags.end() && it_type->second == "building");
 			if (!is_building || is_underground_building(rel.tags))
 				continue;
+			const bool reaches_ground = walls_to_ground(rel.tags);
 			const auto collect_rings = [&](ProcessedMemberRole role) {
 				std::vector<std::vector<ProcessedNode>> rings;
 				for (const auto &member : rel.members)
@@ -1349,21 +1533,24 @@ BuildingFootprintBitmap FloodFillCache::collect_building_footprints(
 					for (const auto &node : outers[i])
 						coords.emplace_back(node.x, node.z);
 					for (const auto &[x, z] : flood_fill_area(coords, nullptr))
-						if (!courtyard || !courtyard->contains(x, z))
+						if (!courtyard || !courtyard->contains(x, z)) {
 							footprints.set(x, z);
+							if (reaches_ground)
+								wall_footprints.set(x, z);
+						}
 				}
 			}
 		}
 	}
 
-	std::vector<uint64_t> building_ids;
+	std::vector<std::pair<uint64_t, bool>> building_ids;
 	for (const auto &element : elements) {
 		if (!element.is_way())
 			continue;
 		const ProcessedWay &way = element.as_way();
 		if ((way.tags.contains("building") || way.tags.contains("building:part")) &&
 				!is_underground_building(way.tags))
-			building_ids.push_back(way.id);
+			building_ids.emplace_back(way.id, walls_to_ground(way.tags));
 	}
 	// Match the Rust prepass: compute bounded batches in parallel, then update the
 	// bitmap serially. This avoids retaining every fill at once and keeps bitmap
@@ -1372,15 +1559,18 @@ BuildingFootprintBitmap FloodFillCache::collect_building_footprints(
 		const std::size_t count = std::min(PREPASS_BATCH, building_ids.size() - begin);
 		std::vector<FloodFillResult> fills(count);
 		parallel_for_indices(count, [&](std::size_t i) {
-			fills[i] = transient_fill(building_ids[begin + i]);
+			fills[i] = transient_fill(building_ids[begin + i].first);
 		});
-		for (const auto &fill : fills)
-			if (fill)
-				for (const auto &[x, z] : *fill)
+		for (std::size_t i = 0; i < fills.size(); ++i)
+			if (const auto &fill = fills[i]; fill)
+				for (const auto &[x, z] : *fill) {
 					footprints.set(x, z);
+					if (building_ids[begin + i].second)
+						wall_footprints.set(x, z);
+				}
 	}
 
-	return footprints;
+	return {std::move(footprints), std::move(wall_footprints)};
 }
 
 std::vector<std::pair<int32_t, int32_t>> FloodFillCache::collect_building_centroids(

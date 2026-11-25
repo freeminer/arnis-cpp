@@ -17,7 +17,8 @@ enum class Family
 };
 bool bars_or_pane(const Block &b, const WorldEditor *editor)
 {
-	if (b == IRON_BARS)
+	if (b == IRON_BARS || b == GLASS_PANE || b == BLUE_STAINED_GLASS_PANE ||
+			b == GRAY_STAINED_GLASS_PANE)
 		return true;
 	if (editor)
 		if (const auto name = editor->block_name(b))
@@ -26,6 +27,9 @@ bool bars_or_pane(const Block &b, const WorldEditor *editor)
 }
 bool fence_gate(const Block &b, const WorldEditor *editor)
 {
+	if (b == OAK_FENCE_GATE || b == BIRCH_FENCE_GATE || b == SPRUCE_FENCE_GATE ||
+			b == DARK_OAK_FENCE_GATE)
+		return true;
 	if (!editor)
 		return false;
 	if (const auto name = editor->block_name(b))
@@ -35,9 +39,14 @@ bool fence_gate(const Block &b, const WorldEditor *editor)
 Family family(const Block &b, const WorldEditor *editor = nullptr)
 {
 	if (bars_or_pane(b, editor) || b == COBBLESTONE_WALL || b == ANDESITE_WALL ||
-			b == STONE_BRICK_WALL || b == BRICK_WALL)
+			b == STONE_BRICK_WALL || b == BRICK_WALL || b == BLACKSTONE_WALL ||
+			b == DEEPSLATE_TILE_WALL || b == DIORITE_WALL || b == END_STONE_BRICK_WALL ||
+			b == MOSSY_COBBLESTONE_WALL || b == MOSSY_STONE_BRICK_WALL ||
+			b == NETHER_BRICK_WALL || b == POLISHED_DEEPSLATE_WALL || b == SANDSTONE_WALL)
 		return Family::Wall;
-	if (b == OAK_FENCE || b == EARTH_FENCE_CHAINLINK || b == EARTH_FENCE_BARBED ||
+	if (b == OAK_FENCE || b == BIRCH_FENCE || b == SPRUCE_FENCE || b == JUNGLE_FENCE ||
+			b == DARK_OAK_FENCE || b == NETHER_BRICK_FENCE ||
+			b == EARTH_FENCE_CHAINLINK || b == EARTH_FENCE_BARBED ||
 			b == EARTH_FENCE_PICKET || b == EARTH_FENCE_WROUGHT)
 		return Family::Fence;
 	if (editor) {
@@ -51,7 +60,8 @@ Family family(const Block &b, const WorldEditor *editor = nullptr)
 	}
 	return Family::None;
 }
-bool joins(const Block &own, const Block &neighbour, const WorldEditor &editor)
+bool joins_with_editor(
+		const Block &own, const Block &neighbour, const WorldEditor &editor)
 {
 	return family(neighbour, &editor) == family(own, &editor) ||
 		   (!bars_or_pane(own, &editor) && fence_gate(neighbour, &editor));
@@ -68,7 +78,7 @@ void refresh(WorldEditor &e, const Block &b, int x, int y, int z)
 	bool side[4]{};
 	for (int i = 0; i < 4; ++i) {
 		auto n = e.get_block_absolute(x + dx[i], y, z + dz[i]);
-		side[i] = n && joins(b, *n, e);
+		side[i] = n && joins_with_editor(b, *n, e);
 	}
 	BlockWithProperties joined =
 			own == Family::Fence || bars_or_pane(b, &e)
@@ -77,6 +87,30 @@ void refresh(WorldEditor &e, const Block &b, int x, int y, int z)
 	e.set_block_with_properties_absolute(
 			joined, x, y, z, std::optional<std::vector<Block>>{{b}}, std::nullopt);
 }
+}
+bool joins(const Block &own, const Block &neighbour)
+{
+	return family(neighbour) == family(own) ||
+		   (!bars_or_pane(own, nullptr) && fence_gate(neighbour, nullptr));
+}
+bool joins(const WorldEditor &editor, const Block &own, const Block &neighbour)
+{
+	return joins_with_editor(own, neighbour, editor);
+}
+BlockWithProperties joined(const Block &block, const std::array<bool, 4> &sides)
+{
+	const auto [north, south, east, west] = sides;
+	return bars_or_pane(block, nullptr) || family(block) == Family::Fence
+				   ? connected_fence(block, north, south, east, west)
+				   : connected_wall(block, north, south, east, west);
+}
+BlockWithProperties joined(
+		const WorldEditor &editor, const Block &block, const std::array<bool, 4> &sides)
+{
+	const auto [north, south, east, west] = sides;
+	return bars_or_pane(block, &editor) || family(block, &editor) == Family::Fence
+				   ? connected_fence(block, north, south, east, west)
+				   : connected_wall(block, north, south, east, west);
 }
 bool is_connectable(const Block &b)
 {
@@ -89,7 +123,8 @@ bool is_connectable(const WorldEditor &editor, const Block &b)
 void place_connected(WorldEditor &e, const Block &b, int x, int y, int z)
 {
 	e.set_block_absolute(b, x, y, z);
-	if (!e.get_block_absolute(x, y, z) || family(b, &e) == Family::None)
+	const auto placed = e.get_block_absolute(x, y, z);
+	if (!placed || *placed != b || family(b, &e) == Family::None)
 		return;
 	refresh(e, b, x, y, z);
 	const int dx[] = {0, 0, 1, -1};

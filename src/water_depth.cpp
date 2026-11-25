@@ -498,6 +498,15 @@ int BigWaterField::depth_at(int x, int z) const
 	return legacy_depth_at(x, z);
 }
 
+bool BigWaterField::has_depth_at(int x, int z) const
+{
+	const auto lx = static_cast<long long>(x) - static_cast<long long>(min_x_);
+	const auto lz = static_cast<long long>(z) - static_cast<long long>(min_z_);
+	return !depth_.empty() && lx >= 0 && lz >= 0 &&
+		   static_cast<std::size_t>(lx) < width_ &&
+		   static_cast<std::size_t>(lz) < height_;
+}
+
 int BigWaterField::legacy_depth_at(int x, int z) const
 {
 	const auto lx = static_cast<long long>(x) - static_cast<long long>(min_x_);
@@ -532,19 +541,24 @@ bool BigWaterField::reaches(int x, int z, int radius) const
 std::optional<int> lc_carved_bed(
 		const WorldEditor &editor, const BigWaterField &field, int x, int z)
 {
-	if (field.empty() || x < field.min_x() || x > field.max_x() || z < field.min_z() ||
-			z > field.max_z() || !editor.get_ground() || !editor.is_lc_water(x, z))
+	if (!editor.get_ground())
+		return std::nullopt;
+	const int ground_y = editor.get_ground_level(x, z);
+	if (!editor.is_lc_water(x, z)) {
+		if (!field.is_river(x, z))
+			return std::nullopt;
+		const int water_y = std::min(editor.get_water_level(x, z), ground_y);
+		return water_y - carve_depth(field.depth_at(x, z), water_y) - 1;
+	}
+	if (!field.has_depth_at(x, z))
 		return std::nullopt;
 	int water_y = editor.get_water_level(x, z);
-	const int ground_y = editor.get_ground_level(x, z);
 	if (ground_y > water_y) {
 		if (!editor.get_ground()->is_interior_water(editor.ground_point(x, z)))
 			return std::nullopt;
 		water_y = ground_y;
 	}
-	const int depth = std::min(
-			field.depth_at(x, z), std::max(0, water_y - world_editor::min_y() - 2));
-	return water_y - depth - 1;
+	return water_y - carve_depth(field.depth_at(x, z), water_y) - 1;
 }
 
 int BigWaterField::body_max_7x7(int x, int z) const

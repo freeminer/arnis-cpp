@@ -1,6 +1,7 @@
 #include "laser.h"
 
 #include "laser_cache.h"
+#include "laz_decoder.h"
 #include "../net.h"
 #include "photo.h"
 
@@ -995,6 +996,107 @@ ept::ReadResult read_ept(const source::Sheet &sheet, std::int32_t tile_east,
 	return total;
 }
 
+copc::ReadResult read_copc(const source::Sheet &sheet, std::int32_t tile_east,
+		std::int32_t tile_north, const std::vector<bool> &wanted, const std::string &urls,
+		Tile &target)
+{
+	if (!target.valid() || target.origin != urls)
+		target = Tile::empty(urls);
+	if (!sheet.source || sheet.source->laser.kind != source::Laser::Kind::Copc)
+		return fetch::Failure{fetch::Failure::Kind::Unusable,
+				"COPC reader used for a non-COPC survey source"};
+	std::vector<bool> fill(BLOCKS * BLOCKS, false);
+	std::size_t bx0 = BLOCKS, by0 = BLOCKS, bx1 = 0, by1 = 0;
+	for (std::size_t b = 0; b < fill.size() && b < wanted.size(); ++b) {
+		fill[b] = wanted[b] && (b >= target.blocks.size() || !target.blocks[b]);
+		if (!fill[b])
+			continue;
+		bx0 = std::min(bx0, b % BLOCKS);
+		bx1 = std::max(bx1, b % BLOCKS + 1);
+		by0 = std::min(by0, b / BLOCKS);
+		by1 = std::max(by1, b / BLOCKS + 1);
+	}
+	if (bx1 == 0)
+		return copc::ReadStats{};
+	const auto pad = static_cast<std::size_t>(PAD_M);
+	const std::array<std::size_t, 4> cells{bx0 * BLOCK > pad ? bx0 * BLOCK - pad : 0,
+			by0 * BLOCK > pad ? by0 * BLOCK - pad : 0, std::min(bx1 * BLOCK + pad, TILE),
+			std::min(by1 * BLOCK + pad, TILE)};
+	const double east0 = static_cast<double>(tile_east) * TILE;
+	const double north1 = static_cast<double>(tile_north + 1) * TILE;
+	const source::Rect window{
+			east0 + cells[0], north1 - cells[3], east0 + cells[2], north1 - cells[1]};
+	const double area = (window[2] - window[0]) * (window[3] - window[1]);
+	const auto centre_x = (window[0] + window[2]) * 0.5;
+	const auto centre_y = (window[1] + window[3]) * 0.5;
+	Measure measure(sheet, tile_east, tile_north, cells);
+	std::mutex measure_mutex;
+	copc::ReadStats total{};
+	bool found = false;
+	std::optional<fetch::Failure> unusable;
+	std::size_t start = 0;
+	while (start <= urls.size()) {
+		const auto end = urls.find('\n', start);
+		const auto url = urls.substr(
+				start, (end == std::string::npos ? urls.size() : end) - start);
+		if (!url.empty()) {
+			const copc::Place place = [&](const std::optional<std::string> &wkt)
+					-> std::variant<std::optional<crs::Affine>, std::string> {
+				if (!sheet.source->laser.own_grid)
+					return std::optional<crs::Affine>{};
+				const auto file_crs = wkt ? crs::from_wkt(*wkt) : std::nullopt;
+				if (!file_crs)
+					return std::string("a grid this reader does not know");
+				const auto transform =
+						file_crs->kind == sheet.projection.kind &&
+										file_crs->zone == sheet.projection.zone
+								? std::optional<crs::Affine>{}
+								: std::optional<crs::Affine>{crs::Affine::fit(*file_crs,
+										  sheet.projection, centre_x, centre_y, 250.0)};
+				{
+					std::lock_guard lock(measure_mutex);
+					measure.set_to_grid(transform);
+				}
+				return transform;
+			};
+			const auto visit = [&](const copc::PointLayout &layout,
+									   std::span<const std::uint8_t> record) {
+				if (layout.record_len == 0 || record.size() < layout.record_len)
+					return;
+				std::lock_guard lock(measure_mutex);
+				measure.add(layout, record.first(layout.record_len));
+			};
+			auto result = copc::read(url, window, TARGET_DENSITY, 4, place, visit);
+			if (const auto *failure = std::get_if<fetch::Failure>(&result)) {
+				if (failure->kind == fetch::Failure::Kind::Unusable)
+					unusable = *failure;
+				else if (failure->kind != fetch::Failure::Kind::Missing)
+					return *failure;
+			} else {
+				const auto &stats = std::get<copc::ReadStats>(result);
+				found = true;
+				total.level = std::max(total.level, stats.level);
+				total.nodes += stats.nodes;
+				total.requests += stats.requests;
+				total.bytes += stats.bytes;
+				total.points += stats.points;
+			}
+		}
+		if (end == std::string::npos)
+			break;
+		start = end + 1;
+	}
+	if (!found) {
+		if (unusable)
+			return *unusable;
+		return fetch::Failure{fetch::Failure::Kind::Missing, "no COPC source file found"};
+	}
+	fetch::count_laser_area(area);
+	const auto measured = measure.finish(urls);
+	target.take_blocks(measured, fill);
+	return total;
+}
+
 fetch::Result<Tile> measure_las_file(const std::filesystem::path &path,
 		const source::Sheet &sheet, std::int32_t tile_east, std::int32_t tile_north,
 		const std::string &origin)
@@ -1076,8 +1178,19 @@ fetch::Result<Tile> measure_las_file(const std::filesystem::path &path,
 			has_laz_vlr = true;
 		position += record_size;
 	}
-	if (compressed || has_laz_vlr)
-		return unusable("LAZ point decompressor is unavailable");
+	if (compressed || has_laz_vlr) {
+		Measure measure(sheet, tile_east, tile_north);
+		if (const auto error = laz_decoder::decode_file(
+					path, [&](const copc::PointLayout &decoded_layout,
+								  std::span<const std::uint8_t> record) {
+						measure.add(decoded_layout, record);
+					}))
+			return unusable(*error);
+		auto result = measure.finish(origin);
+		std::fill(result.blocks.begin(), result.blocks.end(), true);
+		fetch::count_laser_area(static_cast<double>(TILE * TILE));
+		return result;
+	}
 	if (point_count > (file_bytes - point_offset) / layout.record_len)
 		return unusable("short LAS point data");
 	file.clear();
@@ -1144,6 +1257,32 @@ fetch::Result<std::optional<Tile>> fetch_tile(const std::filesystem::path &root,
 		}
 		Tile merged = have && have->valid() ? std::move(*have) : Tile::empty(joined);
 		auto result = read_ept(sheet, tile_east, tile_north, wanted, joined, merged);
+		if (const auto *failure = std::get_if<fetch::Failure>(&result)) {
+			if (failure->kind == fetch::Failure::Kind::Missing ||
+					failure->kind == fetch::Failure::Kind::Unusable) {
+				if (failure->kind == fetch::Failure::Kind::Unusable)
+					std::cerr << "Warning: laser scan " << tile_east << '_' << tile_north
+							  << " passed over: " << failure->message << '\n';
+				laser_cache::mark_absent(root, sheet, tile_east, tile_north, needed);
+				return std::optional<Tile>{};
+			}
+			return *failure;
+		}
+		if (fetch::past_laser_limit())
+			return fetch::Failure{fetch::Failure::Kind::Other, fetch::PAST_LIMIT};
+		if (!merged.write(cache))
+			net::note_uncached("laser scans");
+		return std::optional<Tile>(std::move(merged));
+	}
+	if (sheet.source->laser.kind == source::Laser::Kind::Copc) {
+		std::string joined;
+		for (const auto &url : urls) {
+			if (!joined.empty())
+				joined.push_back('\n');
+			joined += url;
+		}
+		Tile merged = have && have->valid() ? std::move(*have) : Tile::empty(joined);
+		auto result = read_copc(sheet, tile_east, tile_north, wanted, joined, merged);
 		if (const auto *failure = std::get_if<fetch::Failure>(&result)) {
 			if (failure->kind == fetch::Failure::Kind::Missing ||
 					failure->kind == fetch::Failure::Kind::Unusable) {

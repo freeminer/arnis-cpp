@@ -58,7 +58,9 @@ std::vector<P> clip_polygon(std::vector<P> points, const XZBBox &box)
 	if (points.size() > 1 && points.front().x == points.back().x &&
 			points.front().z == points.back().z)
 		points.pop_back();
-	for (const Edge edge : {Left, Right, Top, Bottom}) {
+	// Match Rust's boundary walk: min-z, max-x, max-z, min-x. In this enum
+	// Top is min-z and Bottom is max-z because map z increases southward.
+	for (const Edge edge : {Top, Right, Bottom, Left}) {
 		std::vector<P> out;
 		if (points.empty())
 			break;

@@ -1,4 +1,5 @@
 #include "copc.h"
+#include "laz_decoder.h"
 
 #include <algorithm>
 #include <array>
@@ -7,6 +8,9 @@
 #include <bit>
 #include <limits>
 #include <numeric>
+#include <atomic>
+#include <mutex>
+#include <thread>
 
 namespace arnis::survey::copc
 {
@@ -364,5 +368,125 @@ OpenResult open(
 							std::to_string(header.layout.record_len) + " bytes"};
 	}
 	return Opened{std::move(header), std::move(nodes), requests, window};
+}
+
+ReadResult read(const std::string &url, const source::Rect &area_window,
+		double target_density, std::size_t threads, const Place &place,
+		const Visit &visit)
+{
+	if (!laz_decoder::available())
+		return fetch::Failure{fetch::Failure::Kind::Unusable,
+				"LASzip support is not available in this build"};
+	auto opened = open(url, area_window, place);
+	if (const auto *failure = std::get_if<fetch::Failure>(&opened))
+		return *failure;
+	auto data = std::get<Opened>(std::move(opened));
+	const auto level = choose_level(
+			data.header.info, data.nodes, data.header.bounds, target_density);
+	const auto chosen = select(data.header.info, data.nodes, data.window, level);
+	const auto ranges = merge_ranges(chosen, 256 * 1024, 24ULL * 1024 * 1024);
+	ReadStats stats{level, chosen.size(), data.requests + ranges.size(), 0, 0};
+	if (ranges.empty())
+		return stats;
+
+	std::atomic_size_t next{0};
+	std::atomic_bool stop{false};
+	std::mutex result_mutex;
+	std::optional<fetch::Failure> failure;
+	std::uint64_t bytes_total = 0;
+	std::uint64_t points_total = 0;
+	const auto worker = [&] {
+		while (!stop.load(std::memory_order_relaxed)) {
+			const auto range_index = next.fetch_add(1, std::memory_order_relaxed);
+			if (range_index >= ranges.size())
+				return;
+			const auto &[offset, length, nodes] = ranges[range_index];
+			if (auto permitted = fetch::within_laser_limit();
+					std::holds_alternative<fetch::Failure>(permitted)) {
+				std::lock_guard lock(result_mutex);
+				if (!failure)
+					failure = std::get<fetch::Failure>(std::move(permitted));
+				stop.store(true, std::memory_order_relaxed);
+				return;
+			}
+			auto response = fetch::get_range(url, offset, length);
+			if (const auto *err = std::get_if<fetch::Failure>(&response)) {
+				std::lock_guard lock(result_mutex);
+				if (!failure)
+					failure = err->of_part();
+				stop.store(true, std::memory_order_relaxed);
+				return;
+			}
+			auto &body = std::get<std::vector<std::uint8_t>>(response);
+			if (body.size() != length) {
+				std::lock_guard lock(result_mutex);
+				if (!failure)
+					failure = fetch::Failure{fetch::Failure::Kind::Other, "short range"};
+				stop.store(true, std::memory_order_relaxed);
+				return;
+			}
+			fetch::count_laser_bytes(body.size());
+			std::uint64_t range_points = 0;
+			for (const auto &node : nodes) {
+				if (node.offset < offset || node.size > body.size() ||
+						node.offset - offset > body.size() - node.size) {
+					std::lock_guard lock(result_mutex);
+					if (!failure)
+						failure = fetch::Failure{fetch::Failure::Kind::Unusable,
+								"COPC point chunk falls outside its merged range"};
+					stop.store(true, std::memory_order_relaxed);
+					return;
+				}
+				const auto begin = static_cast<std::size_t>(node.offset - offset);
+				const auto chunk = std::span(body).subspan(
+						begin, static_cast<std::size_t>(node.size));
+				std::vector<std::uint8_t> batch;
+			const auto records_per_batch = std::max<std::size_t>(1,
+					(1U << 20) / data.header.layout.record_len);
+			const auto batch_capacity = std::min<std::uint64_t>(node.count,
+					records_per_batch) * data.header.layout.record_len;
+			batch.reserve(static_cast<std::size_t>(batch_capacity));
+			const auto flush_batch = [&] {
+				if (!batch.empty()) {
+					visit(data.header.layout, batch);
+					batch.clear();
+				}
+			};
+				if (auto error = laz_decoder::decode_copc_chunk(data.header, chunk,
+							node.count,
+						[&](const PointLayout &,
+									std::span<const std::uint8_t> record) {
+							batch.insert(batch.end(), record.begin(), record.end());
+							if (batch.size() >= batch_capacity)
+								flush_batch();
+							})) {
+					std::lock_guard lock(result_mutex);
+					if (!failure)
+						failure = fetch::Failure{
+								fetch::Failure::Kind::Other, std::move(*error)};
+					stop.store(true, std::memory_order_relaxed);
+					return;
+				}
+			flush_batch();
+				range_points += node.count;
+			}
+			std::lock_guard lock(result_mutex);
+			bytes_total += body.size();
+			points_total += range_points;
+		}
+	};
+	const auto worker_count =
+			std::max<std::size_t>(1, std::min<std::size_t>(threads, ranges.size()));
+	std::vector<std::thread> pool;
+	pool.reserve(worker_count);
+	for (std::size_t i = 0; i < worker_count; ++i)
+		pool.emplace_back(worker);
+	for (auto &thread : pool)
+		thread.join();
+	if (failure)
+		return *failure;
+	stats.bytes = bytes_total;
+	stats.points = points_total;
+	return stats;
 }
 } // namespace arnis::survey::copc

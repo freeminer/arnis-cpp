@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <unordered_set>
 #include <memory>
 #include <unordered_map>
 #include <utility>
@@ -69,6 +70,10 @@ public:
 	static std::shared_ptr<const SignalIndex> build(
 			const std::vector<ProcessedElement> &elements, double scale,
 			bool drives_on_left, const RoadMaskBitmap &road_mask, bool cycling = true);
+	static std::shared_ptr<const SignalIndex> build(
+			const std::vector<ProcessedElement> &elements, double scale,
+			bool drives_on_left, const RoadMaskBitmap &road_mask,
+			const RoadMaskBitmap &mapped_paths, bool cycling);
 
 	bool place_node(world_editor::WorldEditor &editor, const ProcessedNode &node,
 			const std::function<int(int, int)> &base_y) const;
@@ -91,6 +96,7 @@ private:
 	};
 	std::vector<Pole> poles_;
 	std::unordered_map<std::uint64_t, std::vector<std::size_t>> by_node_;
+	std::unordered_set<std::uint64_t> handled_;
 	bool cycling_ = false;
 };
 

@@ -21,6 +21,7 @@ BlockMask blocks_for(
 		std::int32_t tile_east, std::int32_t tile_north, const source::Rect &rect);
 std::filesystem::path cache_path(const std::filesystem::path &root,
 		const source::Sheet &sheet, std::int32_t tile_east, std::int32_t tile_north);
+void sweep_leftovers(const std::filesystem::path &root, const source::Sheet &sheet);
 
 // Returns the cache's measured-block bitmap only when its magic and target
 // density match the Rust laser cache format.
@@ -46,5 +47,7 @@ void note_size(const std::filesystem::path &root, const source::Sheet &sheet,
 		std::int32_t tile_east, std::int32_t tile_north, std::uint64_t bytes);
 bool due_recheck(const std::filesystem::path &root, const source::Sheet &sheet,
 		std::int32_t tile_east, std::int32_t tile_north);
+bool supersede(const std::filesystem::path &root, const source::Sheet &sheet,
+		std::int32_t tile_east, std::int32_t tile_north, const std::string &url);
 bool is_zip(const std::string &url);
 } // namespace arnis::survey::laser_cache

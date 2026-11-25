@@ -228,6 +228,16 @@ arnis::biome::Climate classify(double latitude, double longitude)
 		return arnis::biome::Climate::Temperate;
 	return from_koppen_class(koppen_class(latitude, longitude));
 }
+
+arnis::biome::Climate for_plants(arnis::biome::Climate climate,
+		const std::optional<arnis::ecoregion::Ecoregion> &ecoregion)
+{
+	if (climate == arnis::biome::Climate::TropicalSavanna && ecoregion &&
+			ecoregion->biome == arnis::ecoregion::EcoBiome::MoistTropical)
+		return arnis::biome::Climate::Temperate;
+	return climate;
+}
+
 double koppen_cell_degrees()
 {
 	const auto &grid = koppen_tiled_grid();
@@ -336,7 +346,14 @@ ClimateField::ClimateField(const GeoFunction &geo, std::pair<int, int> alignment
 {
 	const double lon_per_block = std::abs(geo_(1.0, 0.0).second - geo_(0.0, 0.0).second);
 	const double step = koppen_cell_degrees() / std::max(lon_per_block, 1e-12) / 64.0;
-	const int bounded_step = std::clamp(static_cast<int>(step), 4, 32);
+	// Rust's float-to-int cast saturates: NaN becomes zero and infinities clamp
+	// to the integer limits before the following 4..32 clamp. Avoid undefined
+	// floating-to-integer conversion for very small map scales here.
+	const int bounded_step =
+			std::isnan(step) || step <= 4.0
+					? 4
+					: (!std::isfinite(step) || step >= 32.0 ? 32
+															: static_cast<int>(step));
 	cell_ = 1;
 	while (cell_ <= bounded_step / 2)
 		cell_ *= 2;

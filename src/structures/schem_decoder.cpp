@@ -1244,18 +1244,14 @@ Block resolve_schem_block(const std::string &name)
 	// `map_structure_block`: blocks outside that explicit palette are dropped
 	// instead of being silently substituted with a vaguely similar material.
 	// (The optional custom block_mapper path remains available for tree packs.)
-	static const std::unordered_set<std::string> rust_unmapped_aliases{"acacia_leaves",
-			"acacia_wood", "azalea_leaves", "bamboo_block", "birch_leaves", "birch_log",
-			"birch_wood", "cherry_leaves", "cherry_log", "cherry_wood",
-			"chiseled_bookshelf", "chiseled_bookshelf_east", "chiseled_bookshelf_north",
-			"chiseled_bookshelf_south", "chiseled_bookshelf_west", "dark_oak_leaves",
-			"dark_oak_wood", "deepslate_bricks", "flowering_azalea_leaves", "grass_block",
-			"green_stained_hardened_clay", "jungle_fence_gate", "jungle_leaves",
-			"jungle_log", "jungle_wood", "mangrove_leaves", "mangrove_log",
-			"mangrove_propagule", "mangrove_roots", "mangrove_wood", "moss_block",
-			"moss_carpet", "muddy_mangrove_roots", "oak_planks", "oak_stairs", "oak_wood",
-			"pale_oak_leaves", "pale_oak_log", "pale_oak_wood", "rail", "redstone_lamp",
-			"spruce_leaves", "spruce_wood", "stripped_acacia_log", "stripped_acacia_wood",
+	static const std::unordered_set<std::string> rust_unmapped_aliases{"bamboo_block",
+			"birch_log", "cherry_log", "chiseled_bookshelf", "chiseled_bookshelf_east",
+			"chiseled_bookshelf_north", "chiseled_bookshelf_south",
+			"chiseled_bookshelf_west", "deepslate_bricks", "green_stained_hardened_clay",
+			"jungle_fence_gate", "jungle_log", "mangrove_log", "mangrove_propagule",
+			"mangrove_roots", "moss_carpet", "muddy_mangrove_roots", "oak_planks",
+			"oak_stairs", "pale_oak_leaves", "pale_oak_log", "pale_oak_wood", "rail",
+			"redstone_lamp", "stripped_acacia_log", "stripped_acacia_wood",
 			"stripped_bamboo_block", "stripped_birch_log", "stripped_birch_wood",
 			"stripped_cherry_log", "stripped_cherry_wood", "stripped_dark_oak_log",
 			"stripped_dark_oak_wood", "stripped_jungle_log", "stripped_jungle_wood",
@@ -1283,6 +1279,40 @@ Block resolve_schem_block(const std::string &name)
 		return DIRT;
 	if (n == "grass_block")
 		return GRASS_BLOCK;
+	if (n == "brown_mushroom_block")
+		return BROWN_MUSHROOM_BLOCK;
+	if (n == "light_gray_stained_glass")
+		return LIGHT_GRAY_STAINED_GLASS;
+	if (n == "gray_stained_glass")
+		return GRAY_STAINED_GLASS;
+	if (n == "gold_block")
+		return GOLD_BLOCK;
+	if (n == "granite")
+		return GRANITE;
+	if (n == "polished_granite")
+		return POLISHED_GRANITE;
+	if (n == "polished_granite_slab")
+		return POLISHED_GRANITE_SLAB;
+	if (n == "lime_concrete")
+		return LIME_CONCRETE;
+	if (n == "lime_wool")
+		return LIME_WOOL;
+	if (n == "lime_concrete_powder")
+		return LIME_CONCRETE_POWDER;
+	if (n == "moss_block")
+		return MOSS_BLOCK;
+	if (n == "sand")
+		return SAND;
+	if (n == "light_blue_concrete")
+		return LIGHT_BLUE_CONCRETE;
+	if (n == "calcite")
+		return CALCITE;
+	if (n == "netherrack")
+		return NETHERRACK;
+	if (n == "fire")
+		return FIRE;
+	if (n == "light")
+		return LIGHT;
 	if (n == "sandstone")
 		return SANDSTONE;
 	if (n == "smooth_sandstone")
@@ -1326,17 +1356,17 @@ Block resolve_schem_block(const std::string &name)
 		return DARK_OAK_LOG;
 	if (n == "jungle_log" || n == "jungle_wood" || n == "stripped_jungle_log" ||
 			n == "stripped_jungle_wood" || n == "bamboo_block" ||
-			n == "stripped_bamboo_block" || n == "mangrove_log" || n == "mangrove_wood" ||
-			n == "stripped_mangrove_log" || n == "stripped_mangrove_wood" ||
-			n == "mangrove_roots" || n == "muddy_mangrove_roots")
+			n == "stripped_bamboo_block")
 		return JUNGLE_LOG;
+	if (n == "mangrove_wood")
+		return MANGROVE_LOG;
 	if (n == "acacia_log" || n == "acacia_wood" || n == "stripped_acacia_log" ||
 			n == "stripped_acacia_wood")
 		return ACACIA_LOG;
 	if (n == "cherry_log" || n == "cherry_wood" || n == "stripped_cherry_log" ||
 			n == "stripped_cherry_wood")
 		return CHERRY_LOG;
-	if (n == "oak_leaves" || n == "vine" || n == "moss_block" || n == "moss_carpet")
+	if (n == "oak_leaves" || n == "vine" || n == "moss_carpet")
 		return OAK_LEAVES;
 	if (n == "birch_leaves" || n == "pale_oak_leaves")
 		return BIRCH_LEAVES;
@@ -1344,18 +1374,20 @@ Block resolve_schem_block(const std::string &name)
 		return SPRUCE_LEAVES;
 	if (n == "dark_oak_leaves")
 		return DARK_OAK_LEAVES;
-	if (n == "jungle_leaves" || n == "mangrove_leaves" || n == "mangrove_propagule")
+	if (n == "jungle_leaves")
 		return JUNGLE_LEAVES;
+	if (n == "mangrove_leaves")
+		return MANGROVE_LEAVES;
 	if (n == "acacia_leaves")
 		return ACACIA_LEAVES;
 	if (n == "cherry_leaves")
 		return CHERRY_LEAVES;
-	if (n == "azalea_leaves")
+	if (n == "azalea_leaves" || n == "flowering_azalea_leaves")
 		return AZALEA_LEAVES;
-	if (n == "flowering_azalea_leaves")
-		return FLOWERING_AZALEA_LEAVES;
 	if (n == "water")
 		return WATER;
+	if (n == "water_cauldron")
+		return WATER_CAULDRON;
 	if (n == "redstone_lamp")
 		return REDSTONE_BLOCK;
 	if (n == "glowstone")
@@ -1454,7 +1486,7 @@ Block resolve_schem_block(const std::string &name)
 		return SMOOTH_STONE_SLAB;
 	if (n == "stone_brick_stairs")
 		return STONE_BRICK_STAIRS;
-	if (n == "andesite_stairs")
+	if (n == "andesite_stairs" || n == "tuff_stairs")
 		return ANDESITE_STAIRS;
 	if (n == "oak_stairs")
 		return OAK_STAIRS;
@@ -1605,7 +1637,7 @@ Block resolve_schem_block(const std::string &name)
 		return SPRUCE_FENCE_GATE;
 	if (n == "powered_rail")
 		return POWERED_RAIL;
-	if (n == "andesite_slab")
+	if (n == "andesite_slab" || n == "tuff_slab")
 		return ANDESITE_SLAB;
 	if (n == "cobbled_deepslate_slab")
 		return COBBLED_DEEPSLATE_SLAB;
