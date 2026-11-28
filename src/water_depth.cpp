@@ -306,6 +306,44 @@ bool is_trunk(const std::optional<std::string> &name)
 		   has_suffix(name, "jungletree");
 }
 
+bool matches_tree_palette(
+		const WorldEditor &editor, int x, int y, int z, const auto &palette)
+{
+	const auto block = editor.get_block_absolute(x, y, z);
+	if (!block || block->id() == AIR.id() || block->id() == CONTENT_IGNORE)
+		return false;
+	return std::any_of(palette.begin(), palette.end(), [&](const Block &candidate) {
+		return candidate.id() != AIR.id() && candidate.id() != CONTENT_IGNORE &&
+			   candidate.id() == block->id();
+	});
+}
+
+bool is_trunk(const WorldEditor &editor, int x, int y, int z)
+{
+	if (is_trunk(editor.block_name_absolute(x, y, z)))
+		return true;
+	static const std::array<Block, 8> trunks{block_definitions::OAK_LOG,
+			block_definitions::BIRCH_LOG, block_definitions::SPRUCE_LOG,
+			block_definitions::DARK_OAK_LOG, block_definitions::JUNGLE_LOG,
+			block_definitions::ACACIA_LOG, block_definitions::MANGROVE_LOG,
+			block_definitions::CHERRY_LOG};
+	return matches_tree_palette(editor, x, y, z, trunks);
+}
+
+bool is_leaves(const WorldEditor &editor, int x, int y, int z)
+{
+	const auto name = editor.block_name_absolute(x, y, z);
+	if (has_suffix(name, "_leaves") || has_suffix(name, "jungleleaves"))
+		return true;
+	static const std::array<Block, 10> leaves{block_definitions::OAK_LEAVES,
+			block_definitions::BIRCH_LEAVES, block_definitions::SPRUCE_LEAVES,
+			block_definitions::DARK_OAK_LEAVES, block_definitions::JUNGLE_LEAVES,
+			block_definitions::ACACIA_LEAVES, block_definitions::MANGROVE_LEAVES,
+			block_definitions::CHERRY_LEAVES, block_definitions::AZALEA_LEAVES,
+			block_definitions::FLOWERING_AZALEA_LEAVES};
+	return matches_tree_palette(editor, x, y, z, leaves);
+}
+
 bool is_tree_part(const std::optional<std::string> &name)
 {
 	return is_trunk(name) || has_suffix(name, "_leaves") ||
@@ -314,28 +352,10 @@ bool is_tree_part(const std::optional<std::string> &name)
 
 bool is_tree_part(const WorldEditor &editor, int x, int y, int z)
 {
-	if (is_tree_part(editor.block_name_absolute(x, y, z)))
+	if (is_trunk(editor, x, y, z) || is_leaves(editor, x, y, z) ||
+			has_suffix(editor.block_name_absolute(x, y, z), "_needles"))
 		return true;
-	// Standalone library editors have no NodeDefManager to provide names. Keep
-	// tree clearing functional there by recognizing the canonical tree palette.
-	const auto block = editor.get_block_absolute(x, y, z);
-	if (!block || block->id() == AIR.id() || block->id() == CONTENT_IGNORE)
-		return false;
-	const std::array<Block, 18> tree_blocks{block_definitions::OAK_LOG,
-			block_definitions::BIRCH_LOG, block_definitions::SPRUCE_LOG,
-			block_definitions::DARK_OAK_LOG, block_definitions::JUNGLE_LOG,
-			block_definitions::ACACIA_LOG, block_definitions::MANGROVE_LOG,
-			block_definitions::CHERRY_LOG, block_definitions::OAK_LEAVES,
-			block_definitions::BIRCH_LEAVES, block_definitions::SPRUCE_LEAVES,
-			block_definitions::DARK_OAK_LEAVES, block_definitions::JUNGLE_LEAVES,
-			block_definitions::ACACIA_LEAVES, block_definitions::MANGROVE_LEAVES,
-			block_definitions::CHERRY_LEAVES, block_definitions::AZALEA_LEAVES,
-			block_definitions::FLOWERING_AZALEA_LEAVES};
-	return std::any_of(
-			tree_blocks.begin(), tree_blocks.end(), [&](const Block &candidate) {
-				return candidate.id() != AIR.id() && candidate.id() != CONTENT_IGNORE &&
-					   candidate.id() == block->id();
-			});
+	return false;
 }
 
 void clear_stranded_vegetation(WorldEditor &editor, int x, int z, int water_y)
@@ -347,10 +367,9 @@ void clear_stranded_vegetation(WorldEditor &editor, int x, int z, int water_y)
 											  : ground_decoration::stacked_plant_parts();
 		editor.set_block_absolute(AIR, x, y, z, &plants, nullptr);
 	}
-	const auto above_name = editor.block_name_absolute(x, water_y + 1, z);
-	if (is_trunk(above_name))
+	if (is_trunk(editor, x, water_y + 1, z))
 		clear_tree_from(editor, x, water_y + 1, z);
-	else if (has_suffix(above_name, "_leaves"))
+	else if (is_leaves(editor, x, water_y + 1, z))
 		editor.set_block_absolute(AIR, x, water_y + 1, z, std::nullopt,
 				std::optional<std::vector<Block>>(std::vector<Block>{}));
 }
@@ -378,8 +397,8 @@ void place_underwater_vegetation(
 					avail);
 			const int plant_top = plant_bottom + used;
 			if (voxelibre::ocean.kelp_enabled) {
-				voxelibre::place_kelp(editor, voxelibre::ocean, x, bed_top, z, used);
-				return;
+				if (voxelibre::place_kelp(editor, voxelibre::ocean, x, bed_top, z, used))
+					return;
 			}
 			for (int y = plant_bottom; y < plant_top; ++y)
 				editor.set_block_absolute(KELP_PLANT, x, y, z, std::nullopt,
@@ -400,9 +419,9 @@ void place_underwater_vegetation(
 		return;
 
 	const int pick = static_cast<int>(land_cover::coord_hash(x + 211, z + 73) % 100);
-	if (pick < 85 && voxelibre::seagrass.enabled) {
-		voxelibre::place_seagrass(editor, voxelibre::seagrass, x, bed_top, z);
-		return;
+	if (pick < 50 && voxelibre::seagrass.enabled) {
+		if (voxelibre::place_seagrass(editor, voxelibre::seagrass, x, bed_top, z))
+			return;
 	}
 	if (pick < 50) {
 		editor.set_block_absolute(SEAGRASS, x, plant_y, z, std::nullopt,
@@ -429,18 +448,16 @@ void place_river_grass(WorldEditor &editor, int x, int z, int water_y, int bed_y
 	if (meadow < .72 || land_cover::coord_hash(x + 17, z + 31) % 10 >= 5)
 		return;
 	const int y = bed_y + 1;
-	if (y < water_y && voxelibre::seagrass.enabled) {
-		voxelibre::place_seagrass(editor, voxelibre::seagrass, x, bed_y, z);
-		return;
-	}
 	if (y + 1 < water_y && land_cover::coord_hash(x + 211, z + 73) % 100 < 35) {
 		editor.set_block_absolute(TALL_SEAGRASS_BOTTOM, x, y, z, std::nullopt,
 				std::optional<std::vector<Block>>({AIR}));
 		editor.set_block_absolute(TALL_SEAGRASS_TOP, x, y + 1, z, std::nullopt,
 				std::optional<std::vector<Block>>({AIR}));
 	} else if (y < water_y) {
-		editor.set_block_absolute(SEAGRASS, x, y, z, std::nullopt,
-				std::optional<std::vector<Block>>({AIR}));
+		if (!voxelibre::seagrass.enabled ||
+				!voxelibre::place_seagrass(editor, voxelibre::seagrass, x, bed_y, z))
+			editor.set_block_absolute(SEAGRASS, x, y, z, std::nullopt,
+					std::optional<std::vector<Block>>({AIR}));
 	}
 }
 

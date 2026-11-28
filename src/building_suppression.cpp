@@ -5,6 +5,8 @@
 #include "element_processing/buildings.h"
 #include "mapillary/geometry.h"
 #include "osm_parser.h"
+#include "overture.h"
+#include "strict_parse.h"
 
 #include <algorithm>
 #include <array>
@@ -12,9 +14,11 @@
 #include <cmath>
 #include <cstdint>
 #include <iterator>
+#include <iomanip>
 #include <limits>
 #include <map>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -916,5 +920,208 @@ PreparedBuildingData prepare_building_data(const std::vector<ProcessedElement> &
 	}
 
 	return out;
+}
+
+void lower_outlines_under_parts(
+		std::vector<ProcessedElement> &elements, const PreparedBuildingData &prepared)
+{
+	constexpr double PODIUM_PART_SHARE = 0.25;
+	constexpr double MINOR_PART_SHARE = 0.05;
+	constexpr double PART_FIT = 1.25;
+	constexpr std::string_view PARTS_TOP_TAG = "arnis:parts_top";
+	if (prepared.part_groups.empty())
+		return;
+
+	std::vector<ProcessedWay *> ordered_ways;
+	std::unordered_set<std::uint64_t> seen_way_ids;
+	std::vector<ProcessedRelation *> building_relations;
+	for (auto &element : elements) {
+		if (element.is_way()) {
+			auto *way = &std::get<ProcessedWay>(static_cast<variant_t &>(element));
+			if (seen_way_ids.insert(way->id).second)
+				ordered_ways.push_back(way);
+		} else if (element.is_relation() &&
+				   tag_is(element.as_relation().tags, "type", "building")) {
+			building_relations.push_back(
+					&std::get<ProcessedRelation>(static_cast<variant_t &>(element)));
+		}
+	}
+	const auto closed = [](const ProcessedWay &way) {
+		const auto &refs = way.source_node_refs;
+		return !refs.empty() ? refs.size() >= 4 && refs.front() == refs.back()
+							 : way.nodes.size() >= 4 &&
+									   way.nodes.front().id == way.nodes.back().id;
+	};
+	struct Outline
+	{
+		ProcessedWay *way;
+		std::vector<GeoPoint> ring;
+		double area;
+	};
+	std::vector<Outline> outlines;
+	std::unordered_map<std::uint64_t, std::vector<std::size_t>> by_group;
+	std::unordered_map<std::uint64_t, std::size_t> by_id;
+	for (auto *way : ordered_ways) {
+		if ((way->id & overture::OVERTURE_ID_HIGH_BIT) != 0 || !closed(*way) ||
+				buildings::is_underground_building(way->tags) ||
+				!way->tags.contains("building") || way->tags.get("building") == "no" ||
+				prepared.outline_suppression.contains({"way", way->id}))
+			continue;
+		auto ring = geo_ring(*way);
+		const auto area = ring_area(ring);
+		if (area <= 0.0)
+			continue;
+		const auto index = outlines.size();
+		outlines.push_back({way, std::move(ring), area});
+		by_group[osm_parser::group_key(way->id)].push_back(index);
+		by_id.emplace(way->id, index);
+	}
+	if (outlines.empty())
+		return;
+	for (const auto *relation : building_relations) {
+		const auto group = osm_parser::group_key(RELATION_SEED_BIT | relation->id);
+		const auto add = [&](std::uint64_t id) {
+			if (const auto found = by_id.find(id); found != by_id.end())
+				by_group[group].push_back(found->second);
+		};
+		if (!relation->source_members.empty()) {
+			for (const auto &member : relation->source_members)
+				if (member.type == "way" &&
+						(normalized_role(member.role) == "outer" ||
+								normalized_role(member.role) == "outline"))
+					add(member.id);
+		} else {
+			for (const auto &member : relation->members)
+				if (member.role == ProcessedMemberRole::Outer && member.way)
+					add(member.way->id);
+		}
+	}
+
+	const auto number = [](const tags_t &tags,
+								std::string_view key) -> std::optional<double> {
+		const auto found = tags.find(std::string(key));
+		if (found == tags.end())
+			return std::nullopt;
+		const auto [first, last] =
+				mapillary::geodesy::trim_rust_whitespace(found->second);
+		if (first == last)
+			return std::nullopt;
+		return strict_parse::f64(
+				std::string_view(found->second).substr(first, last - first));
+	};
+	const auto storey_height = [](const tags_t &tags) {
+		return osm_parser::is_housing_type(tags) ? 3.0 : 4.0;
+	};
+	const auto storeys_to_metres = [](double storeys, double storey) {
+		return storeys * storey + 2.0;
+	};
+	const auto mapped_top = [&](const tags_t &tags,
+									double storey) -> std::optional<double> {
+		auto top = mapillary::geodesy::parse_length_m(tags.get("height"));
+		if (!top)
+			if (const auto levels = number(tags, "building:levels"))
+				top = storeys_to_metres(*levels, storey);
+		if (!top || !std::isfinite(*top) || *top <= 0.0)
+			return std::nullopt;
+		return top;
+	};
+	const auto format_metres = [](double value) {
+		std::ostringstream stream;
+		stream << std::fixed << std::setprecision(1) << value;
+		return stream.str();
+	};
+	struct Part
+	{
+		std::vector<GeoPoint> ring;
+		double area;
+		std::optional<double> top;
+		double base;
+	};
+	std::unordered_map<std::size_t, std::vector<Part>> parts_by_outline;
+	for (auto *way : ordered_ways) {
+		if ((way->id & overture::OVERTURE_ID_HIGH_BIT) != 0 ||
+				!is_building_part(way->tags) || !closed(*way) ||
+				buildings::is_underground_building(way->tags))
+			continue;
+		const auto group = prepared.part_groups.find(way->id);
+		if (group == prepared.part_groups.end())
+			continue;
+		const auto candidates = by_group.find(osm_parser::group_key(group->second));
+		if (candidates == by_group.end() || candidates->second.empty())
+			continue;
+		const auto part_kind = way->tags.get("building:part");
+		if (part_kind == "roof" || part_kind == "canopy")
+			continue;
+		auto ring = geo_ring(*way);
+		const auto area = ring_area(ring);
+		if (area <= 0.0 || ring.empty())
+			continue;
+		double lat = 0.0, lon = 0.0;
+		for (const auto &point : ring) {
+			lat += point.lat;
+			lon += point.lon;
+		}
+		lat /= static_cast<double>(ring.size());
+		lon /= static_cast<double>(ring.size());
+		std::optional<std::size_t> best;
+		for (const auto index : candidates->second) {
+			if (candidates->second.size() != 1 &&
+					!point_in_ring(lat, lon, outlines[index].ring))
+				continue;
+			if (!best || outlines[index].area < outlines[*best].area)
+				best = index;
+		}
+		if (!best)
+			continue;
+		const auto &outline = *outlines[*best].way;
+		const double storey = storey_height(outline.tags);
+		auto base = mapillary::geodesy::parse_length_m(way->tags.get("min_height"));
+		if (!base)
+			if (const auto level = mapillary::geodesy::parse_length_m(
+						way->tags.get("building:min_level"));
+					level && *level > 0.0)
+				base = storeys_to_metres(*level, storey);
+		if (!base || !std::isfinite(*base) || *base <= 0.0)
+			base = 0.0;
+		parts_by_outline[*best].push_back(
+				{std::move(ring), area, mapped_top(way->tags, storey), *base});
+	}
+
+	for (auto &[index, parts] : parts_by_outline) {
+		auto &outline = *outlines[index].way;
+		const double area = outlines[index].area;
+		const double storey = storey_height(outline.tags);
+		const auto own_top = mapped_top(outline.tags, storey);
+		const auto share = [&](const Part &part) { return part.area / area; };
+		const auto on_it = [&](const Part &part) {
+			return part.base > 0.0 && share(part) <= PART_FIT;
+		};
+		std::optional<double> podium;
+		std::vector<std::vector<GeoPoint>> raised;
+		for (const auto &part : parts) {
+			if (!on_it(part))
+				continue;
+			raised.push_back(part.ring);
+			if (share(part) >= PODIUM_PART_SHARE && (!podium || part.base < *podium))
+				podium = part.base;
+		}
+		if (podium && parts_cover({outlines[index].ring}, raised) &&
+				(!own_top || *own_top > *podium)) {
+			for (const auto *key :
+					{"building:levels", "roof:height", "roof:levels", "roof:angle"})
+				outline.tags.erase(key);
+			outline.tags["height"] = format_metres(*podium);
+			outline.tags["roof:shape"] = "flat";
+			outline.tags.erase(std::string(PARTS_TOP_TAG));
+			continue;
+		}
+		std::optional<double> parts_top;
+		for (const auto &part : parts)
+			if (share(part) >= MINOR_PART_SHARE && part.top &&
+					(!parts_top || *part.top > *parts_top))
+				parts_top = part.top;
+		if (!own_top && parts_top)
+			outline.tags[std::string(PARTS_TOP_TAG)] = format_metres(*parts_top);
+	}
 }
 } // namespace arnis

@@ -6,8 +6,7 @@
 #include "element_processing/highways.h"
 #include "element_processing/golf.h"
 #include "element_processing/waterways.h"
-#include "structures/schem_decoder.h"
-#include "assets_root.h"
+#include "structures/structures.h"
 #include "bresenham.h"
 #include "strict_parse.h"
 #include <algorithm>
@@ -789,23 +788,6 @@ std::optional<KeptWater> kept_water(
 	return KeptWater{KeptWaterKind::Channel, width / 2 + 1};
 }
 
-int fountain_reach(std::size_t area_cells)
-{
-	static const auto reaches = [] {
-		std::array<int, 4> result{};
-		const auto root = assets::path("structures");
-		for (int i = 0; i < 4; ++i) {
-			const auto schem = structures::try_load_structure_cached(
-					root / ("fountain" + std::to_string(i + 1) + ".schem"));
-			if (schem)
-				result[i] = schem->max_extent;
-		}
-		return result;
-	}();
-	const int small = std::max({reaches[0], reaches[1], reaches[2]});
-	return area_cells >= 300 ? (reaches[3] > 0 ? reaches[3] : small) : small;
-}
-
 std::vector<std::vector<ProcessedNode>> closed_relation_rings(
 		const ProcessedRelation &relation, ProcessedMemberRole role, const XZBBox &bbox)
 {
@@ -852,14 +834,12 @@ std::optional<CoordinateBitmap> collect_tree_keep_clear(
 			for (int dz = -radius; dz <= radius; ++dz)
 				keep.set(x + dx, z + dz);
 	};
-	const int point_fountain_radius =
-			point_fountain_columns ? 0 : fountain_reach(0) + margin;
 	const auto mark_point_fountain = [&](const tags_t &tags, int x, int z) {
 		if (point_fountain_columns) {
 			for (const auto &[cx, cz] : point_fountain_columns(tags, x, z))
 				mark(cx, cz, margin);
 		} else {
-			mark(x, z, point_fountain_radius);
+			mark(x, z, structures::fountain::node_reach_bound(tags, scale) + margin);
 		}
 	};
 	for (const auto &element : elements) {

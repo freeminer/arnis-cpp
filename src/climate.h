@@ -31,7 +31,7 @@ class ClimateField
 
 public:
 	ClimateField(const GeoFunction &geo, std::pair<int, int> alignment,
-			std::size_t world_width, std::size_t world_height);
+			std::size_t world_width, std::size_t world_height, double lon_per_block);
 	arnis::biome::Climate climate(int x, int z) const;
 	double latitude(int x, int z) const;
 };

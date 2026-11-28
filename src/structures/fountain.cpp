@@ -238,10 +238,14 @@ int node_cap(const tags_t &tags, double scale, std::uint64_t hash)
 	std::optional<double> tagged;
 	for (const char *key : {"diameter", "width"}) {
 		if (const auto it = tags.find(key); it != tags.end()) {
-			tagged = road_width::metres(it->second);
-			if (tagged && *tagged < 200.0)
-				break;
-			tagged.reset();
+			const auto parsed = road_width::metres(it->second);
+			if (!parsed)
+				continue;
+			if (*parsed < 200.0)
+				tagged = *parsed;
+			// Rust picks the first parseable tag, then rejects it if it is over
+			// the limit; it does not fall through to the other tag.
+			break;
 		}
 	}
 	const double metres =
@@ -623,12 +627,36 @@ std::optional<int> node_spread(const tags_t &tags, double scale)
 	const auto amenity = tags.find("amenity");
 	if (amenity == tags.end() || amenity->second != "fountain")
 		return std::nullopt;
+	return node_reach_bound(tags, scale) + 1;
+}
+
+int node_reach_bound(const tags_t &tags, double scale)
+{
 	if (is_splash_pad(tags))
-		return 3;
-	// The largest basin model is 17 blocks wide. Drinking troughs and the smallest
-	// fallback models are narrower; retaining the maximum gives stable tile ownership.
-	(void)scale;
-	return 8 + NUDGE + 1;
+		return 2;
+	const bool drinking = is_drinking(tags);
+	const int cap =
+			drinking ? std::numeric_limits<int>::max()
+					 : std::max(node_cap(tags, scale, 0), node_cap(tags, scale, 1));
+	static const auto reaches = [] {
+		std::vector<std::pair<Kind, int>> loaded;
+		loaded.reserve(SPECS.size());
+		const auto root = assets::path("structures");
+		for (const auto &spec : SPECS) {
+			const auto file = root / (std::string(spec.file) + ".schem");
+			auto schem = spec.kind == Kind::Basin ? load_centered_structure_cached(file)
+												  : load_structure_cached(file);
+			if (schem)
+				loaded.emplace_back(spec.kind, schem->max_extent);
+		}
+		return loaded;
+	}();
+	int reach = 0;
+	for (const auto &[kind, side] : reaches)
+		if ((drinking && kind == Kind::Drinking) ||
+				(!drinking && kind == Kind::Basin && side <= cap))
+			reach = std::max(reach, side);
+	return reach + NUDGE;
 }
 
 std::vector<std::pair<int, int>> with_ring(const std::vector<std::pair<int, int>> &fill,

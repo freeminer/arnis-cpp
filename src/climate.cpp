@@ -342,10 +342,11 @@ arnis::biome::Climate classify_bbox(double min_latitude, double min_longitude,
 }
 
 ClimateField::ClimateField(const GeoFunction &geo, std::pair<int, int> alignment,
-		std::size_t world_width, std::size_t world_height) : geo_(geo)
+		std::size_t world_width, std::size_t world_height, double lon_per_block) :
+		geo_(geo)
 {
-	const double lon_per_block = std::abs(geo_(1.0, 0.0).second - geo_(0.0, 0.0).second);
-	const double step = koppen_cell_degrees() / std::max(lon_per_block, 1e-12) / 64.0;
+	const double step =
+			koppen_cell_degrees() / std::max(std::abs(lon_per_block), 1e-12) / 64.0;
 	// Rust's float-to-int cast saturates: NaN becomes zero and infinities clamp
 	// to the integer limits before the following 4..32 clamp. Avoid undefined
 	// floating-to-integer conversion for very small map scales here.
@@ -427,10 +428,14 @@ ClimateField::ClimateField(const GeoFunction &geo, std::pair<int, int> alignment
 arnis::biome::Climate ClimateField::climate(int x, int z) const
 {
 	const auto index = [&](int value, int origin, std::size_t len) {
-		const int delta = value - origin;
-		const int quotient = delta >= 0 ? delta / cell_ : (delta - cell_ + 1) / cell_;
-		return static_cast<std::size_t>(
-				std::clamp(quotient, 0, static_cast<int>(len) - 1));
+		// Use Euclidean division like Rust's div_euclid. The int64 intermediate
+		// also avoids overflowing while subtracting distant signed world coords.
+		const std::int64_t delta = static_cast<std::int64_t>(value) - origin;
+		std::int64_t quotient = delta / cell_;
+		if (delta % cell_ < 0)
+			--quotient;
+		return static_cast<std::size_t>(std::clamp<std::int64_t>(
+				quotient, 0, static_cast<std::int64_t>(len) - 1));
 	};
 	return climates_[index(z, origin_z_, height_) * width_ + index(x, origin_x_, width_)];
 }

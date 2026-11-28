@@ -12,6 +12,7 @@
 #include "land_cover/osm_land_override.h"
 #include "mapillary/geometry.h"
 #include "net.h"
+#include "strict_parse.h"
 #include "../../http.h"
 
 #if defined(USE_ARROW) && USE_ARROW
@@ -938,6 +939,20 @@ std::size_t OvertureHints::apply(std::vector<ProcessedElement> &elements) const
 		const auto hint = hint_for({element.id(), element.is_relation()}, *tags);
 		if (!hint)
 			continue;
+		// An outline retained beside its building:parts must not grow over
+		// them when Overture supplies a height. Rust's lower_outlines_under_parts
+		// writes this ceiling before source enrichment, then hides_parts applies
+		// the same building wall-height calculation used by the renderer.
+		if (const auto parts = tags->find("arnis:parts_top"); parts != tags->end()) {
+			if (const auto parts_top = strict_parse::f64(parts->second)) {
+				const buildings::HeightHint height_hint{hint->height_m,
+						hint->num_floors ? std::optional<double>(*hint->num_floors)
+										 : std::nullopt};
+				const auto walls = buildings::mapped_walls_m(*tags, height_hint);
+				if (walls && walls->first >= 0.9 * *parts_top)
+					continue;
+			}
+		}
 		if (hint->num_floors)
 			(*tags)["building:levels"] = std::to_string(*hint->num_floors);
 		if (hint->height_m) {

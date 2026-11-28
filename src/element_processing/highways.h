@@ -52,7 +52,9 @@ bool tunnel_renders_at_surface(
 CoordinateBitmap collect_road_surface_coords(
 		const std::vector<ProcessedElement> &elements,
 		const world_editor::WorldEditor &editor, const ::XZBBox &xzbbox, double scale,
-		WaterDetail water_detail);
+		WaterDetail water_detail, const CoordinateBitmap *building_footprints = nullptr,
+		const CoordinateBitmap *wall_footprints = nullptr,
+		const CoordinateBitmap *mapped_paths = nullptr);
 CoordinateBitmap collect_road_surface_coords(
 		const std::vector<ProcessedElement> &elements,
 		const world_editor::WorldEditor &editor, const ::XZBBox &xzbbox, double scale);

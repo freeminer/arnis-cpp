@@ -357,4 +357,31 @@ bool MappedTrunks::under_crown(int x, int z) const
 	}
 	return false;
 }
+
+bool MappedTrunks::trunk_within(
+		int x, int z, int reach, const std::function<bool(int, int)> &stands) const
+{
+	if (trunks_.empty() || !stands)
+		return false;
+	const int cx = div_euclid(x, radius_);
+	const int cz = div_euclid(z, radius_);
+	for (int gx = cx - 1; gx <= cx + 1; ++gx) {
+		const auto begin = std::lower_bound(trunks_.begin(), trunks_.end(),
+				Trunk{gx, cz - 1, std::numeric_limits<int>::min(),
+						std::numeric_limits<int>::min()},
+				[](const Trunk &a, const Trunk &b) {
+					return std::tie(a.cell_x, a.cell_z) < std::tie(b.cell_x, b.cell_z);
+				});
+		for (auto it = begin; it != trunks_.end(); ++it) {
+			if (it->cell_x > gx || it->cell_z > cz + 1)
+				break;
+			if (it->cell_x < gx || it->cell_z < cz - 1)
+				continue;
+			if (std::abs(it->x - x) <= reach && std::abs(it->z - z) <= reach &&
+					stands(it->x, it->z))
+				return true;
+		}
+	}
+	return false;
+}
 }

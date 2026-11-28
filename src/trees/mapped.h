@@ -36,6 +36,8 @@ public:
 			const std::function<std::optional<std::uint8_t>(int, int)> &canopy_height);
 	std::optional<double> typical_height_m() const { return typical_height_m_; }
 	bool under_crown(int x, int z) const;
+	bool trunk_within(
+			int x, int z, int reach, const std::function<bool(int, int)> &stands) const;
 
 private:
 	struct Trunk

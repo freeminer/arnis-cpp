@@ -317,7 +317,8 @@ void drop_furniture_in_water(crate::world_editor::WorldEditor &editor)
 void generate_amenities(crate::world_editor::WorldEditor &editor,
 		const crate::osm_parser::ProcessedElement &element, const crate::args::Args &args,
 		const FloodFillCache &flood_fill_cache, const RoadMaskBitmap &road_mask,
-		const crate::bridges::BridgeSurfaceMap &bridge_surface)
+		const crate::bridges::BridgeSurfaceMap &bridge_surface,
+		const CoordinateBitmap &wall_footprints)
 {
 	// Match Rust parse::<i32>().unwrap_or(0): malformed tags default to zero.
 	const auto &t = element.tags();
@@ -525,13 +526,6 @@ void generate_amenities(crate::world_editor::WorldEditor &editor,
 		return;
 	}
 
-	if (amenity_type == "bbq") {
-		if (first_node)
-			editor.set_block(crate::block_definitions::EARTH_BARBECUE, first_node->x, 1,
-					first_node->z, std::nullopt, std::nullopt);
-		return;
-	}
-
 	if (amenity_type == "shelter") {
 		if (element.is_node()) {
 			street_furniture::generate_shelter_node(editor, element.as_node(), road_mask);
@@ -584,7 +578,8 @@ void generate_amenities(crate::world_editor::WorldEditor &editor,
 	if (amenity_type == "fountain") {
 		if (element.nodes().size() < 3) {
 			if (first_node.has_value())
-				structures::fountain::place(editor, first_node->x, first_node->z, 0);
+				structures::fountain::place_node(editor, element.tags(), first_node->x,
+						first_node->z, args.scale, road_mask, wall_footprints);
 			return;
 		}
 		const auto fill = *flood_fill_cache.get_or_compute_element(element, args.timeout);
@@ -707,8 +702,10 @@ void generate_amenities(crate::world_editor::WorldEditor &editor,
 {
 	FloodFillCache cache;
 	RoadMaskBitmap road_mask;
+	CoordinateBitmap wall_footprints;
 	const crate::bridges::BridgeSurfaceMap bridge_surface;
-	generate_amenities(editor, element, args, cache, road_mask, bridge_surface);
+	generate_amenities(
+			editor, element, args, cache, road_mask, bridge_surface, wall_footprints);
 }
 
 } // namespace amenities

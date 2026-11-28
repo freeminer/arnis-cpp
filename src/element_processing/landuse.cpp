@@ -25,10 +25,13 @@
 #include "../climate.h"
 #include "../land_cover/land_cover.h"
 #include "relation_area.h"
+#include "landuse.h"
+#include "way_segments.h"
 #include "field_texture.h"
 #include "greenhouses.h"
 #include "plantations.h"
 #include "allotments.h"
+#include "cemetery.h"
 #include "natural.h"
 
 #include "../../../arnis_adapter.h"
@@ -38,8 +41,193 @@ namespace arnis
 
 namespace landuse
 {
+bool ground_is_protected(WorldEditor &editor, int x, int z)
+{
+	static const std::vector<Block> protected_blocks{BLACK_CONCRETE, GRAY_CONCRETE_POWDER,
+			CYAN_TERRACOTTA, GRAY_CONCRETE, LIGHT_GRAY_CONCRETE, WHITE_CONCRETE,
+			DIRT_PATH, SMOOTH_STONE, WATER};
+	return editor.surface_is_sealed(x, z) ||
+		   editor.check_for_block(
+				   x, 0, z, std::optional<std::vector<Block>>{protected_blocks});
+}
+
 namespace
 {
+struct GardenEdge
+{
+	double x1, z1, x2, z2;
+};
+using GardenSpan = std::pair<int, int>;
+using GardenRing = std::vector<ProcessedNode>;
+
+std::vector<GardenEdge> garden_edges(const GardenRing &ring)
+{
+	std::vector<GardenEdge> result;
+	if (ring.size() < 2)
+		return result;
+	result.reserve(ring.size());
+	for (std::size_t i = 0; i + 1 < ring.size(); ++i) {
+		const auto &a = ring[i];
+		const auto &b = ring[i + 1];
+		if (a.z != b.z)
+			result.push_back({double(a.x), double(a.z), double(b.x), double(b.z)});
+	}
+	const auto &first = ring.front();
+	const auto &last = ring.back();
+	if (first.z != last.z)
+		result.push_back(
+				{double(last.x), double(last.z), double(first.x), double(first.z)});
+	return result;
+}
+
+std::vector<GardenSpan> garden_scanline(
+		const std::vector<GardenEdge> &edges, int z, int min_x, int max_x)
+{
+	std::vector<double> crossings;
+	for (const auto &edge : edges) {
+		if ((edge.z1 > z) == (edge.z2 > z))
+			continue;
+		const double t = (z - edge.z1) / (edge.z2 - edge.z1);
+		crossings.push_back(edge.x1 + t * (edge.x2 - edge.x1));
+	}
+	std::sort(crossings.begin(), crossings.end());
+	std::vector<GardenSpan> spans;
+	for (std::size_t i = 0; i + 1 < crossings.size(); i += 2) {
+		const double left = std::ceil(crossings[i]);
+		const double right = std::floor(crossings[i + 1]);
+		if (left > max_x || right < min_x)
+			continue;
+		const int x0 = static_cast<int>(std::max(left, double(min_x)));
+		const int x1 = static_cast<int>(std::min(right, double(max_x)));
+		if (x0 <= x1)
+			spans.emplace_back(x0, x1);
+	}
+	return spans;
+}
+
+std::vector<GardenSpan> union_garden_spans(
+		const std::vector<GardenSpan> &a, const std::vector<GardenSpan> &b)
+{
+	std::vector<GardenSpan> all = a;
+	all.insert(all.end(), b.begin(), b.end());
+	std::sort(all.begin(), all.end());
+	std::vector<GardenSpan> result;
+	for (const auto &span : all) {
+		if (result.empty() ||
+				std::int64_t(span.first) > std::int64_t(result.back().second) + 1) {
+			result.push_back(span);
+		} else {
+			result.back().second = std::max(result.back().second, span.second);
+		}
+	}
+	return result;
+}
+
+std::vector<GardenSpan> subtract_garden_spans(
+		const std::vector<GardenSpan> &a, const std::vector<GardenSpan> &b)
+{
+	std::vector<GardenSpan> result;
+	std::size_t bi = 0;
+	for (const auto &[a0, a1] : a) {
+		std::int64_t cursor = a0;
+		while (bi < b.size() && b[bi].second < a0)
+			++bi;
+		for (auto j = bi; j < b.size() && b[j].first <= a1; ++j) {
+			if (b[j].first > cursor)
+				result.emplace_back(
+						static_cast<int>(cursor), std::min(a1, b[j].first - 1));
+			cursor = std::max(cursor, std::int64_t(b[j].second) + 1);
+			if (cursor > a1)
+				break;
+		}
+		if (cursor <= a1)
+			result.emplace_back(static_cast<int>(cursor), a1);
+	}
+	return result;
+}
+
+template <typename Pick, typename SpanSink>
+void garden_area_spans(const std::vector<ProcessedElement> &elements, const XZBBox &bbox,
+		Pick pick, SpanSink sink)
+{
+	const auto is_ring = [](const GardenRing &ring) {
+		return ring.size() >= 4 && ring.front().x == ring.back().x &&
+			   ring.front().z == ring.back().z;
+	};
+	const auto fill = [&](const std::vector<GardenRing> &outers,
+							  const std::vector<GardenRing> &inners) {
+		if (outers.empty())
+			return;
+		std::vector<element_processing::RingGroup> groups =
+				element_processing::hole_groups(outers, inners);
+		for (const auto &[outer_indices, inner_indices] : groups) {
+			std::vector<std::vector<GardenEdge>> outer_edges;
+			std::vector<GardenEdge> inner_edges;
+			int min_z = std::numeric_limits<int>::max();
+			int max_z = std::numeric_limits<int>::min();
+			for (const auto oi : outer_indices) {
+				outer_edges.push_back(garden_edges(outers[oi]));
+				for (const auto &point : outers[oi]) {
+					min_z = std::min(min_z, point.z);
+					max_z = std::max(max_z, point.z);
+				}
+			}
+			for (const auto ii : inner_indices) {
+				auto edges = garden_edges(inners[ii]);
+				inner_edges.insert(inner_edges.end(), edges.begin(), edges.end());
+			}
+			min_z = std::max(min_z, bbox.min_z());
+			max_z = std::min(max_z, bbox.max_z());
+			for (std::int64_t z64 = min_z; z64 <= max_z; ++z64) {
+				const int z = static_cast<int>(z64);
+				std::vector<GardenSpan> outer_spans;
+				for (const auto &edges : outer_edges)
+					outer_spans = union_garden_spans(outer_spans,
+							garden_scanline(edges, z, bbox.min_x(), bbox.max_x()));
+				const auto inner_spans =
+						garden_scanline(inner_edges, z, bbox.min_x(), bbox.max_x());
+				for (const auto &[x0, x1] :
+						subtract_garden_spans(outer_spans, inner_spans))
+					sink(x0, x1, z);
+			}
+		}
+	};
+	for (const auto &element : elements) {
+		if (element.is_way()) {
+			const auto &way = element.as_way();
+			if (pick(way.tags, false) && is_ring(way.nodes))
+				fill({way.nodes}, {});
+		} else if (element.is_relation()) {
+			const auto &relation = element.as_relation();
+			if (!pick(relation.tags, true))
+				continue;
+			std::vector<GardenRing> outers, inners;
+			for (const auto &member : relation.members) {
+				if (!member.way)
+					continue;
+				if (member.role == ProcessedMemberRole::Outer)
+					outers.push_back(member.way->nodes);
+				else if (member.role == ProcessedMemberRole::Inner)
+					inners.push_back(member.way->nodes);
+			}
+			arnis::merge_way_segments(outers);
+			arnis::merge_way_segments(inners);
+			std::erase_if(outers, [&](const auto &ring) { return !is_ring(ring); });
+			std::erase_if(inners, [&](const auto &ring) { return !is_ring(ring); });
+			fill(outers, inners);
+		}
+	}
+}
+
+bool keeps_no_gardens(const tags_t &tags)
+{
+	const auto landuse = tags.get("landuse");
+	const auto amenity = tags.get("amenity");
+	return landuse == "commercial" || landuse == "retail" || landuse == "education" ||
+		   amenity == "school" || amenity == "college" || amenity == "university" ||
+		   amenity == "hospital" || amenity == "clinic" || amenity == "townhall";
+}
+
 std::optional<Block> military_ground(
 		const WorldEditor &editor, biome::Climate climate_value, int x, int z, bool rough)
 {
@@ -95,6 +283,42 @@ void plant_field_plot(
 }
 } // namespace
 
+void garden_areas(const std::vector<ProcessedElement> &elements, const XZBBox &bbox,
+		CoarseMask &grounds, CoarseMask &residential)
+{
+	garden_area_spans(
+			elements, bbox,
+			[](const tags_t &tags, bool) { return keeps_no_gardens(tags); },
+			[&](int x0, int x1, int z) { grounds.set_span(x0, x1, z); });
+	garden_area_spans(
+			elements, bbox,
+			[](const tags_t &tags, bool) { return tags.get("landuse") == "residential"; },
+			[&](int x0, int x1, int z) { residential.set_span(x0, x1, z); });
+}
+
+void mark_paved_areas(const std::vector<ProcessedElement> &elements, const XZBBox &bbox,
+		CoordinateBitmap &streets)
+{
+	garden_area_spans(
+			elements, bbox,
+			[](const tags_t &tags, bool relation) {
+				const auto amenity = tags.get("amenity");
+				const auto parking = tags.get("parking");
+				const bool surface_parking =
+						amenity == "parking" && !tags.contains("building") &&
+						parking != "multi-storey" && parking != "underground" &&
+						parking != "rooftop";
+				return tags.contains("area:highway") || tags.get("place") == "square" ||
+					   amenity == "marketplace" || (relation && surface_parking) ||
+					   (tags.contains("highway") &&
+							   (relation || tags.get("area") == "yes"));
+			},
+			[&](int x0, int x1, int z) {
+				for (std::int64_t x = x0; x <= x1; ++x)
+					streets.set(static_cast<int>(x), z);
+			});
+}
+
 static void generate_landuse_area(WorldEditor &editor, ProcessedWay const &element,
 		Args const &args, FloodFillCache const &flood_fill_cache,
 		BuildingFootprintBitmap const &building_footprints,
@@ -130,6 +354,11 @@ static void generate_landuse_area(WorldEditor &editor, ProcessedWay const &eleme
 				editor, element, *fill, road_mask, building_footprints, holes);
 		return;
 	}
+	if (landuse_tag == "cemetery") {
+		cemetery::cemetery_area(editor, element, args, flood_fill_cache,
+				building_footprints, road_mask, bridge_surface, holes);
+		return;
+	}
 
 	Block block_type = GRASS_BLOCK;
 	if (landuse_tag == "greenfield" || landuse_tag == "meadow" ||
@@ -140,16 +369,12 @@ static void generate_landuse_area(WorldEditor &editor, ProcessedWay const &eleme
 		block_type = DIRT;
 	} else if (landuse_tag == "farmland") {
 		block_type = FARMLAND;
-	} else if (landuse_tag == "cemetery") {
-		block_type = PODZOL;
 	} else if (landuse_tag == "construction") {
 		block_type = COARSE_DIRT;
 	} else if (landuse_tag == "traffic_island") {
 		block_type = STONE_BLOCK_SLAB;
 	} else if (landuse_tag == "residential" || landuse_tag == "commercial") {
 		return;
-	} else if (landuse_tag == "education" || landuse_tag == "religious") {
-		block_type = POLISHED_ANDESITE;
 	} else if (landuse_tag == "industrial") {
 		block_type = STONE;
 	} else if (landuse_tag == "military") {
@@ -229,20 +454,6 @@ static void generate_landuse_area(WorldEditor &editor, ProcessedWay const &eleme
 		trees_ok_to_generate.push_back(TreeType::Bush);
 		trees_ok_to_generate.push_back(TreeType::AzaleaBush);
 	}
-	// Rust uses a shared slice for this palette. Keep the equivalent C++ list
-	// outside the cell loop; constructing a vector for every landuse cell caused
-	// needless allocation churn on large forests and fields.
-	const std::optional<std::vector<Block>> protected_blocks(std::vector<Block>{
-			BLACK_CONCRETE,
-			GRAY_CONCRETE_POWDER,
-			CYAN_TERRACOTTA,
-			GRAY_CONCRETE,
-			LIGHT_GRAY_CONCRETE,
-			WHITE_CONCRETE,
-			DIRT_PATH,
-			SMOOTH_STONE,
-			WATER,
-	});
 	const bool per_cell_woods = natural::woods_by_cell(args);
 	const bool wild_land = landuse_tag == "forest" || landuse_tag == "meadow";
 	const bool mown_land =
@@ -313,8 +524,7 @@ static void generate_landuse_area(WorldEditor &editor, ProcessedWay const &eleme
 
 		// The persistent surface mask covers tracks and paved areas whose material
 		// is not distinguishable through the legacy block palette alone.
-		const bool is_protected = editor.surface_is_sealed(x, z) ||
-								  editor.check_for_block(x, 0, z, protected_blocks);
+		const bool is_protected = ground_is_protected(editor, x, z);
 
 		if (landuse_tag == "traffic_island") {
 			editor.set_block(actual_block, x, 1, z, std::optional<std::vector<Block>>(),
@@ -351,38 +561,7 @@ static void generate_landuse_area(WorldEditor &editor, ProcessedWay const &eleme
 			continue;
 		const bool roots = natural::piece_plants_at(args, x, z);
 
-		if (landuse_tag == "cemetery") {
-			if ((x % 3 == 0) && (z % 3 == 0)) {
-				int random_choice = static_cast<int>(rng.uniform(100));
-				// The first 15 values are intentionally empty; tombstones are
-				// placed by the separate tombstone pass below, not by this flora roll.
-				if (random_choice >= 15 && random_choice < 30) {
-					if (editor.check_for_block(x, 0, z,
-								std::optional<std::vector<Block>>{
-										std::vector<Block>{PODZOL}})) {
-						editor.set_block(RED_FLOWER, x, 1, z,
-								std::optional<std::vector<Block>>(),
-								std::optional<std::vector<Block>>());
-					}
-				} else if (roots && random_choice >= 30 && random_choice < 33 &&
-						   editor.land_cover_backs_trees(x, z)) {
-					Tree::create(editor, Coord{x, 1, z}, &building_footprints,
-							&bridge_surface);
-				} else if (!is_protected && random_choice >= 33 && random_choice < 35) {
-					bush::place(editor, x, z, bush::Kind::Garden);
-				} else if (!is_protected && random_choice >= 35 && random_choice < 37) {
-					editor.set_block(FERN, x, 1, z, std::optional<std::vector<Block>>(),
-							std::optional<std::vector<Block>>());
-				} else if (!is_protected && random_choice >= 37 && random_choice < 41) {
-					editor.set_block(LARGE_FERN_LOWER, x, 1, z,
-							std::optional<std::vector<Block>>(),
-							std::optional<std::vector<Block>>());
-					editor.set_block(LARGE_FERN_UPPER, x, 2, z,
-							std::optional<std::vector<Block>>(),
-							std::optional<std::vector<Block>>());
-				}
-			}
-		} else if (landuse_tag == "forest") {
+		if (landuse_tag == "forest") {
 			const bool litter = editor.check_for_block(
 					x, 0, z, ground_generation::forest_litter_blocks());
 			if (editor.check_for_block(x, 0, z,
@@ -600,28 +779,6 @@ static void generate_landuse_area(WorldEditor &editor, ProcessedWay const &eleme
 							std::optional<std::vector<Block>>{std::vector<Block>{STONE}},
 							std::optional<std::vector<Block>>());
 				}
-			}
-		}
-		if (landuse_tag == "cemetery")
-			structures::tombstone::maybe_place(editor, x, z, road_mask);
-	}
-
-	// Generate a stone brick wall fence around cemeteries
-	if (landuse_tag == "cemetery") {
-		// Generate cemetery fence
-		for (std::size_t i = 1; i < element.nodes.size(); ++i) {
-			const auto &prev = element.nodes[i - 1];
-			const auto &cur = element.nodes[i];
-
-			std::vector<std::tuple<int, int, int>> points =
-					bresenham_line(prev.x, 0, prev.z, cur.x, 0, cur.z);
-			for (const auto &[bx, _, bz] : points) {
-				editor.set_block(STONE_BRICK_WALL, bx, 1, bz,
-						std::optional<std::vector<Block>>(),
-						std::optional<std::vector<Block>>());
-				editor.set_block(STONE_BRICK_SLAB, bx, 2, bz,
-						std::optional<std::vector<Block>>(),
-						std::optional<std::vector<Block>>());
 			}
 		}
 	}

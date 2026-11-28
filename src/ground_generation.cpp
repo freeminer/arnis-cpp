@@ -511,15 +511,8 @@ std::pair<Block, Block> natural_surface_palette(WorldEditor &editor, int x, int 
 	if (cover == land_cover::LC_CROPLAND)
 		return {FARMLAND, DIRT};
 	if (cover == land_cover::LC_BUILT_UP) {
-		if (surface_patches) {
-			if (ground_noise(x, z, 5, SALT_PAVING_WEAR) >= .28)
-				return {STONE_BRICKS, STONE};
-			const double kind = ground_noise(x, z, 12, SALT_PAVING_KIND);
-			const Block top = kind < .54   ? CRACKED_STONE_BRICKS
-							  : kind < .71 ? STONE
-										   : COBBLESTONE;
-			return {top, STONE};
-		}
+		if (surface_patches)
+			return built_up_patch(x, z);
 		const auto h = land_cover::coord_hash(x, z) % 100;
 		return {h < 72	 ? STONE_BRICKS
 				: h < 87 ? CRACKED_STONE_BRICKS
@@ -565,8 +558,8 @@ std::pair<Block, Block> garden_surface(
 													: std::pair{GRASS_BLOCK, DIRT};
 }
 
-std::pair<bool, bool> canopy_verdict(WorldEditor &editor, int x, int z, int origin_x,
-		int origin_z, int spacing, bool schematic_trees, double scale)
+std::pair<bool, bool> canopy_verdict_impl(const WorldEditor &editor, int x, int z,
+		int origin_x, int origin_z, int spacing, bool schematic_trees, double scale)
 {
 	const auto [cell_x, cell_z] = trees::slot_cell(x, z, spacing);
 	if (!editor.ground)
@@ -783,7 +776,7 @@ void clear_road_vegetation(WorldEditor &editor, int x, int y, int z)
 {
 	static const std::vector<Block> stray_surface{BLACK_CONCRETE, GRAY_CONCRETE_POWDER,
 			CYAN_TERRACOTTA, GRAY_CONCRETE, LIGHT_GRAY_CONCRETE, WHITE_CONCRETE,
-			YELLOW_CONCRETE, DIRT_PATH, WATER};
+			YELLOW_CONCRETE, DIRT_PATH, POLISHED_ANDESITE, SMOOTH_STONE, WATER};
 	const auto &loose_plants = ground_decoration::loose_plant_blocks();
 	const auto &wood = ground_decoration::wood_blocks();
 	const auto &stacked = ground_decoration::stacked_plant_parts();
@@ -808,6 +801,13 @@ void clear_road_vegetation(WorldEditor &editor, int x, int y, int z)
 double value_noise_01(int x, int z, int scale)
 {
 	return value_noise_01_impl(x, z, scale);
+}
+
+std::pair<bool, bool> canopy_verdict(const WorldEditor &editor, int x, int z,
+		int origin_x, int origin_z, int spacing, bool schematic_trees, double scale)
+{
+	return canopy_verdict_impl(
+			editor, x, z, origin_x, origin_z, spacing, schematic_trees, scale);
 }
 
 namespace
@@ -873,6 +873,17 @@ double ground_noise(int x, int z, int scale, std::uint32_t salt)
 	if (s <= a)
 		return (s - b * .5) / a;
 	return 1.0 - (1.0 - s) * (1.0 - s) * k;
+}
+
+std::pair<Block, Block> built_up_patch(int x, int z)
+{
+	if (ground_noise(x, z, 5, SALT_PAVING_WEAR) >= .28)
+		return {STONE_BRICKS, STONE};
+	const double kind = ground_noise(x, z, 12, SALT_PAVING_KIND);
+	const Block top = kind < .54   ? CRACKED_STONE_BRICKS
+					  : kind < .71 ? STONE
+								   : COBBLESTONE;
+	return {top, STONE};
 }
 
 const std::vector<Block> &forest_litter_blocks()
@@ -986,8 +997,7 @@ void generate_ground_region(WorldEditor &editor, const Args &args, const XZBBox 
 		for (int chunk_z = chunk_index(min_z); chunk_z <= chunk_index(max_z); ++chunk_z) {
 			const int chunk_min_z = std::max(min_z, chunk_z * 16);
 			const int chunk_max_z = std::min(max_z, chunk_z * 16 + 15);
-			const auto gardens = garden_columns(
-					editor, building_footprints, chunk_x, chunk_z, args.scale);
+			std::optional<std::array<bool, 256>> gardens;
 			if (shaped &&
 					!xzbbox.touches(chunk_min_x, chunk_min_z, chunk_max_x, chunk_max_z)) {
 				for (int x = chunk_min_x; x <= chunk_max_x; ++x)
@@ -1306,8 +1316,16 @@ void generate_ground_region(WorldEditor &editor, const Args &args, const XZBBox 
 							// Rust gardens only replace ordinary built-up ground: surveyed,
 							// steep, icy and climate-authored palettes keep their precedence.
 							const bool garden_here =
-									gardens[(z - chunk_origin(chunk_z)) * CHUNK_SIZE +
-											(x - chunk_origin(chunk_x))];
+									has_cover && cover_here == land_cover::LC_BUILT_UP &&
+									[&] {
+										if (!gardens)
+											gardens = garden_columns(editor,
+													building_footprints, chunk_x, chunk_z,
+													args.scale);
+										return (*gardens)[(z - chunk_origin(chunk_z)) *
+																  CHUNK_SIZE +
+														  (x - chunk_origin(chunk_x))];
+									}();
 							if (has_cover && cover_here == land_cover::LC_BUILT_UP &&
 									!planetary && !talus_block && slope <= slope_t27 &&
 									!glacier && !climate_palette && garden_here) {

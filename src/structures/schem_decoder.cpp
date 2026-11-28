@@ -530,20 +530,57 @@ void skip_payload(Reader &r, std::uint8_t type)
 	}
 }
 
-std::vector<std::uint8_t> ungzip(const std::vector<std::uint8_t> &in)
+std::vector<std::uint8_t> ungzip(
+		const std::vector<std::uint8_t> &in, std::size_t max_uncompressed_bytes = 0)
 {
-	std::vector<std::uint8_t> out(in.size() * 8 + 1024);
+	constexpr std::size_t initial_slack = 1024;
+	std::size_t initial_size = initial_slack;
+	if (in.size() <= (std::numeric_limits<std::size_t>::max() - initial_slack) / 8)
+		initial_size = std::max(initial_size, in.size() * 8 + initial_slack);
+	else
+		initial_size = std::numeric_limits<std::size_t>::max();
+	const std::size_t growth_limit =
+			max_uncompressed_bytes == 0
+					? 0
+					: (max_uncompressed_bytes == std::numeric_limits<std::size_t>::max()
+									  ? max_uncompressed_bytes
+									  : max_uncompressed_bytes + 1);
+	if (max_uncompressed_bytes > 0)
+		initial_size = std::min(initial_size, growth_limit);
+	std::vector<std::uint8_t> out(initial_size);
 	z_stream z{};
 	if (inflateInit2(&z, 15 + 16) != Z_OK)
 		throw std::runtime_error("gzip init failed");
 	z.next_in = const_cast<Bytef *>(in.data());
 	z.avail_in = static_cast<uInt>(in.size());
 	for (;;) {
-		if (z.total_out == out.size())
-			out.resize(out.size() * 2);
+		if (z.total_out == out.size()) {
+			if (max_uncompressed_bytes > 0 && z.total_out > max_uncompressed_bytes) {
+				inflateEnd(&z);
+				throw std::runtime_error(
+						"schem unpacks beyond the configured byte limit");
+			}
+			const auto next_size =
+					out.size() > std::numeric_limits<std::size_t>::max() / 2
+							? std::numeric_limits<std::size_t>::max()
+							: out.size() * 2;
+			const auto bounded_size = max_uncompressed_bytes > 0
+											  ? std::min(next_size, growth_limit)
+											  : next_size;
+			if (bounded_size <= out.size()) {
+				inflateEnd(&z);
+				throw std::runtime_error(
+						"schem unpacks beyond the configured byte limit");
+			}
+			out.resize(bounded_size);
+		}
 		z.next_out = out.data() + z.total_out;
 		z.avail_out = static_cast<uInt>(out.size() - z.total_out);
 		int rc = inflate(&z, Z_NO_FLUSH);
+		if (max_uncompressed_bytes > 0 && z.total_out > max_uncompressed_bytes) {
+			inflateEnd(&z);
+			throw std::runtime_error("schem unpacks beyond the configured byte limit");
+		}
 		if (rc == Z_STREAM_END) {
 			out.resize(z.total_out);
 			inflateEnd(&z);
@@ -892,7 +929,7 @@ SchemDocument decode_sponge_schem(
 SchemDocument decode_sponge_schem(
 		const std::vector<std::uint8_t> &gzip_data, const SchemDecodeOptions &options)
 {
-	Reader r{ungzip(gzip_data)};
+	Reader r{ungzip(gzip_data, options.max_uncompressed_bytes)};
 	SchemDocument doc;
 	std::unordered_map<int, std::string> palette;
 	// Retain ranges into the decompressed NBT buffer and decode palette indices
@@ -912,6 +949,9 @@ SchemDocument decode_sponge_schem(
 			(doc.width > options.max_dimension || doc.height > options.max_dimension ||
 					doc.length > options.max_dimension))
 		throw std::runtime_error("schem dimensions exceed the voxel coordinate range");
+	if ((options.max_side && std::max(doc.width, doc.length) > *options.max_side) ||
+			(options.max_height && doc.height > *options.max_height))
+		throw std::runtime_error("schem dimensions exceed the configured model bounds");
 	if (bool(options.palette_mapper) != bool(options.indexed_voxel_sink))
 		throw std::invalid_argument(
 				"schem indexed decoding needs both palette and voxel callbacks");

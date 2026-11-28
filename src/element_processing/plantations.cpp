@@ -3,6 +3,7 @@
 #include "area_layout.h"
 #include "block_definitions.h"
 #include "connected_blocks.h"
+#include "landuse.h"
 #include "world_editor.h"
 #include "../ground_generation.h"
 #include "../land_cover/land_cover.h"
@@ -24,15 +25,6 @@ int euclid_mod(int value, int divisor)
 {
 	const int r = value % divisor;
 	return r < 0 ? r + divisor : r;
-}
-
-bool protected_ground(WorldEditor &editor, int x, int z)
-{
-	static const std::vector<Block> protected_blocks{STONE, COBBLESTONE, STONE_BRICKS,
-			BRICK, SANDSTONE, OAK_PLANKS, SPONGE, WATER};
-	return editor.surface_is_sealed(x, z) ||
-		   editor.check_for_block(
-				   x, 0, z, std::optional<std::vector<Block>>{protected_blocks});
 }
 
 bool near_road(const RoadMaskBitmap &roads, int x, int z)
@@ -196,7 +188,7 @@ void vineyard_area(WorldEditor &editor, const ProcessedWay &way,
 	};
 	for (const auto &[x, z] : fill) {
 		if (in_hole(holes, x, z) || !editor.in_bounds(x, z) ||
-				protected_ground(editor, x, z))
+				landuse::ground_is_protected(editor, x, z))
 			continue;
 		const bool row = euclid_mod((along_x ? z : x) + phase, VINE_PITCH) == 0;
 		const double n = ground_generation::value_noise_01(x + 59, z - 13, 5);
@@ -243,7 +235,7 @@ void orchard_area(WorldEditor &editor, const ProcessedWay &way,
 	const double reach = std::ceil(style.tree.radius) + std::ceil(style.jitter) + 1;
 	for (const auto &[x, z] : fill) {
 		if (in_hole(holes, x, z) || !editor.in_bounds(x, z) ||
-				protected_ground(editor, x, z))
+				landuse::ground_is_protected(editor, x, z))
 			continue;
 		const auto [a, c] = frame->local(x, z);
 		const double r = std::floor(c / style.across);

@@ -117,6 +117,21 @@ std::pair<int, int> channel_reach(int width)
 	return {(width - 1) / 2, width / 2};
 }
 
+std::vector<std::pair<int, int>> channel_cells_at(
+		int x, int z, std::optional<std::pair<int, int>> previous, int width)
+{
+	const auto [before, after] = channel_reach(width);
+	const auto normalized_width = static_cast<std::size_t>(std::max(1, width));
+	std::vector<std::pair<int, int>> cells;
+	cells.reserve(normalized_width * normalized_width + 1);
+	if (width <= 1 && previous && previous->first != x && previous->second != z)
+		cells.emplace_back(previous->first, z);
+	for (int cx = x - before; cx <= x + after; ++cx)
+		for (int cz = z - before; cz <= z + after; ++cz)
+			cells.emplace_back(cx, cz);
+	return cells;
+}
+
 void channel_walk(const std::vector<ProcessedNode> &nodes, int width,
 		const CoordinateBitmap *roads_at_grade, const XZBBox &area,
 		const std::function<void(const ChannelCentre &, int, int)> &cell)
@@ -144,11 +159,8 @@ void channel_walk(const std::vector<ProcessedNode> &nodes, int width,
 				continue;
 			}
 			const ChannelCentre centre{x, z, segment, step, steps};
-			if (width <= 1 && previous && previous->first != x && previous->second != z)
-				cell(centre, previous->first, z);
-			for (int cx = x - before; cx <= x + after; ++cx)
-				for (int cz = z - before; cz <= z + after; ++cz)
-					cell(centre, cx, cz);
+			for (const auto &[cx, cz] : channel_cells_at(x, z, previous, width))
+				cell(centre, cx, cz);
 			previous = std::pair{x, z};
 		}
 	}

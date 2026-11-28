@@ -44,6 +44,8 @@ inline int capped_waterway_width(
 	return capped_waterway_width(waterway_type, tags, 1.0, cap);
 }
 std::pair<int, int> channel_reach(int width);
+std::vector<std::pair<int, int>> channel_cells_at(
+		int x, int z, std::optional<std::pair<int, int>> previous, int width);
 void channel_walk(const std::vector<ProcessedNode> &nodes, int width,
 		const CoordinateBitmap *roads_at_grade, const XZBBox &area,
 		const std::function<void(const ChannelCentre &, int, int)> &cell);

@@ -96,6 +96,9 @@ namespace fountain
 // nudge. Used by tile assignment so every tile touched by a sunk basin gets
 // the fountain pass after that tile's terrain pass.
 std::optional<int> node_spread(const tags_t &tags, double scale);
+// Furthest footprint cell from the anchor, without the anchor nudge. Used by
+// conservative water masks when the exact room-dependent model cannot be picked.
+int node_reach_bound(const tags_t &tags, double scale);
 void place_node(WorldEditor &, const tags_t &, int x, int z, double scale,
 		const CoordinateBitmap &roads, const CoordinateBitmap &wall_footprints);
 void place_area(

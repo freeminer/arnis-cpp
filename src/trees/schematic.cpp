@@ -17,6 +17,7 @@
 #include <set>
 #include <unordered_map>
 #include <deque>
+#include <exception>
 namespace arnis::trees
 {
 namespace
@@ -267,11 +268,22 @@ Schematic load_schem(const std::filesystem::path &file)
 }
 Schematic load_schem(const std::vector<std::uint8_t> &gzip_bytes)
 {
+	const int max_dimension = std::numeric_limits<std::int16_t>::max();
+	return load_schem_within(gzip_bytes, max_dimension, max_dimension);
+}
+
+Schematic load_schem_within(
+		const std::vector<std::uint8_t> &gzip_bytes, int max_side, int max_height)
+{
 	Schematic schematic;
 	bool unsupported_coordinate = false;
 	structures::SchemDecodeOptions options;
 	options.include_entities = false;
 	options.block_mapper = map_block;
+	options.max_dimension = std::numeric_limits<std::int16_t>::max();
+	options.max_side = max_side;
+	options.max_height = max_height;
+	options.max_uncompressed_bytes = 32u << 20;
 	options.voxel_sink = [&schematic, &unsupported_coordinate](
 								 int x, int y, int z, Block block) {
 		constexpr int coordinate_max = std::numeric_limits<std::int16_t>::max();
@@ -283,7 +295,13 @@ Schematic load_schem(const std::vector<std::uint8_t> &gzip_bytes)
 		schematic.voxels.push_back({static_cast<std::int16_t>(x),
 				static_cast<std::int16_t>(y), static_cast<std::int16_t>(z), block});
 	};
-	const auto document = structures::decode_sponge_schem(gzip_bytes, options);
+	structures::SchemDocument document;
+	try {
+		document = structures::decode_sponge_schem(gzip_bytes, options);
+	} catch (const std::exception &) {
+		// Rust returns Err and pack discovery drops an invalid model with .ok().
+		return {};
+	}
 	constexpr int dimension_max = std::numeric_limits<std::int16_t>::max();
 	if (unsupported_coordinate || document.width <= 0 || document.height <= 0 ||
 			document.length <= 0 || document.width > dimension_max ||
@@ -405,6 +423,24 @@ bool low_wood_clear(const world_editor::WorldEditor &editor, const Schematic &sc
 	}
 	return true;
 }
+
+bool covers_any(const Schematic &schem, unsigned rotation, int anchor_x, int anchor_z,
+		const CoordinateBitmap &kept)
+{
+	const bool quarter = (rotation & 1u) != 0;
+	const int fw = quarter ? schem.length : schem.width;
+	const int fl = quarter ? schem.width : schem.length;
+	const int x0 = anchor_x - (fw - 1) / 2;
+	const int z0 = anchor_z - (fl - 1) / 2;
+	if (!kept.any_in(x0, z0, x0 + fw - 1, z0 + fl - 1))
+		return false;
+	return std::any_of(schem.voxels.begin(), schem.voxels.end(), [&](const auto &voxel) {
+		const auto [rx, rz] =
+				rotate_xz(voxel.x, voxel.z, schem.width, schem.length, rotation);
+		return kept.contains(x0 + rx, z0 + rz);
+	});
+}
+
 std::pair<int, int> slot_cell(int x, int z, int spacing)
 {
 	const int s = std::max(1, spacing);

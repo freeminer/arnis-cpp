@@ -46,6 +46,8 @@ bool has_leaves(const Schematic &schem);
 // Sponge schematic bytes (for example, asset providers that do not expose
 // filesystem paths).
 Schematic load_schem(const std::vector<std::uint8_t> &gzip_bytes);
+Schematic load_schem_within(
+		const std::vector<std::uint8_t> &gzip_bytes, int max_side, int max_height);
 Schematic load_schem(const std::filesystem::path &file);
 // Weak asset cache: selectors share immutable voxels; no cache owns them forever.
 std::shared_ptr<const Schematic> load_schem_shared(const std::filesystem::path &file);
@@ -54,6 +56,9 @@ bool low_wood_clear(const world_editor::WorldEditor &, const Schematic &,
 		unsigned rotation, int anchor_x, int anchor_z,
 		const std::function<bool(int, int)> &keep_off,
 		const std::function<int()> &base_y);
+// True when any non-air voxel in the rotated tree occupies a kept-clear column.
+bool covers_any(const Schematic &, unsigned rotation, int anchor_x, int anchor_z,
+		const CoordinateBitmap &kept);
 // One deterministic trunk position per lattice cell; shared by regional and
 // canopy-driven placement so streamed tiles cannot disagree at their seam.
 std::pair<int, int> slot_cell(int x, int z, int spacing);

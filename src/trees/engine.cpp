@@ -259,6 +259,62 @@ bool place_selected_mapped_region_tree(world_editor::WorldEditor &editor,
 		}
 		return std::nullopt;
 	};
+	std::optional<MappedSelection> candidates;
+	// Rust first tries to keep a mapped tree's crown off mapped water, using
+	// same-species/genus/type alternatives before accepting the exact-location pick.
+	// Only resolve the larger candidate set when the selected crown intersects the
+	// mask; this preserves the inexpensive common path for dry locations.
+	if (editor.tree_keep_clear) {
+		const auto *schem = selector.schematic(selected->schematic_index);
+		if (schem &&
+				covers_any(*schem, selected->rotation, x, z, *editor.tree_keep_clear)) {
+			candidates = selector.pick_mapped_candidates(
+					x, z, request.habitat, elevation_y, mapped_request);
+			if (candidates) {
+				const int reach =
+						std::max(3, static_cast<int>(std::lround(8.0 * editor.scale())));
+				std::vector<std::pair<int, int>> offsets;
+				for (int dx = -reach; dx <= reach; ++dx)
+					for (int dz = -reach; dz <= reach; ++dz)
+						if ((dx || dz) && dx * dx + dz * dz <= reach * reach)
+							offsets.emplace_back(dx, dz);
+				std::sort(offsets.begin(), offsets.end(),
+						[&](const auto &a, const auto &b) {
+							return std::tuple{a.first * a.first + a.second * a.second,
+										   editor.surface_is_sealed(
+												   x + a.first, z + a.second),
+										   a.first, a.second} <
+								   std::tuple{b.first * b.first + b.second * b.second,
+										   editor.surface_is_sealed(
+												   x + b.first, z + b.second),
+										   b.first, b.second};
+						});
+				auto find_dry_at = [&](int ax, int az) -> std::optional<SlotSelection> {
+					if (!editor.owns(ax, az) || editor.on_carriageway(ax, az) ||
+							blocked(ax, az, true))
+						return std::nullopt;
+					for (const auto index : candidates->own_models) {
+						const auto *candidate = selector.schematic(index);
+						if (!candidate)
+							continue;
+						if (const auto rotation =
+										fits_at(ax, az, index, selected->rotation);
+								rotation && !covers_any(*candidate, *rotation, ax, az,
+													*editor.tree_keep_clear))
+							return SlotSelection{ax, az, index, *rotation};
+					}
+					return std::nullopt;
+				};
+				if (auto dry = find_dry_at(x, z))
+					return place_selected_schematic(
+							editor, selector, y_offset, *dry, building_footprints, true);
+				for (const auto &[dx, dz] : offsets)
+					if (auto dry = find_dry_at(x + dx, z + dz))
+						return place_selected_schematic(editor, selector, y_offset, *dry,
+								building_footprints, true);
+			}
+		}
+	}
 	if (const auto rotation =
 					fits_at(x, z, selected->schematic_index, selected->rotation)) {
 		selected->rotation = *rotation;
@@ -268,8 +324,9 @@ bool place_selected_mapped_region_tree(world_editor::WorldEditor &editor,
 	// Rust only resolves the complete same-species and community fallback lists after
 	// the mapped model fails at its exact location. Avoid allocating/scanning those
 	// pools on the common path where the requested tree already fits.
-	auto candidates = selector.pick_mapped_candidates(
-			x, z, request.habitat, elevation_y, mapped_request);
+	if (!candidates)
+		candidates = selector.pick_mapped_candidates(
+				x, z, request.habitat, elevation_y, mapped_request);
 	if (!candidates)
 		return false;
 	std::optional<std::vector<std::pair<int, int>>> offsets;

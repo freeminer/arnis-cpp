@@ -81,6 +81,7 @@
 #include "element_processing/barriers.h"
 #include "element_processing/way_segments.h"
 #include "element_processing/highways.h"
+#include "element_processing/landuse.h"
 #include "element_processing/surfaces.h"
 #include "element_processing/highway_tunnels.h"
 #include "element_processing/road_markings.h"
@@ -1984,7 +1985,9 @@ void generate_highways_internal(WorldEditor &editor, const ProcessedElement &ele
 		const bridges::BridgeSurfaceMap &bridge_surface,
 		const TunnelPortalMap &tunnel_portals,
 		const road_markings::RoadMarkingIndex &markings,
-		const CoordinateBitmap *tunnel_footprint);
+		const CoordinateBitmap *tunnel_footprint,
+		const CoordinateBitmap *building_footprints = nullptr,
+		const CoordinateBitmap *wall_footprints = nullptr);
 
 void generate_highways(WorldEditor &editor, const ProcessedElement &element,
 		const Args &args, const std::vector<ProcessedElement> &all_elements,
@@ -2010,7 +2013,9 @@ void generate_siding(WorldEditor &editor, const ProcessedWay &way,
 		const bridges::BridgeSurfaceMap &bridge_surface);
 CoordinateBitmap collect_road_surface_coords(
 		const std::vector<ProcessedElement> &elements, const WorldEditor &editor,
-		const ::XZBBox &xzbbox, double scale, WaterDetail water_detail);
+		const ::XZBBox &xzbbox, double scale, WaterDetail water_detail,
+		const CoordinateBitmap *building_footprints,
+		const CoordinateBitmap *wall_footprints, const CoordinateBitmap *mapped_paths);
 CoordinateBitmap collect_carriageway_coords(const std::vector<ProcessedElement> &elements,
 		const ::XZBBox &xzbbox, double scale);
 CoordinateBitmap collect_building_passage_coords(
@@ -2050,7 +2055,8 @@ void generate_amenities(
 		WorldEditor &editor, const ProcessedElement &element, const Args &args);
 void generate_amenities(WorldEditor &editor, const ProcessedElement &element,
 		const Args &args, const FloodFillCache &flood_fill_cache,
-		const RoadMaskBitmap &road_mask, const bridges::BridgeSurfaceMap &bridge_surface);
+		const RoadMaskBitmap &road_mask, const bridges::BridgeSurfaceMap &bridge_surface,
+		const CoordinateBitmap &wall_footprints);
 void drop_furniture_in_water(WorldEditor &editor);
 }
 
@@ -2243,15 +2249,25 @@ bool generate_world(WorldEditor &editor,
 	static const std::vector<ProcessedElement> no_osm_elements;
 	const bool skip_osm = args.skip_osm();
 	const auto &parsed_generation_input = skip_osm ? no_osm_elements : input_elements;
-	std::vector<ProcessedElement> survey_height_elements;
+	std::vector<ProcessedElement> reconciled_input;
 	const std::vector<ProcessedElement> *generation_input = &parsed_generation_input;
+	// Host-parsed OSM is reconciled once in osmium.cpp and arrives with prepared
+	// building metadata. Direct library callers take the equivalent parser stage
+	// here, before any survey/Overture source can raise an outline over its parts.
+	if (!prepared_buildings && !skip_osm && args.buildings) {
+		reconciled_input = parsed_generation_input;
+		const auto building_data = prepare_building_data(reconciled_input);
+		lower_outlines_under_parts(reconciled_input, building_data);
+		generation_input = &reconciled_input;
+	}
+	std::vector<ProcessedElement> survey_height_elements;
 	bool survey_heights_applied = false;
 	const bool has_overture_hints = overture_hints && !overture_hints->empty();
 	if (!parsed_generation_input.empty() &&
 			(has_overture_hints ||
 					(editor.ground && (editor.ground->laser_heights_wanted() ||
 											  editor.ground->laser_roofs_wanted())))) {
-		survey_height_elements = parsed_generation_input;
+		survey_height_elements = *generation_input;
 		const auto [survey_min_x, survey_min_z] = editor.get_min_coords();
 		const auto [survey_max_x, survey_max_z] = editor.get_max_coords();
 		const ::XZBBox survey_bbox(
@@ -2627,9 +2643,14 @@ bool generate_world(WorldEditor &editor,
 		}
 	}
 	if (editor.ground && editor.ground->has_survey()) {
+		// Rust builds this mask from the complete retained element set before
+		// garden detail is merged. WorldEditor::is_mapped_water() is not
+		// equivalent here: the generation water-area bitmap is installed later.
+		const auto mapped_water = collect_tree_keep_clear(
+				ordered_source_elements, xzbbox, args.scale, std::nullopt, 0);
 		const auto result = building_sources::merge_gardens(*editor.ground, xzbbox,
 				ordered_source_elements, args.scale, [&](int x, int z) {
-					return editor.is_mapped_water(x, z) ||
+					return (mapped_water && mapped_water->contains(x, z)) ||
 						   (editor.ground->has_land_cover() &&
 								   editor.ground->cover_class(editor.ground_point(
 										   x, z)) == land_cover::LC_WATER);
@@ -2856,6 +2877,9 @@ bool generate_world(WorldEditor &editor,
 		if (shared_selector) {
 			editor.set_tree_slot_spacing(shared_selector->slot_spacing(true));
 			editor.set_schematic_tree_pack_available(true);
+			editor.tree_crown_columns = [shared_selector](int height) {
+				return shared_selector->crown_columns(height);
+			};
 		}
 	}
 	models_3d::RemoteModelProvider wikidata_provider(
@@ -3128,6 +3152,23 @@ bool generate_world(WorldEditor &editor,
 	});
 	editor.mapped_trunks =
 			std::make_shared<const trees::mapped::MappedTrunks>(std::move(mapped_trunks));
+	// Rust has its selected tree pack in place before indexing trunks and building
+	// road masks. The speculative load above may still be warming, so wait here,
+	// after the canopy fetch but before either mask can consult canopy verdicts.
+	if (!shared_selector && !args.legacy_trees) {
+		shared_selector = cached_region_selector(tree_pack_root,
+				dominant_tree_realm.value_or(""), tree_anchor_lat, tree_anchor_lon,
+				args.scale, area_floor, args.max_tree_size,
+				editor.ground_blocks_per_meter(), area_ecoregion_ids, exclude_palms, true,
+				args.tree_size_weights, custom_tree_pack);
+		if (shared_selector) {
+			editor.set_tree_slot_spacing(shared_selector->slot_spacing(true));
+			editor.set_schematic_tree_pack_available(true);
+			editor.tree_crown_columns = [shared_selector](int height) {
+				return shared_selector->crown_columns(height);
+			};
+		}
+	}
 	if (args.river_bed != RiverBed::Off || args.water_detail != WaterDetail::Default) {
 		auto at_grade_elements = elements;
 		road_detail::retain(at_grade_elements, args.road_detail);
@@ -3191,111 +3232,24 @@ bool generate_world(WorldEditor &editor,
 	const auto water_areas = std::make_shared<const CoordinateBitmap>(
 			flood_fill_cache.collect_water_areas(elements, clip_bbox));
 	editor.set_water_areas(water_areas);
+	const auto mapped_paths =
+			std::make_shared<const CoordinateBitmap>(highways::collect_mapped_path_coords(
+					elements, editor, clip_bbox, args.scale, args.water_detail));
+	editor.set_mapped_paths(mapped_paths);
 	auto road_mask_owner =
 			std::make_shared<RoadMaskBitmap>(highways::collect_road_surface_coords(
-					elements, editor, clip_bbox, args.scale, args.water_detail));
+					elements, editor, clip_bbox, args.scale, args.water_detail,
+					&building_footprints, &wall_footprints, mapped_paths.get()));
 	auto &road_mask = *road_mask_owner;
-	// Rust prepares garden land from the complete element set before placement.
-	// Use cached polygon fills here so tile-local ground passes see the same shared
-	// coarse residential/grounds masks, including ways whose surface is left to ESA.
-	auto garden_land = std::make_shared<GardenLand>(clip_bbox);
+	// Mirror Rust's whole-extract garden prepass: coarse area masks use the generation
+	// bounds, while paved street marks are clipped to the active write bounds.
+	auto garden_land = std::make_shared<GardenLand>(xzbbox);
 	garden_land->streets =
 			std::make_shared<CoordinateBitmap>(highways::collect_garden_streets(elements,
 					editor, clip_bbox, args.scale, args.water_detail, flood_fill_cache));
-	const auto area_fill = [&](const ProcessedWay &way, bool grounds, bool residential,
-								   bool streets) {
-		if (way.nodes.size() < 4 || way.nodes.front().x != way.nodes.back().x ||
-				way.nodes.front().z != way.nodes.back().z)
-			return;
-		const auto fill = flood_fill_cache.get_or_compute(way, args.timeout_ref());
-		if (grounds)
-			garden_land->grounds.set_points(*fill);
-		if (residential)
-			garden_land->residential.set_points(*fill);
-		if (streets)
-			garden_land->streets->set_points(*fill);
-	};
-	const auto classify_garden_area = [&](const tags_t &tags, bool relation) {
-		const auto landuse = tags.get("landuse");
-		const auto amenity = tags.get("amenity");
-		const auto parking = tags.get("parking");
-		const bool grounds = landuse == "commercial" || landuse == "retail" ||
-							 landuse == "education" || amenity == "school" ||
-							 amenity == "college" || amenity == "university" ||
-							 amenity == "hospital" || amenity == "clinic" ||
-							 amenity == "townhall";
-		const bool residential = landuse == "residential";
-		const bool streets =
-				tags.contains("area:highway") || tags.get("place") == "square" ||
-				amenity == "marketplace" ||
-				(relation && amenity == "parking" && !tags.contains("building") &&
-						parking != "multi-storey" && parking != "underground" &&
-						parking != "rooftop") ||
-				(tags.contains("highway") && (relation || tags.get("area") == "yes"));
-		return std::array<bool, 3>{grounds, residential, streets};
-	};
-	for (const auto &element : elements) {
-		if (element.is_way()) {
-			const auto &way = element.as_way();
-			const auto selected = classify_garden_area(way.tags, false);
-			if (selected[0] || selected[1] || selected[2])
-				area_fill(way, selected[0], selected[1], selected[2]);
-		} else if (element.is_relation()) {
-			const auto &relation = element.as_relation();
-			const auto selected = classify_garden_area(relation.tags, true);
-			if (!(selected[0] || selected[1] || selected[2]))
-				continue;
-			// Rust merges split outer and inner members into closed rings before
-			// rasterizing area masks. Filling each relation member independently
-			// silently drops open fragments, leaving gardens and paved grounds
-			// unclassified whenever OSM splits a multipolygon boundary.
-			std::vector<std::vector<ProcessedNode>> outer_rings, inner_rings;
-			for (const auto &member : relation.members) {
-				if (!member.way)
-					continue;
-				if (member.role == ProcessedMemberRole::Outer)
-					outer_rings.push_back(member.way->nodes);
-				else if (member.role == ProcessedMemberRole::Inner)
-					inner_rings.push_back(member.way->nodes);
-			}
-			merge_way_segments(outer_rings);
-			merge_way_segments(inner_rings);
-			ProcessedRelation rings_relation;
-			rings_relation.id = relation.id;
-			rings_relation.tags = relation.tags;
-			std::uint64_t synthetic_way_id = std::numeric_limits<std::uint64_t>::max();
-			for (auto &nodes : inner_rings) {
-				if (nodes.size() < 4 || nodes.front().x != nodes.back().x ||
-						nodes.front().z != nodes.back().z)
-					continue;
-				ProcessedWay way{};
-				way.id = synthetic_way_id--;
-				way.nodes = std::move(nodes);
-				way.tags = relation.tags;
-				rings_relation.members.emplace_back(
-						std::move(way), ProcessedMemberRole::Inner);
-			}
-			const InnerRings holes_by_ring(rings_relation);
-			for (auto &nodes : outer_rings) {
-				if (nodes.size() < 4 || nodes.front().x != nodes.back().x ||
-						nodes.front().z != nodes.back().z)
-					continue;
-				ProcessedWay outer{};
-				outer.id = synthetic_way_id--;
-				outer.nodes = std::move(nodes);
-				auto fill = flood_fill_cache.get_or_compute(outer, args.timeout_ref());
-				const auto holes = flood_fill_cache.holes_in(
-						outer, holes_by_ring, args.timeout_ref());
-				const auto visible = holes ? without_holes(*fill, &*holes) : *fill;
-				if (selected[0])
-					garden_land->grounds.set_points(visible);
-				if (selected[1])
-					garden_land->residential.set_points(visible);
-				if (selected[2])
-					garden_land->streets->set_points(visible);
-			}
-		}
-	}
+	landuse::garden_areas(
+			elements, xzbbox, garden_land->grounds, garden_land->residential);
+	landuse::mark_paved_areas(elements, clip_bbox, *garden_land->streets);
 	editor.set_garden_land(garden_land);
 	const auto building_neighbour_heights =
 			buildings::tagged_neighbour_heights(elements, args.scale);
@@ -3473,20 +3427,6 @@ bool generate_world(WorldEditor &editor,
 	const auto &bridge_structures = bridge_context->structures;
 	const auto &bridge_surface = bridge_context->surface;
 	// ===
-	// Rust completes tree-pack loading before generation. Keep the C++ load
-	// overlapped with earlier passes, but do not silently skip schematic trees
-	// on this first generation merely because the async cache was still warming.
-	if (!shared_selector && !args.legacy_trees) {
-		shared_selector = cached_region_selector(tree_pack_root,
-				dominant_tree_realm.value_or(""), tree_anchor_lat, tree_anchor_lon,
-				args.scale, area_floor, args.max_tree_size,
-				editor.ground_blocks_per_meter(), area_ecoregion_ids, exclude_palms, true,
-				args.tree_size_weights, custom_tree_pack);
-		if (shared_selector)
-			editor.set_tree_slot_spacing(shared_selector->slot_spacing(true));
-		if (shared_selector)
-			editor.set_schematic_tree_pack_available(true);
-	}
 	// Rust switches to compact proportional trees before consulting schematic
 	// packs at very small world scales. Keep the selector callbacks disabled in
 	// that mode so both mapped and land-cover trees take the same micro path.
@@ -3577,10 +3517,8 @@ bool generate_world(WorldEditor &editor,
 	// Rust plans poles for Java even without the optional cycling data pack;
 	// native block backends need the same signal geometry as well.
 	if (extras.traffic_lights || java_world) {
-		const auto mapped_paths = highways::collect_mapped_path_coords(
-				elements, editor, clip_bbox, args.scale, args.water_detail);
 		editor.traffic_signal_index = highways::SignalIndex::build(elements, args.scale,
-				marking_index.drives_on_left, road_mask, mapped_paths,
+				marking_index.drives_on_left, road_mask, *mapped_paths,
 				extras.traffic_lights);
 	} else {
 		editor.traffic_signal_index.reset();
@@ -4532,7 +4470,8 @@ bool generate_world(WorldEditor &editor,
 							highway_connectivity, &flood_fill_cache, args.timeout,
 							road_mask, bridge_structures, bridge_surface, tunnel_portals,
 							marking_index,
-							tunnel_footprint.is_empty() ? nullptr : &tunnel_footprint);
+							tunnel_footprint.is_empty() ? nullptr : &tunnel_footprint,
+							&building_footprints, &wall_footprints);
 				}
 				if (editor.signage_enabled())
 					signage::generate_highway_way_signage(
@@ -4564,7 +4503,7 @@ bool generate_world(WorldEditor &editor,
 					fuel_stations::generate_station(editor, element, flood_fill_cache,
 							building_footprints, road_mask, args.scale, args.timeout);
 				amenities::generate_amenities(editor, element, args, flood_fill_cache,
-						road_mask, bridge_surface);
+						road_mask, bridge_surface, wall_footprints);
 				if (editor.signage_enabled() && way.tags.get("amenity") == "parking")
 					signage::generate_parking_signage(
 							editor, way, building_footprints, road_mask);
@@ -4690,14 +4629,15 @@ bool generate_world(WorldEditor &editor,
 						args.scale, road_mask, wall_footprints);
 			} else if (node.tags.contains("amenity")) {
 				amenities::generate_amenities(editor, element, args, flood_fill_cache,
-						road_mask, bridge_surface);
+						road_mask, bridge_surface, wall_footprints);
 			} else if (node.tags.contains("barrier")) {
 				barriers::generate_barrier_nodes(editor, node, bridge_surface);
 			} else if (node.tags.contains("highway") || highways::is_signal(node.tags)) {
 				highways::generate_highways_internal(editor, element, args,
 						highway_connectivity, &flood_fill_cache, args.timeout, road_mask,
 						bridge_structures, bridge_surface, tunnel_portals, marking_index,
-						tunnel_footprint.is_empty() ? nullptr : &tunnel_footprint);
+						tunnel_footprint.is_empty() ? nullptr : &tunnel_footprint,
+						&building_footprints, &wall_footprints);
 			} else if (node.tags.get("aeroway") ==
 					   std::optional<std::string>(std::string("helipad"))) {
 				highways::generate_helipad_node(editor, node, args, building_footprints);

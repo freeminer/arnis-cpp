@@ -1,7 +1,7 @@
 #pragma once
 
-#include <cstddef>
 #include <cstdint>
+#include <cstddef>
 #include <string>
 #include <vector>
 #include <filesystem>
@@ -136,6 +136,12 @@ struct SchemDecodeOptions
 	// Zero keeps the general decoder's dimension range; compact structures use
 	// Rust's i16 coordinate limit for all three dimensions.
 	int max_dimension = 0;
+	// Optional tree/model bounds, checked before BlockData is expanded.
+	std::optional<int> max_side;
+	std::optional<int> max_height;
+	// Zero leaves the general decoder unbounded; tree packs cap gzip expansion
+	// to Rust's 32 MiB schematic limit before NBT parsing.
+	std::size_t max_uncompressed_bytes = 0;
 };
 
 SchemDocument decode_sponge_schem(const std::vector<std::uint8_t> &gzip_data,

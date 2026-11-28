@@ -5,6 +5,8 @@
 #include "floodfill_cache.h"
 #include "element_processing/bridges.h"
 
+#include <utility>
+
 namespace arnis::ground_generation
 {
 
@@ -16,7 +18,10 @@ double value_noise_salted(int x, int z, int scale, std::uint32_t salt);
 double geo_noise_salted(int x, int z, int scale, std::uint32_t salt);
 double patch_noise(int x, int z, int scale, std::uint32_t salt);
 double ground_noise(int x, int z, int scale, std::uint32_t salt);
+std::pair<Block, Block> built_up_patch(int x, int z);
 std::optional<Block> mapped_forest_floor(const WorldEditor &editor, int x, int z);
+std::pair<bool, bool> canopy_verdict(const WorldEditor &editor, int x, int z,
+		int origin_x, int origin_z, int spacing, bool schematic_trees, double scale);
 const std::vector<Block> &forest_litter_blocks();
 
 void generate_ground_layer(WorldEditor &editor, const Args &args, const XZBBox &xzbbox,
