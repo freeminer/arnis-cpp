@@ -910,4 +910,11 @@ void hang_tunnel_lights(WorldEditor &editor, const std::vector<TunnelLight> &lig
 			editor.set_block_absolute(SEA_LANTERN, light.x, *roof - 1, light.z);
 	}
 }
+
+void light_tunnels(WorldEditor &editor, const std::vector<TunnelLight> &lights,
+		bool post_apocalyptic)
+{
+	if (!post_apocalyptic)
+		hang_tunnel_lights(editor, lights);
+}
 }

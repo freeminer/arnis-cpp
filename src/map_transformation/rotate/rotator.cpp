@@ -1,9 +1,11 @@
 #include "rotator.h"
 #include "../../ecoregion.h"
 #include "../../elevation/elevation.h"
+#include "../../survey/roofs.h"
 #include "../../rust_numeric.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cctype>
 #include <limits>
@@ -95,19 +97,26 @@ std::optional<double> compass_bearing_degrees(std::string_view value)
 
 void rotate_bearing_tags(tags_t &tags, double angle_degrees)
 {
-	auto it = tags.find("roof:direction");
-	if (it == tags.end())
-		return;
-	const auto bearing = compass_bearing_degrees(it->second);
-	if (!bearing)
-		return;
-	double turned = std::fmod(*bearing + angle_degrees, 360.0);
-	if (!std::isfinite(turned))
-		turned = 0.0;
-	else if (turned < 0.0)
-		turned += 360.0;
-	const auto rounded = static_cast<std::int64_t>(std::llround(turned));
-	it->second = std::to_string(rounded % 360);
+	// These are absolute compass bearings. `direction` and
+	// `roof:orientation` are intentionally excluded: their consumers already
+	// account for model/map rotation or interpret them as a relative axis.
+	static constexpr std::array<std::string_view, 2> keys = {
+			"roof:direction", arnis::survey::roofs::DIRECTION_HINT};
+	for (const auto key : keys) {
+		auto it = tags.find(std::string(key));
+		if (it == tags.end())
+			continue;
+		const auto bearing = compass_bearing_degrees(it->second);
+		if (!bearing)
+			continue;
+		double turned = std::fmod(*bearing + angle_degrees, 360.0);
+		if (!std::isfinite(turned))
+			turned = 0.0;
+		else if (turned < 0.0)
+			turned += 360.0;
+		const auto rounded = static_cast<std::int64_t>(std::llround(turned));
+		it->second = std::to_string(rounded % 360);
+	}
 }
 
 }
@@ -130,6 +139,10 @@ void rotate_world(double angle_degrees, std::vector<ProcessedElement> &elements,
 	if (std::abs(angle_degrees) < std::numeric_limits<double>::epsilon())
 		return;
 	const auto source_outline = xzbbox.outline();
+	const int orig_min_x = xzbbox.min_x();
+	const int orig_max_x = xzbbox.max_x();
+	const int orig_min_z = xzbbox.min_z();
+	const int orig_max_z = xzbbox.max_z();
 
 	const double rad = -angle_degrees * M_PI / 180.0;
 	const double sin_r = std::sin(rad);
@@ -186,25 +199,32 @@ void rotate_world(double angle_degrees, std::vector<ProcessedElement> &elements,
 			rust_numeric::saturating_i32(std::floor(min_z)),
 			rust_numeric::saturating_i32(std::ceil(max_x)),
 			rust_numeric::saturating_i32(std::ceil(max_z)));
-	if (source_outline) {
-		auto polygons = source_outline->polygons();
-		for (auto &polygon : polygons)
-			for (auto &ring : polygon)
-				for (auto &[x, z] : ring) {
-					// Match Rust's block-centre rotation so the outline raster follows the
-					// same rounded columns as transformed OSM nodes and ground grids.
-					auto [rx, rz] = rotate_point(x - 0.5, z - 0.5, cx, cz, sin_r, cos_r);
-					x = rx + 0.5;
-					z = rz + 0.5;
-				}
-		std::string error;
-		auto rotated =
-				XZBBoxShape::create(xzbbox.bounding_rect(), std::move(polygons), &error);
-		if (!rotated)
-			throw std::runtime_error("could not rotate generation outline: " + error);
-		xzbbox = xzbbox.with_outline(
-				std::make_shared<const XZBBoxShape>(std::move(*rotated)));
-	}
+	// An unoutlined rectangle must become an outline too. Otherwise features that
+	// extend beyond the source area remain in the corners of the enlarged rotated AABB.
+	XZBBoxShape::Polygons polygons =
+			source_outline ? source_outline->polygons()
+						   : XZBBoxShape::Polygons{{XZBBoxShape::Ring{
+									 {double(orig_min_x), double(orig_min_z)},
+									 {double(orig_max_x) + 1.0, double(orig_min_z)},
+									 {double(orig_max_x) + 1.0, double(orig_max_z) + 1.0},
+									 {double(orig_min_x), double(orig_max_z) + 1.0},
+									 {double(orig_min_x), double(orig_min_z)}}}};
+	for (auto &polygon : polygons)
+		for (auto &ring : polygon)
+			for (auto &[x, z] : ring) {
+				// Match Rust's block-centre rotation so the outline raster follows the
+				// same rounded columns as transformed OSM nodes and ground grids.
+				auto [rx, rz] = rotate_point(x - 0.5, z - 0.5, cx, cz, sin_r, cos_r);
+				x = rx + 0.5;
+				z = rz + 0.5;
+			}
+	std::string error;
+	auto rotated =
+			XZBBoxShape::create(xzbbox.bounding_rect(), std::move(polygons), &error);
+	if (!rotated)
+		throw std::runtime_error("could not rotate generation outline: " + error);
+	xzbbox =
+			xzbbox.with_outline(std::make_shared<const XZBBoxShape>(std::move(*rotated)));
 }
 
 void rotate_world_with_ground(double angle_degrees,
@@ -281,12 +301,11 @@ void rotate_world_with_ground(double angle_degrees,
 	// the same source-coordinate mapping used by Rust's rotator: generated
 	// columns are expressed in the enlarged output bbox, while Ground accessors
 	// continue to receive coordinates relative to the original bbox.
-	std::vector<std::vector<double>> heights;
-	std::vector<std::vector<std::uint8_t>> has_data;
-	if (had_elevation) {
-		heights.assign(grid_height, std::vector<double>(grid_width));
-		has_data.assign(grid_height, std::vector<std::uint8_t>(grid_width, 0));
-	}
+	// Rust stores the rotated Minecraft-Y grid as f32; the source values are
+	// already rounded to block heights, so f64 adds memory without useful data.
+	std::vector<std::vector<float>> heights;
+	if (had_elevation)
+		heights.assign(grid_height, std::vector<float>(grid_width));
 	const int original_width = original_bbox.max_x() - original_bbox.min_x() + 1;
 	const int original_height = original_bbox.max_z() - original_bbox.min_z() + 1;
 	std::vector<std::vector<std::uint8_t>> cover, water;
@@ -320,12 +339,11 @@ void rotate_world_with_ground(double angle_degrees,
 			auto [ox, oz] = rotate_point(wx, wz, cx, cz, -std::sin(rad), std::cos(rad));
 			const XZPoint source{rust_numeric::round_i32(ox) - original_bbox.min_x(),
 					rust_numeric::round_i32(oz) - original_bbox.min_z()};
-			if (had_elevation) {
+			const bool source_inside = source.x >= 0 && source.z >= 0 &&
+									   source.x < original_width &&
+									   source.z < original_height;
+			if (had_elevation)
 				heights[zi][xi] = ground.level(source);
-				has_data[zi][xi] = source.x >= 0 && source.z >= 0 &&
-								   (source.x < original_width) &&
-								   (source.z < original_height);
-			}
 			if (had_land_cover) {
 				cover[zi][xi] = ground.cover_class(source);
 				water[zi][xi] = ground.water_distance(source);
@@ -341,17 +359,39 @@ void rotate_world_with_ground(double angle_degrees,
 			}
 			if (had_survey)
 				survey[zi * grid_width + xi] =
-						ground.survey_raw(source).value_or(std::array<std::uint8_t, 5>{});
+						source_inside ? ground.survey_raw(source).value_or(
+												std::array<std::uint8_t, 5>{})
+									  : std::array<std::uint8_t, 5>{};
 		}
 	}
-	// Integer coordinate resampling introduces stair-steps. Rust smooths the
-	// rotated relief, but never across water or a water-adjacent shoreline.
-	if (had_elevation && grid_width > 2 && grid_height > 2)
+	// Integer coordinate resampling introduces stair-steps. Smooth the rotated
+	// relief without a full grid copy per pass; two rows retain the exact values
+	// needed by the previous-pass four-neighbour average.
+	if (had_elevation && grid_width > 2 && grid_height > 2) {
+		std::vector<float> above(grid_width), here(grid_width);
 		for (int pass = 0; pass < 3; ++pass) {
-			auto previous = heights;
-			for (std::size_t z = 1; z + 1 < grid_height; ++z)
+			std::copy(heights.front().begin(), heights.front().end(), above.begin());
+			for (std::size_t z = 1; z + 1 < grid_height; ++z) {
+				std::copy(heights[z].begin(), heights[z].end(), here.begin());
 				for (std::size_t x = 1; x + 1 < grid_width; ++x) {
-					if (!has_data[z][x])
+					const int wx =
+							bbox.min_x() +
+							rust_numeric::round_i32(
+									double(x) / std::max<std::size_t>(1, grid_width - 1) *
+									(new_width - 1));
+					const int wz = bbox.min_z() +
+								   rust_numeric::round_i32(
+										   double(z) /
+										   std::max<std::size_t>(1, grid_height - 1) *
+										   (new_height - 1));
+					auto [ox, oz] =
+							rotate_point(wx, wz, cx, cz, -std::sin(rad), std::cos(rad));
+					const auto source_x =
+							rust_numeric::round_i32(ox) - original_bbox.min_x();
+					const auto source_z =
+							rust_numeric::round_i32(oz) - original_bbox.min_z();
+					if (source_x < 0 || source_z < 0 || source_x >= original_width ||
+							source_z >= original_height)
 						continue;
 					if (had_land_cover &&
 							(cover[z][x] == land_cover::LC_WATER ||
@@ -360,11 +400,15 @@ void rotate_world_with_ground(double angle_degrees,
 									cover[z][x - 1] == land_cover::LC_WATER ||
 									cover[z][x + 1] == land_cover::LC_WATER))
 						continue;
-					const double neighbours = previous[z - 1][x] + previous[z + 1][x] +
-											  previous[z][x - 1] + previous[z][x + 1];
-					heights[z][x] = .7 * previous[z][x] + .075 * neighbours;
+					const float average =
+							(above[x] + heights[z + 1][x] + here[x - 1] + here[x + 1]) /
+							4.0f;
+					heights[z][x] = 0.7f * here[x] + 0.3f * average;
 				}
+				above.swap(here);
+			}
 		}
+	}
 	if (had_elevation)
 		ground.set_elevation_data(
 				heights, grid_width, grid_height, new_width, new_height);

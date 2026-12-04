@@ -4,6 +4,7 @@
 #include "../decals/region.h"
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <span>
@@ -52,6 +53,15 @@ struct WayMarks
 	std::int64_t dash_phase(std::uint32_t t) const;
 };
 
+/// A painted stop line: its centreline cell, direction along the road, and
+/// which side of a two-way carriageway the line belongs to.
+struct StopLine
+{
+	int x{}, z{};
+	float dir_x{}, dir_z{};
+	std::int8_t side{};
+};
+
 struct CrossingPaint
 {
 	enum class Kind
@@ -67,9 +77,19 @@ struct CarriagewayClip
 {
 	std::vector<std::pair<int, int>> centreline;
 	int half_width{0};
+	bool square{false};
+	int kerb{0};
+	std::pair<int, int> sides{0, 0};
+	std::optional<std::pair<float, float>> along;
+	const ProcessedWay *way{nullptr};
+	double scale{1.0};
 	std::span<const Block> surface;
 
 	std::span<const Block> palette() const { return surface; }
+	std::optional<int> kept_core(const std::function<bool(int, int)> &on_path) const;
+	bool in_core(int core, int x, int z) const;
+	std::optional<std::pair<int, int>> nearest_centre(int x, int z) const;
+	bool verges() const;
 	bool contains(int x, int z) const;
 };
 
@@ -83,6 +103,7 @@ public:
 	static RoadMarkingIndex build(const std::vector<ProcessedElement> &elements,
 			double scale, decals::SignRegion region);
 	const WayMarks *way(std::uint64_t id) const;
+	const std::vector<StopLine> *stop_lines(std::uint64_t id) const;
 	std::optional<CrossingPaint> crossing_way_paint(const ProcessedWay &way) const;
 	const std::vector<CarriagewayClip> *crossing_clips(std::uint64_t id) const;
 	const CarriagewayClip *carriageway_at(std::uint64_t id, int x, int z) const;
@@ -90,6 +111,7 @@ public:
 
 private:
 	std::unordered_map<std::uint64_t, WayMarks> ways_;
+	std::unordered_map<std::uint64_t, std::vector<StopLine>> stop_lines_;
 	std::unordered_map<std::uint64_t, std::vector<CarriagewayClip>> crossings_;
 	std::unordered_set<std::uint64_t> crossing_road_nodes_;
 	std::map<std::tuple<int, int, int>, Block> raceway_paint_;

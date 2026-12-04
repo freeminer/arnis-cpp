@@ -2,6 +2,7 @@
 #include "statues.h"
 #include "../deterministic_rng.h"
 #include "../strict_parse.h"
+#include "../world_editor/floor_state.h"
 #include "signage.h"
 #include <algorithm>
 #include <array>
@@ -14,6 +15,7 @@
 #include <optional>
 #include <string_view>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -901,109 +903,288 @@ void generate_cross(WorldEditor &editor, int x, int z, int height)
 void generate_pyramid(WorldEditor &editor, const ProcessedWay &element, const Args &args,
 		const FloodFillCache &flood_fill_cache)
 {
-	if (element.nodes.size() < 3) {
+	if (element.nodes.size() < 4)
 		return;
-	}
-
-	// Get the footprint via flood fill
 	const auto footprint = flood_fill_cache.get_or_compute(element, args.timeout);
-
-	if (footprint->empty()) {
+	if (!footprint || footprint->empty())
 		return;
-	}
 
-	// Determine base Y from terrain or ground level
-	// Use the MINIMUM ground level so the pyramid sits on the lowest point
-	// and doesn't float in areas with elevation differences
+	enum class PyramidKind
+	{
+		Plain,
+		Khufu,
+		Khafre,
+		Menkaure,
+		Stepped
+	};
+	PyramidKind kind = PyramidKind::Plain;
+	int tiers = 0;
+	std::optional<double> known_slope;
+	const auto wikidata = element.tags.get("wikidata");
+	if (wikidata == "Q37200") {
+		kind = PyramidKind::Khufu;
+		known_slope = 14.0 / 11.0;
+	} else if (wikidata == "Q208358") {
+		kind = PyramidKind::Khafre;
+		known_slope = 4.0 / 3.0;
+	} else if (wikidata == "Q238623") {
+		kind = PyramidKind::Menkaure;
+		known_slope = 5.0 / 4.0;
+	} else if (wikidata == "Q25389690" || wikidata == "Q25389709") {
+		kind = PyramidKind::Stepped;
+		tiers = 4;
+	}
+	const bool ruined =
+			element.tags.get("building") == "ruins" || element.tags.get("ruins") == "yes";
+	const auto tag_metres = [&element](const char *key) -> std::optional<double> {
+		auto text = element.tags.get(key);
+		while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back())))
+			text.pop_back();
+		if (!text.empty() && (text.back() == 'm' || text.back() == 'M'))
+			text.pop_back();
+		if (const auto value = strict_parse::f64(text);
+				value && std::isfinite(*value) && *value > 0.0)
+			return value;
+		return std::nullopt;
+	};
+	const auto tag_top_m = tag_metres("height").has_value() ? tag_metres("height")
+															: tag_metres("roof:height");
+	constexpr double TAN_40 = 0.8390996311772799;
+	constexpr double TAN_75 = 3.7320508075688772;
+	std::vector<std::pair<double, double>> ring;
+	ring.reserve(element.nodes.size());
+	for (const auto &node : element.nodes)
+		ring.emplace_back(node.x + 0.5, node.z + 0.5);
+	double area2 = 0.0;
+	for (std::size_t i = 1; i < ring.size(); ++i)
+		area2 += ring[i - 1].first * ring[i].second - ring[i].first * ring[i - 1].second;
+	struct Cell
+	{
+		int x, z;
+		double edge_distance, nx, nz;
+	};
+	std::vector<Cell> cells;
+	cells.reserve(footprint->size());
+	double half = 0.0;
+	for (const auto &[x, z] : *footprint) {
+		const double px = x + 0.5, pz = z + 0.5;
+		double best = std::numeric_limits<double>::max(), best_nx = 0.0, best_nz = 0.0;
+		for (std::size_t i = 1; i < ring.size(); ++i) {
+			const auto [ax, az] = ring[i - 1];
+			const auto [bx, bz] = ring[i];
+			const double ex = bx - ax, ez = bz - az, len2 = ex * ex + ez * ez;
+			if (len2 <= 0.0)
+				continue;
+			const double t =
+					std::clamp(((px - ax) * ex + (pz - az) * ez) / len2, 0.0, 1.0);
+			const double dx = px - ax - t * ex, dz = pz - az - t * ez;
+			const double distance = std::hypot(dx, dz);
+			if (distance < best) {
+				const double len = std::sqrt(len2);
+				if (area2 > 0.0) {
+					best_nx = ez / len;
+					best_nz = -ex / len;
+				} else {
+					best_nx = -ez / len;
+					best_nz = ex / len;
+				}
+				best = distance;
+			}
+		}
+		half = std::max(half, best);
+		cells.push_back({x, z, best, best_nx, best_nz});
+	}
+	if (half < 1.0)
+		return;
+	const double tag_top = tag_top_m ? *tag_top_m * args.scale : 0.0;
+	const double tan_slope = known_slope.value_or(
+			tag_top_m ? std::clamp(tag_top / half, TAN_40, TAN_75) : 1.28);
+	double top =
+			ruined ? 2.0
+				   : (tag_top_m ? std::min(tag_top, half * tan_slope) : half * tan_slope);
+	int top_i = std::max(1, static_cast<int>(std::lround(top)));
 	int base_y = args.ground_level;
 	if (args.terrain_enabled()) {
-		int min_ground_level = args.ground_level;
-		for (const auto &p : *footprint) {
-			int ground_level = editor.get_ground_level(p.first, p.second);
-			if (ground_level < min_ground_level) {
-				min_ground_level = ground_level;
+		std::vector<int> edge;
+		for (const auto &cell : cells)
+			if (cell.edge_distance < 1.5)
+				edge.push_back(editor.get_ground_level(cell.x, cell.z));
+		if (!edge.empty()) {
+			std::sort(edge.begin(), edge.end());
+			base_y = edge[edge.size() / 2];
+		}
+	}
+	top_i = std::max(1, std::min(top_i, world_editor::world_max_y() - base_y - 16));
+	const auto hash = [](int x, int y, int z) {
+		std::uint64_t h = static_cast<std::uint64_t>(static_cast<std::int64_t>(x)) *
+								  0x9E3779B97F4A7C15ULL ^
+						  static_cast<std::uint64_t>(static_cast<std::int64_t>(y)) *
+								  0xC2B2AE3D27D4EB4FULL ^
+						  static_cast<std::uint64_t>(static_cast<std::int64_t>(z)) *
+								  0x165667B19E3779F9ULL;
+		return ((h ^ (h >> 31)) * 0x94D049BB133111EBULL) >> 33;
+	};
+	const auto column = [&](double distance) {
+		if (kind == PyramidKind::Stepped && !ruined) {
+			const double count = static_cast<double>(tiers);
+			const double tier =
+					std::min(std::floor(distance / (half / count)) + 1.0, count);
+			return static_cast<int>(std::lround(tier * top / count));
+		}
+		return std::min(
+				static_cast<int>(std::floor((distance + 0.5) * tan_slope)), top_i);
+	};
+	const auto key = [](int x, int z) {
+		return (std::uint64_t(static_cast<std::uint32_t>(x)) << 32) |
+			   static_cast<std::uint32_t>(z);
+	};
+	std::unordered_map<std::uint64_t, int> heights;
+	heights.reserve(cells.size());
+	for (const auto &cell : cells)
+		heights.emplace(key(cell.x, cell.z), column(cell.edge_distance));
+	const auto height_at = [&](int x, int z) {
+		const auto it = heights.find(key(x, z));
+		return it == heights.end() ? 0 : it->second;
+	};
+	const auto cased = [&](int x, int z, int y) {
+		return kind == PyramidKind::Khafre &&
+			   y - base_y >= static_cast<int>(0.70 * top) +
+									 static_cast<int>(hash(x, 0, z) % 7) - 3;
+	};
+	const std::vector<Block> ground_blocks{GRASS_BLOCK, DIRT, STONE, SAND, RED_SAND,
+			GRAVEL, COARSE_DIRT, PODZOL, DIRT_PATH, SANDSTONE, SMOOTH_SANDSTONE,
+			CUT_SANDSTONE};
+	const std::optional<std::vector<Block>> ground_whitelist{ground_blocks};
+	const std::optional<std::vector<Block>> empty_replacements{std::vector<Block>{}};
+	for (const auto &cell : cells) {
+		const int height = height_at(cell.x, cell.z);
+		if (height <= 0)
+			continue;
+		const int ground =
+				args.terrain_enabled()
+						? std::min(editor.get_ground_level(cell.x, cell.z), base_y)
+						: base_y;
+		for (int y = ground + 1; y <= base_y + height; ++y) {
+			const int rel = y - base_y;
+			Block block = SANDSTONE;
+			if (ruined) {
+				block = hash(cell.x, y, cell.z) % 4 == 0 ? CUT_SANDSTONE : SANDSTONE;
+			} else if (cased(cell.x, cell.z, y)) {
+				block = SMOOTH_SANDSTONE;
+			} else if (kind == PyramidKind::Menkaure &&
+					   rel <= static_cast<int>(std::lround(8.0 * args.scale)) &&
+					   (cell.nz < -0.7 || hash(cell.x / 4, 0, cell.z / 4) % 5 < 2)) {
+				block = GRANITE;
+			} else if (hash(cell.x, y, cell.z) % 100 < 8) {
+				block = SMOOTH_SANDSTONE;
+			} else if (hash(0, y, 0) % 100 < 35) {
+				block = CUT_SANDSTONE;
 			}
+			editor.set_block_absolute(
+					block, cell.x, y, cell.z, ground_whitelist, std::nullopt);
 		}
-		base_y = min_ground_level;
+		const bool exposed = height_at(cell.x + 1, cell.z) < height ||
+							 height_at(cell.x - 1, cell.z) < height ||
+							 height_at(cell.x, cell.z + 1) < height ||
+							 height_at(cell.x, cell.z - 1) < height;
+		if (exposed && !ruined && !cased(cell.x, cell.z, base_y + height) &&
+				height < top_i && hash(cell.x, height, cell.z) % 100 < 3)
+			editor.set_block_absolute(AIR, cell.x, base_y + height, cell.z, std::nullopt,
+					empty_replacements);
 	}
 
-	// Bounding box of the footprint
-	int min_x = (*footprint)[0].first;
-	int max_x = (*footprint)[0].first;
-	int min_z = (*footprint)[0].second;
-	int max_z = (*footprint)[0].second;
-
-	for (const auto &p : *footprint) {
-		if (p.first < min_x)
-			min_x = p.first;
-		if (p.first > max_x)
-			max_x = p.first;
-		if (p.second < min_z)
-			min_z = p.second;
-		if (p.second > max_z)
-			max_z = p.second;
-	}
-
-	double center_x = (min_x + max_x) / 2.0;
-	double center_z = (min_z + max_z) / 2.0;
-
-	// The pyramid height is half the shorter side of the bounding box (classic proportions)
-	double width = max_x - min_x + 1;
-	double length = max_z - min_z + 1;
-	double half_base = std::min(width, length) / 2.0;
-	// Height = half the shorter side (classic pyramid proportions).
-	// Footprint is already in scaled Minecraft coordinates, so no extra scale factor needed.
-	int pyramid_height = std::max(3, static_cast<int>(half_base));
-
-	// Build the pyramid layer by layer.
-	// For each layer, only place blocks whose Chebyshev distance from the
-	// footprint centre is within the shrinking radius AND that were in the
-	// original footprint.
-	std::optional<int> last_placed_layer;
-	for (int layer = 0; layer < pyramid_height; ++layer) {
-		// The allowed radius shrinks linearly from half_base at layer 0 to 0
-		double radius = half_base * (1.0 - static_cast<double>(layer) /
-													static_cast<double>(pyramid_height));
-		if (radius < 0.0) {
-			break;
-		}
-
-		int y = base_y + 1 + layer;
-		bool placed = false;
-
-		for (const auto &p : *footprint) {
-			int px = p.first;
-			int pz = p.second;
-			double dx = std::abs(px - center_x);
-			double dz = std::abs(pz - center_z);
-
-			// Use Chebyshev distance (max of dx, dz) for a square-footprint pyramid
-			if (dx <= radius && dz <= radius) {
-				// Allow overwriting common terrain blocks so the pyramid is
-				// solid even when it intersects higher ground.
-				std::vector<Block> whitelist = {GRASS_BLOCK, DIRT, STONE, SAND, GRAVEL,
-						COARSE_DIRT, PODZOL, DIRT_PATH, SANDSTONE};
-				editor.set_block_absolute(SANDSTONE, px, y, pz,
-						std::optional<std::vector<Block>>(whitelist), std::nullopt);
-				placed = true;
+	if (kind == PyramidKind::Khafre && !ruined) {
+		for (const auto &cell : cells) {
+			const int height = height_at(cell.x, cell.z);
+			const int y = base_y + height + 1;
+			if (!cased(cell.x, cell.z, y))
+				continue;
+			int highest = height;
+			std::optional<StairFacing> facing;
+			for (const auto &[dx, dz, dir] : {std::tuple{0, -1, StairFacing::North},
+						 std::tuple{0, 1, StairFacing::South},
+						 std::tuple{1, 0, StairFacing::East},
+						 std::tuple{-1, 0, StairFacing::West}}) {
+				const int neighbor = height_at(cell.x + dx, cell.z + dz);
+				if (neighbor > highest) {
+					highest = neighbor;
+					facing = dir;
+				}
 			}
-		}
-
-		if (placed) {
-			last_placed_layer = y;
-		} else {
-			break; // Nothing placed, we've reached the apex
+			if (facing)
+				editor.set_block_with_properties_absolute(
+						create_stair_with_properties(
+								SMOOTH_SANDSTONE_STAIRS, *facing, StairShape::Straight),
+						cell.x, y, cell.z, std::vector<Block>{AIR}, std::nullopt);
 		}
 	}
+	if (ruined)
+		return;
 
-	// Cap with smooth sandstone one block above the last placed layer
-	if (last_placed_layer.has_value()) {
-		std::vector<Block> whitelist = {GRASS_BLOCK, DIRT, STONE, SAND, GRAVEL,
-				COARSE_DIRT, PODZOL, DIRT_PATH, SANDSTONE};
-		editor.set_block_absolute(SMOOTH_SANDSTONE,
-				static_cast<int>(std::round(center_x)), last_placed_layer.value() + 1,
-				static_cast<int>(std::round(center_z)),
-				std::optional<std::vector<Block>>(whitelist), std::nullopt);
+	const auto [min_x_it, max_x_it] = std::minmax_element(cells.begin(), cells.end(),
+			[](const Cell &a, const Cell &b) { return a.x < b.x; });
+	const int cx = (min_x_it->x + max_x_it->x) / 2;
+	const auto [min_z_it, max_z_it] = std::minmax_element(cells.begin(), cells.end(),
+			[](const Cell &a, const Cell &b) { return a.z < b.z; });
+	const int cz = (min_z_it->z + max_z_it->z) / 2;
+	const auto north_face = [&](int x, int rel) -> std::optional<int> {
+		std::optional<int> north;
+		for (const auto &cell : cells)
+			if (cell.x == x && height_at(cell.x, cell.z) >= rel &&
+					(!north || cell.z < *north))
+				north = cell.z;
+		return north;
+	};
+	const auto carve = [&](int x0, int rel, int width, int height, int depth) {
+		for (int x = x0; x < x0 + width; ++x) {
+			const auto z0 = north_face(x, rel);
+			if (!z0)
+				continue;
+			for (int z = *z0; z < *z0 + depth; ++z)
+				for (int y = rel; y < rel + height; ++y)
+					editor.set_block_absolute(
+							AIR, x, base_y + y, z, std::nullopt, empty_replacements);
+		}
+	};
+	const auto metres = [&args](double value) {
+		return static_cast<int>(std::lround(value * args.scale));
+	};
+	switch (kind) {
+	case PyramidKind::Khufu: {
+		carve(cx + metres(8.0), metres(17.0), 2, 2, 6);
+		carve(cx - 1, metres(7.0), 2, 2, 8);
+		const int rise = std::clamp(metres(146.6) - top_i, 3, 12);
+		for (int y = 1; y <= rise; ++y)
+			editor.set_block_absolute(SPRUCE_FENCE, cx, base_y + top_i + y, cz,
+					std::vector<Block>{AIR}, std::nullopt);
+		for (const auto &cell : cells)
+			if (cell.edge_distance < 1.5 && cell.nz < -0.7)
+				editor.set_block_absolute(SMOOTH_SANDSTONE, cell.x, base_y + 1, cell.z,
+						std::nullopt, empty_replacements);
+		break;
+	}
+	case PyramidKind::Khafre:
+		carve(cx + metres(12.0), metres(11.5), 2, 2, 6);
+		carve(cx + metres(12.0), 1, 2, 2, 6);
+		break;
+	case PyramidKind::Menkaure: {
+		const int entrance_y = metres(4.0);
+		for (int x = cx - 3; x < cx + 5; ++x)
+			for (int y = 1; y <= entrance_y + 4; ++y)
+				if (const auto z = north_face(x, y))
+					editor.set_block_absolute(POLISHED_GRANITE, x, base_y + y, *z,
+							std::vector<Block>{GRANITE}, std::nullopt);
+		carve(cx, entrance_y, 2, 2, 6);
+		for (int x = cx - 3; x < cx + 3; ++x)
+			for (int y = metres(20.0); y < std::min(metres(40.0), top_i - 2); ++y)
+				if (const auto z = north_face(x, y))
+					for (int dz = *z; dz < *z + 2; ++dz)
+						editor.set_block_absolute(
+								AIR, x, base_y + y, dz, std::nullopt, empty_replacements);
+		break;
+	}
+	default:
+		break;
 	}
 }
 

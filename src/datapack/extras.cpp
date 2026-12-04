@@ -329,7 +329,7 @@ bool install_runtime_extras(const std::filesystem::path &world, const Args &args
 		const std::vector<std::pair<std::string, std::string>> *walk_functions,
 		const std::vector<std::pair<std::string, std::string>> *crossing_functions)
 {
-	if (args.bedrock || args.luanti || args.one_world_enabled() || world.empty())
+	if (!args.java() || args.one_world_enabled() || world.empty())
 		return true;
 	const auto enabled = Extras::from_args(args).for_format(WorldFormat::JavaAnvil);
 	const bool gravity = enabled.gravity;

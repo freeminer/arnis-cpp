@@ -297,7 +297,8 @@ std::optional<std::string> fetch_index(std::string *error)
 	curl_easy_setopt(curl, CURLOPT_URL, GEOFABRIK_INDEX_URL);
 	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write);
 	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sink);
-	curl_easy_setopt(curl, CURLOPT_USERAGENT, retrieve_data::OSM_USER_AGENT);
+	const auto user_agent = retrieve_data::osm_user_agent();
+	curl_easy_setopt(curl, CURLOPT_USERAGENT, user_agent.c_str());
 	curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
 	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
 	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 30L);
@@ -385,7 +386,8 @@ std::optional<std::filesystem::path> download_extract(const std::string &url,
 		curl_easy_setopt(head, CURLOPT_NOBODY, 1L);
 		curl_easy_setopt(head, CURLOPT_HEADERFUNCTION, curl_header);
 		curl_easy_setopt(head, CURLOPT_HEADERDATA, &remote_headers);
-		curl_easy_setopt(head, CURLOPT_USERAGENT, retrieve_data::OSM_USER_AGENT);
+		const auto user_agent = retrieve_data::osm_user_agent();
+		curl_easy_setopt(head, CURLOPT_USERAGENT, user_agent.c_str());
 		curl_easy_setopt(head, CURLOPT_FOLLOWLOCATION, 1L);
 		curl_easy_setopt(head, CURLOPT_CONNECTTIMEOUT, 30L);
 		curl_easy_setopt(head, CURLOPT_TIMEOUT, 120L);
@@ -491,7 +493,8 @@ std::optional<std::filesystem::path> download_extract(const std::string &url,
 			curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sink);
 			curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, curl_header);
 			curl_easy_setopt(curl, CURLOPT_HEADERDATA, &response_headers);
-			curl_easy_setopt(curl, CURLOPT_USERAGENT, retrieve_data::OSM_USER_AGENT);
+			const auto user_agent = retrieve_data::osm_user_agent();
+			curl_easy_setopt(curl, CURLOPT_USERAGENT, user_agent.c_str());
 			curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "identity");
 			curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
 			curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 30L);

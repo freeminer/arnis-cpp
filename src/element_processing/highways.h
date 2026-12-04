@@ -19,6 +19,10 @@ class FloodFillCache;
 class CoordinateBitmap;
 struct Args;
 enum class WaterDetail;
+namespace road_markings
+{
+class RoadMarkingIndex;
+}
 namespace world_editor
 {
 struct WorldEditor;
@@ -46,6 +50,9 @@ std::optional<double> parse_width_tag_m(
 
 /// Shared highway classification used by surface masks, barriers and signage.
 bool is_carriageway(const std::string &highway_type);
+bool stamps_bridge_square(const ProcessedWay &way);
+std::optional<int> kept_core(const ProcessedWay &way, const std::string &highway_type,
+		double scale, bool narrow_to_paths, const std::function<bool(int, int)> &on_path);
 std::optional<std::string> surface_highway_type(const ProcessedWay &way);
 bool tunnel_renders_at_surface(
 		const ProcessedWay &way, const world_editor::WorldEditor *editor, double scale);
@@ -54,7 +61,21 @@ CoordinateBitmap collect_road_surface_coords(
 		const world_editor::WorldEditor &editor, const ::XZBBox &xzbbox, double scale,
 		WaterDetail water_detail, const CoordinateBitmap *building_footprints = nullptr,
 		const CoordinateBitmap *wall_footprints = nullptr,
-		const CoordinateBitmap *mapped_paths = nullptr);
+		const CoordinateBitmap *mapped_paths = nullptr,
+		CoordinateBitmap *cut_cells = nullptr);
+CoordinateBitmap collect_lowered_street_coords(
+		const std::vector<ProcessedElement> &elements, const ::XZBBox &xzbbox,
+		const CoordinateBitmap &wall_footprints, const world_editor::WorldEditor &editor,
+		double scale, bool enabled,
+		const bridges::BridgeStructureMap *bridge_structures = nullptr);
+CoordinateBitmap collect_square_cells(const std::vector<ProcessedElement> &elements,
+		const CoordinateBitmap &sunk_streets, const ::XZBBox &xzbbox, double scale);
+std::pair<CoordinateBitmap, CoordinateBitmap> collect_sunk_street_adjacent_masks(
+		const std::vector<ProcessedElement> &elements,
+		const world_editor::WorldEditor &editor, const CoordinateBitmap &wall_footprints,
+		const CoordinateBitmap &mapped_paths, CoordinateBitmap &sunk_streets,
+		const CoordinateBitmap &carriageway, const ::XZBBox &xzbbox, double scale,
+		WaterDetail water_detail);
 CoordinateBitmap collect_road_surface_coords(
 		const std::vector<ProcessedElement> &elements,
 		const world_editor::WorldEditor &editor, const ::XZBBox &xzbbox, double scale);
@@ -66,11 +87,15 @@ CoordinateBitmap collect_garden_streets(const std::vector<ProcessedElement> &ele
 		WaterDetail water_detail, const FloodFillCache &flood_fill_cache);
 CoordinateBitmap collect_roads_at_grade(const std::vector<ProcessedElement> &elements,
 		const ::XZBBox &xzbbox, double scale);
+void mark_crossings_for_ground(world_editor::WorldEditor &editor,
+		const std::vector<ProcessedElement> &elements,
+		const crate::road_markings::RoadMarkingIndex &markings, double scale);
 
 /// Canonical terrain-following surface profile shared by road and bridge ramps.
 std::vector<int> road_profile(const world_editor::WorldEditor &editor,
 		const ProcessedWay &way, int block_range, const HighwayConnectivity &connectivity,
-		const std::function<std::optional<int>(int, int)> &pin_at);
+		const std::function<std::optional<int>(int, int)> &pin_at,
+		const std::function<int(int, int)> &hold_at = {});
 /// Stable ground level used for roads meeting at one connected junction.
 int junction_level(const world_editor::WorldEditor &editor, int x, int z);
 

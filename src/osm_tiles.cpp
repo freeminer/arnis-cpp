@@ -325,7 +325,8 @@ std::optional<std::vector<std::uint8_t>> http_range(const std::string &url,
 	curl_easy_setopt(curl, CURLOPT_RANGE, range.c_str());
 	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, append_bytes);
 	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
-	curl_easy_setopt(curl, CURLOPT_USERAGENT, retrieve_data::OSM_USER_AGENT);
+	const auto user_agent = retrieve_data::osm_user_agent();
+	curl_easy_setopt(curl, CURLOPT_USERAGENT, user_agent.c_str());
 	curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
 	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
 	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
@@ -849,7 +850,8 @@ std::optional<osm_parser::RawOsmDocument> fetch_data_from_tiles(
 		curl_easy_setopt(curl, CURLOPT_URL, manifest_url.c_str());
 		curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, append_bytes);
 		curl_easy_setopt(curl, CURLOPT_WRITEDATA, &manifest_bytes);
-		curl_easy_setopt(curl, CURLOPT_USERAGENT, retrieve_data::OSM_USER_AGENT);
+		const auto user_agent = retrieve_data::osm_user_agent();
+		curl_easy_setopt(curl, CURLOPT_USERAGENT, user_agent.c_str());
 		curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
 		curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
 		curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);

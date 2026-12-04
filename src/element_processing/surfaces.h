@@ -16,6 +16,9 @@ std::span<const Block> cycleway_palette(const tags_t &tags);
 std::span<const Block> cycleway_palette(const ProcessedWay &way);
 void set_patches(bool enabled);
 bool patches();
+void set_concrete_pavements(bool enabled);
+bool concrete_pavements();
+Block pavement_block(int x, int z);
 Block patch_surface(int x, int z, std::span<const Block> block_types);
 Block semirandom_surface(int x, int z, std::span<const Block> block_types);
 

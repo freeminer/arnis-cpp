@@ -1,12 +1,21 @@
 #include "fortifications.h"
 
+#include <algorithm>
+#include <cctype>
+
+#include "area_layout.h"
+#include "way_segments.h"
 #include "world_editor.h"
+#include "../clipping.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cctype>
 #include <cstdint>
 #include <deque>
+#include <iterator>
+#include <limits>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -30,6 +39,221 @@ struct CellHash
 
 using CellSet = std::unordered_set<Cell, CellHash>;
 using CellMap = std::unordered_map<Cell, int, CellHash>;
+
+constexpr std::array<std::string_view, 6> PALACES = {
+		"palace", "stately", "manor", "schloss", "chateau", "residence"};
+constexpr std::array<std::string_view, 7> CASTLE_TOWERS = {"defensive", "watchtower",
+		"observation", "lookout", "keep", "bastion", "fortification"};
+constexpr std::array<std::string_view, 10> NOT_MASONRY = {"wood", "timber",
+		"timber_framing", "metal", "steel", "aluminium", "aluminum", "glass", "mirror",
+		"plastic"};
+constexpr std::array<std::string_view, 7> FORTIFIED = {
+		"castle", "fort", "fortress", "tower", "city_gate", "citywalls", "castle_wall"};
+constexpr std::array<std::string_view, 4> CASTLE_TOURISM = {
+		"museum", "attraction", "gallery", "viewpoint"};
+constexpr std::array<std::string_view, 4> MATERIAL_KEYS = {"building:material",
+		"building:facade:material", "facade:material", "building:cladding"};
+
+std::string lowercase_trim(std::string_view value)
+{
+	while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())))
+		value.remove_prefix(1);
+	while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back())))
+		value.remove_suffix(1);
+	std::string result(value);
+	std::transform(result.begin(), result.end(), result.begin(),
+			[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+	return result;
+}
+
+template <std::size_t N>
+bool any_value(std::string_view value, const std::array<std::string_view, N> &allowed)
+{
+	std::size_t begin = 0;
+	while (begin <= value.size()) {
+		const auto end = value.find(';', begin);
+		const auto normalized = lowercase_trim(value.substr(begin,
+				end == std::string_view::npos ? value.size() - begin : end - begin));
+		if (std::find(allowed.begin(), allowed.end(), normalized) != allowed.end())
+			return true;
+		if (end == std::string_view::npos)
+			break;
+		begin = end + 1;
+	}
+	return false;
+}
+
+std::optional<std::string_view> building_tag(const tags_t &tags, std::string_view key)
+{
+	if (const auto it = tags.find(std::string(key)); it != tags.end())
+		return it->second;
+	const auto outline_key = "arnis:outline:" + std::string(key);
+	if (const auto it = tags.find(outline_key); it != tags.end())
+		return it->second;
+	return std::nullopt;
+}
+
+bool closed(const std::vector<ProcessedNode> &nodes)
+{
+	return nodes.size() >= 4 && nodes.front().x == nodes.back().x &&
+		   nodes.front().z == nodes.back().z;
+}
+
+bool nearly_closed(const std::vector<ProcessedNode> &nodes)
+{
+	return nodes.size() >= 4 && std::abs(nodes.front().x - nodes.back().x) <= 1 &&
+		   std::abs(nodes.front().z - nodes.back().z) <= 1;
+}
+
+double ring_area(const std::vector<ProcessedNode> &nodes)
+{
+	if (nodes.size() < 3)
+		return 0.0;
+	double twice = 0.0;
+	for (std::size_t i = 0; i < nodes.size(); ++i) {
+		const auto &a = nodes[i];
+		const auto &b = nodes[(i + 1) % nodes.size()];
+		twice += static_cast<double>(a.x) * b.z - static_cast<double>(b.x) * a.z;
+	}
+	return std::abs(twice) * 0.5;
+}
+
+std::optional<double> rings_area(std::vector<std::vector<ProcessedNode>> outer,
+		std::vector<std::vector<ProcessedNode>> inner)
+{
+	merge_way_segments(outer);
+	merge_way_segments(inner);
+	if (outer.empty())
+		return std::nullopt;
+	const auto whole = [](const auto &rings) {
+		return std::all_of(rings.begin(), rings.end(), [](const auto &ring) {
+			return nearly_closed(ring) &&
+				   std::none_of(ring.begin(), ring.end(), [](const auto &node) {
+					   return clipping::is_invented_node_id(node.id);
+				   });
+		});
+	};
+	if (!whole(outer) || !whole(inner))
+		return std::nullopt;
+	double area = 0.0;
+	for (const auto &ring : outer)
+		area += ring_area(ring);
+	for (const auto &ring : inner)
+		area -= ring_area(ring);
+	return area > 0.0 ? std::optional<double>(area) : std::nullopt;
+}
+
+struct Grounds
+{
+	std::array<int, 4> bounds{};
+	std::vector<std::vector<ProcessedNode>> rings;
+	bool palace{};
+	bool fortress{};
+	std::optional<double> area;
+	double extent{};
+};
+
+std::vector<std::vector<ProcessedNode>> relation_rings(
+		const ProcessedRelation &relation, ProcessedMemberRole role)
+{
+	std::vector<std::vector<ProcessedNode>> rings;
+	for (const auto &member : relation.members)
+		if (member.role == role && member.way && !member.way->nodes.empty())
+			rings.push_back(member.way->nodes);
+	merge_way_segments(rings);
+	return rings;
+}
+
+bool palace_type(std::string_view value)
+{
+	return std::find(PALACES.begin(), PALACES.end(), lowercase_trim(value)) !=
+		   PALACES.end();
+}
+
+bool castle_tower_type(std::string_view value)
+{
+	return any_value(value, CASTLE_TOWERS);
+}
+
+std::optional<std::string> decide_castle_building(const tags_t &tags,
+		const std::vector<ProcessedNode> &ring, const std::vector<Grounds> &grounds,
+		double scale)
+{
+	auto kind = building_tag(tags, "building");
+	if (!kind)
+		kind = building_tag(tags, "building:part");
+	const bool tower = building_tag(tags, "man_made") == "tower" || kind == "tower";
+	const auto tower_type = building_tag(tags, "tower:type");
+	const bool castle_tower = !tower_type || castle_tower_type(*tower_type);
+	bool other_material = false;
+	for (const auto key : MATERIAL_KEYS) {
+		if (const auto material = building_tag(tags, key);
+				material && any_value(*material, NOT_MASONRY)) {
+			other_material = true;
+			break;
+		}
+	}
+	if (!(tower || kind == "yes") || !castle_tower || other_material || !closed(ring))
+		return std::nullopt;
+	const auto point = element_processing::area_layout::interior_point(ring);
+	if (!point)
+		return std::nullopt;
+	const Grounds *inside = nullptr;
+	for (const auto &g : grounds) {
+		if (point->first < g.bounds[0] || point->second < g.bounds[1] ||
+				point->first > g.bounds[2] || point->second > g.bounds[3])
+			continue;
+		std::vector<const std::vector<ProcessedNode> *> rings;
+		rings.reserve(g.rings.size());
+		for (const auto &r : g.rings)
+			rings.push_back(&r);
+		if (!element_processing::area_layout::point_in_rings(rings, *point))
+			continue;
+		const auto key = [](const Grounds &v) {
+			return std::pair(
+					v.area.value_or(std::numeric_limits<double>::infinity()), v.extent);
+		};
+		if (!inside || key(g) < key(*inside))
+			inside = &g;
+	}
+	if (!inside)
+		return std::nullopt;
+	const auto marked_value = [&](std::string_view key) {
+		const auto value = building_tag(tags, key);
+		return value && *value != "no";
+	};
+	const bool marked = marked_value("historic") || marked_value("heritage");
+	const bool other_use =
+			building_tag(tags, "amenity") || building_tag(tags, "shop") ||
+			building_tag(tags, "office") || building_tag(tags, "craft") ||
+			(building_tag(tags, "tourism") &&
+					std::find(CASTLE_TOURISM.begin(), CASTLE_TOURISM.end(),
+							*building_tag(tags, "tourism")) == CASTLE_TOURISM.end());
+	const auto historic = building_tag(tags, "historic");
+	const bool fortified =
+			(historic && std::find(FORTIFIED.begin(), FORTIFIED.end(), *historic) !=
+								 FORTIFIED.end()) ||
+			(tower_type &&
+					any_value(*tower_type,
+							std::array<std::string_view, 5>{"defensive", "watchtower",
+									"keep", "bastion", "fortification"}));
+	constexpr double MAX_GROUNDS_M2 = 100000.0;
+	constexpr double MIN_BUILDING_M2 = 50.0;
+	const auto m2 = [&](double blocks) { return blocks / (scale * scale); };
+	const bool own =
+			inside->area && m2(*inside->area) <= MAX_GROUNDS_M2
+					? marked || (!other_use &&
+										(tower || m2(ring_area(ring)) >= MIN_BUILDING_M2))
+			: inside->fortress ? fortified
+							   : marked || fortified;
+	const auto own_castle_type = building_tag(tags, "castle_type");
+	return own ? std::optional<std::string>(
+						 inside->palace || (own_castle_type &&
+												   palace_type(*own_castle_type))
+								 ? "palace"
+								 : "fort")
+			   : std::nullopt;
+}
 
 std::string_view tag(const tags_t &tags, std::string_view key)
 {
@@ -132,6 +356,105 @@ CellSet every_other(const std::vector<Cell> &faces)
 }
 } // namespace
 
+bool is_castle_grounds(const tags_t &tags)
+{
+	const auto historic = tag(tags, "historic");
+	return (historic == "castle" || historic == "fort" || historic == "fortress") &&
+		   !tags.contains("building") && !tags.contains("building:part");
+}
+
+void mark_grounds_area(tags_t &tags, const std::vector<std::vector<ProcessedNode>> &outer,
+		const std::vector<std::vector<ProcessedNode>> &inner)
+{
+	if (!is_castle_grounds(tags))
+		return;
+	if (const auto area = rings_area(outer, inner))
+		tags.insert_or_assign(GROUNDS_AREA_TAG, std::to_string(*area));
+	else
+		tags.insert_or_assign(GROUNDS_AREA_TAG, "unknown");
+}
+
+void mark_castle_grounds(std::vector<ProcessedElement> &elements, double scale)
+{
+	std::vector<Grounds> grounds;
+	for (const auto &element : elements) {
+		std::vector<std::vector<ProcessedNode>> outer, inner;
+		if (element.is_way() && is_castle_grounds(element.as_way().tags) &&
+				closed(element.as_way().nodes)) {
+			outer.push_back(element.as_way().nodes);
+		} else if (element.is_relation() &&
+				   is_castle_grounds(element.as_relation().tags)) {
+			outer = relation_rings(element.as_relation(), ProcessedMemberRole::Outer);
+			inner = relation_rings(element.as_relation(), ProcessedMemberRole::Inner);
+		} else {
+			continue;
+		}
+		if (outer.empty())
+			continue;
+		std::array<int, 4> bounds{std::numeric_limits<int>::max(),
+				std::numeric_limits<int>::max(), std::numeric_limits<int>::min(),
+				std::numeric_limits<int>::min()};
+		for (const auto &ring : outer)
+			for (const auto &node : ring) {
+				bounds[0] = std::min(bounds[0], node.x);
+				bounds[1] = std::min(bounds[1], node.z);
+				bounds[2] = std::max(bounds[2], node.x);
+				bounds[3] = std::max(bounds[3], node.z);
+			}
+		if (bounds[0] > bounds[2] || bounds[1] > bounds[3])
+			continue;
+		std::optional<double> area;
+		const auto area_tag = element.tags().get(GROUNDS_AREA_TAG);
+		if (!area_tag.empty() && area_tag != "unknown") {
+			try {
+				const double parsed = std::stod(area_tag);
+				if (std::isfinite(parsed) && parsed > 0.0)
+					area = parsed;
+			} catch (...) {
+			}
+		}
+		// Match Rust's parse-or-measure fallback: a missing, invalid, or "unknown"
+		// source area can still be measured from complete local rings.
+		if (!area)
+			area = rings_area(outer, inner);
+		const auto castle_type = tag(element.tags(), "castle_type");
+		outer.insert(outer.end(), std::make_move_iterator(inner.begin()),
+				std::make_move_iterator(inner.end()));
+		grounds.push_back({bounds, std::move(outer),
+				!castle_type.empty() && palace_type(castle_type),
+				tag(element.tags(), "historic") != "castle", area,
+				static_cast<double>(bounds[2] - bounds[0]) * (bounds[3] - bounds[1])});
+	}
+	if (grounds.empty())
+		return;
+	for (auto &element : elements) {
+		tags_t *tags = nullptr;
+		std::vector<ProcessedNode> ring;
+		if (element.is_way()) {
+			auto &way = element.as_way();
+			tags = &way.tags;
+			ring = way.nodes;
+		} else if (element.is_relation() &&
+				   (element.as_relation().tags.contains("building") ||
+						   element.as_relation().tags.contains("building:part"))) {
+			auto &relation = element.as_relation();
+			tags = &relation.tags;
+			auto outer = relation_rings(relation, ProcessedMemberRole::Outer);
+			if (outer.empty())
+				continue;
+			const auto largest = std::max_element(
+					outer.begin(), outer.end(), [](const auto &a, const auto &b) {
+						return ring_area(a) < ring_area(b);
+					});
+			ring = *largest;
+		} else {
+			continue;
+		}
+		if (auto mark = decide_castle_building(*tags, ring, grounds, scale))
+			(*tags)[CASTLE_GROUNDS_TAG] = std::move(*mark);
+	}
+}
+
 bool line_wall(const tags_t &tags)
 {
 	const auto barrier = tag(tags, "barrier");
@@ -155,6 +478,45 @@ std::optional<Kind> kind(const tags_t &tags)
 bool crenellated(const tags_t &tags, Kind kind)
 {
 	return (kind == Kind::Gate || defence(tags)) && !tags.contains("building:part");
+}
+
+bool is_palace_type(std::string_view value)
+{
+	while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())))
+		value.remove_prefix(1);
+	while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back())))
+		value.remove_suffix(1);
+	std::string normalized(value);
+	std::transform(normalized.begin(), normalized.end(), normalized.begin(),
+			[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+	static constexpr std::string_view palace_types[] = {
+			"palace", "stately", "manor", "schloss", "chateau", "residence"};
+	return std::find(std::begin(palace_types), std::end(palace_types), normalized) !=
+		   std::end(palace_types);
+}
+
+bool is_defensive_tower_type(std::string_view value)
+{
+	static constexpr std::string_view defensive_types[] = {
+			"defensive", "watchtower", "keep", "bastion", "fortification"};
+	while (!value.empty()) {
+		const auto separator = value.find(';');
+		auto part = value.substr(0, separator);
+		while (!part.empty() && std::isspace(static_cast<unsigned char>(part.front())))
+			part.remove_prefix(1);
+		while (!part.empty() && std::isspace(static_cast<unsigned char>(part.back())))
+			part.remove_suffix(1);
+		std::string normalized(part);
+		std::transform(normalized.begin(), normalized.end(), normalized.begin(),
+				[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+		if (std::find(std::begin(defensive_types), std::end(defensive_types),
+					normalized) != std::end(defensive_types))
+			return true;
+		if (separator == std::string_view::npos)
+			break;
+		value.remove_prefix(separator + 1);
+	}
+	return false;
 }
 
 void generate(WorldEditor &editor, const Mass &mass)

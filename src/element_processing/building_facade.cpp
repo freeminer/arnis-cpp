@@ -1,6 +1,7 @@
 #include "building_facade.h"
 
 #include "../bresenham.h"
+#include "buildings.h"
 
 #include <algorithm>
 #include <cmath>
@@ -43,13 +44,19 @@ int setback(double scale)
 	return std::clamp(int(std::lround(8.0 * scale)), 8, 24);
 }
 
+int corner_min_seg_len(double scale)
+{
+	return std::max(6, static_cast<int>(6.0 * scale));
+}
+
 std::optional<CornerPlan> detect_corner(const ProcessedWay &element,
 		const std::vector<std::optional<SegmentFacade>> &segments,
-		const PointSet &own_cells, const BuildingContext &context, double scale)
+		const PointSet &own_cells, const BuildingContext &context, double scale,
+		int inset)
 {
 	if (segments.empty())
 		return std::nullopt;
-	const int min_len = std::max(6, int(6.0 * scale));
+	const int min_len = corner_min_seg_len(scale) - 2 * inset;
 	const bool closed = element.nodes.size() > 1 &&
 						element.nodes.front().x == element.nodes.back().x &&
 						element.nodes.front().z == element.nodes.back().z;
@@ -69,8 +76,8 @@ std::optional<CornerPlan> detect_corner(const ProcessedWay &element,
 				j >= element.nodes.size())
 			continue;
 		const auto &vertex = element.nodes[j];
-		const int dx = vertex.x + a.normal.first + b.normal.first;
-		const int dz = vertex.z + a.normal.second + b.normal.second;
+		const int dx = vertex.x + (a.normal.first + b.normal.first) * (1 + inset);
+		const int dz = vertex.z + (a.normal.second + b.normal.second) * (1 + inset);
 		if (own_cells.contains({dx, dz}) || context.building_footprints.contains(dx, dz))
 			continue;
 		const int score = a.road_dist.value_or(std::numeric_limits<int>::max() / 2) +
@@ -80,6 +87,21 @@ std::optional<CornerPlan> detect_corner(const ProcessedWay &element,
 	}
 	return best ? std::optional{best->second} : std::nullopt;
 }
+}
+
+bool ColumnFacade::party_at(int y, int start_y, int cycle) const
+{
+	if (!party || party_top == std::numeric_limits<int>::max())
+		return party;
+	cycle = std::max(cycle, 1);
+	const int value = party_top - start_y + cycle;
+	const int storeys = std::max(0, value / cycle - (value % cycle < 0 ? 1 : 0));
+	return y <= start_y + storeys * cycle;
+}
+
+bool ColumnFacade::party_throughout() const
+{
+	return party && party_top == std::numeric_limits<int>::max();
 }
 
 std::size_t PointHash::operator()(const std::pair<int, int> &point) const noexcept
@@ -96,6 +118,20 @@ FacadePlan FacadePlan::empty()
 bool FacadePlan::is_party(int x, int z) const
 {
 	return !party_columns_.empty() && party_columns_.contains({x, z});
+}
+bool FacadePlan::party_throughout(int x, int z) const
+{
+	return is_party(x, z) && party_top(x, z) == std::numeric_limits<int>::max();
+}
+bool FacadePlan::party_at(int x, int z, int y, int start_y, int cycle) const
+{
+	return is_party(x, z) &&
+		   ColumnFacade{0, true, party_top(x, z)}.party_at(y, start_y, cycle);
+}
+int FacadePlan::party_top(int x, int z) const
+{
+	const auto it = party_tops_.find({x, z});
+	return it == party_tops_.end() ? std::numeric_limits<int>::max() : it->second;
 }
 bool FacadePlan::is_party(int x, int z, int normal_x, int normal_z) const
 {
@@ -115,9 +151,12 @@ void FacadePlan::mark_door_column(int x, int z)
 {
 	door_columns.insert({x, z});
 }
-void FacadePlan::add_party_column(int x, int z, int normal_x, int normal_z)
+void FacadePlan::add_party_column(int x, int z, int normal_x, int normal_z, int party_top)
 {
 	party_columns_.insert({x, z});
+	auto [top, inserted] = party_tops_.try_emplace({x, z}, party_top);
+	if (!inserted)
+		top->second = std::max(top->second, party_top);
 	directional_party_columns_[{x, z}].insert({normal_x, normal_z});
 }
 void FacadePlan::add_street_column(int x, int z)
@@ -128,10 +167,22 @@ void FacadePlan::add_street_column(int x, int z)
 FacadePlan compute_facade_plan(const ProcessedWay &element,
 		const BuildingContext &context, double scale, const PointSet &own_cells)
 {
+	return compute_stepped_facade_plan(element, context, scale, own_cells, 0);
+}
+
+FacadePlan compute_stepped_facade_plan(const ProcessedWay &element,
+		const BuildingContext &context, double scale, const PointSet &own_cells,
+		int inset)
+{
 	if (element.nodes.size() < 3)
 		return FacadePlan::empty();
 	const int outward = outward_side(element.nodes);
+	const int setback_max = setback(scale) + inset;
 	FacadePlan plan;
+	const auto &party_tops = context.party_tops;
+	auto alignment_rng = element.id * 0x9E37'79B9'7F4A'7C15ULL;
+	const double above_share = double(alignment_rng >> 40) / double(1u << 24);
+	const bool opens_above = party_tops && above_share < party_tops->window_share;
 	std::vector<std::vector<std::pair<int, int>>> segment_columns;
 	for (std::size_t i = 1; i < element.nodes.size(); ++i) {
 		const auto &a = element.nodes[i - 1], &b = element.nodes[i];
@@ -150,15 +201,30 @@ FacadePlan compute_facade_plan(const ProcessedWay &element,
 		std::size_t party_count = 0;
 		for (const auto &[x, z] : points) {
 			bool party = false;
+			int party_top = std::numeric_limits<int>::max();
+			std::optional<int> neighbour_top;
 			for (int depth = 1; depth <= 2; ++depth) {
 				const std::pair candidate{
 						x + normal.first * depth, z + normal.second * depth};
-				party |= context.building_footprints.contains(
-								 candidate.first, candidate.second) &&
-						 !own_cells.contains(candidate);
+				if (context.building_footprints.contains(
+							candidate.first, candidate.second) &&
+						!own_cells.contains(candidate)) {
+					party = true;
+					if (opens_above && party_tops) {
+						const auto top = party_tops->top_at(
+								candidate.first, candidate.second, element.id);
+						if (top)
+							neighbour_top =
+									std::max(neighbour_top.value_or(
+													 std::numeric_limits<int>::min()),
+											*top);
+					}
+				}
 			}
 			if (party) {
-				plan.add_party_column(x, z, normal.first, normal.second);
+				if (opens_above && neighbour_top)
+					party_top = *neighbour_top;
+				plan.add_party_column(x, z, normal.first, normal.second, party_top);
 				++party_count;
 			}
 		}
@@ -175,7 +241,7 @@ FacadePlan compute_facade_plan(const ProcessedWay &element,
 		std::optional<int> road_dist;
 		for (const auto &sample : samples) {
 			const auto &[x, z] = points[std::min(sample, points.size() - 1)];
-			for (int distance = 1; distance <= setback(scale); ++distance) {
+			for (int distance = 1; distance <= setback_max; ++distance) {
 				const int px = x + normal.first * distance;
 				const int pz = z + normal.second * distance;
 				if (context.road_mask.contains(px, pz)) {
@@ -228,7 +294,7 @@ FacadePlan compute_facade_plan(const ProcessedWay &element,
 				(current.road_dist == best.road_dist && current.len > best.len))
 			plan.front_segment = i;
 	}
-	plan.corner = detect_corner(element, plan.segments, own_cells, context, scale);
+	plan.corner = detect_corner(element, plan.segments, own_cells, context, scale, inset);
 	return plan;
 }
 }

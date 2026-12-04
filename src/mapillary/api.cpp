@@ -1,6 +1,7 @@
 #include "api.h"
 #include "sfm.h"
 #include "../net.h"
+#include "../retrieve_data.h"
 #include "httpfetch.h"
 
 #include <algorithm>
@@ -189,7 +190,7 @@ Client::Client(cache::Layout cache) : cache_(std::move(cache))
 		request.timeout = graph_api ? graph_timeout_ms : media_timeout_ms;
 		request.connect_timeout =
 				graph_api ? graph_connect_timeout_ms : media_connect_timeout_ms;
-		request.useragent = "Arnis/Cpp (+https://github.com/louis-e/arnis)";
+		request.useragent = retrieve_data::osm_user_agent();
 		request.quiet = true;
 		HTTPFetchResult response;
 		httpfetch_sync(request, response);

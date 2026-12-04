@@ -5,6 +5,8 @@
 #include "../floodfill_cache.h"
 #include "../vehicle_models.h"
 #include "level_crossings.h"
+#include "road_markings.h"
+#include "traffic_lights.h"
 
 #include <array>
 #include <cstddef>
@@ -93,7 +95,9 @@ public:
 			bool drives_on_left, bool stop_at_signals, const ::XZBBox &world,
 			const std::function<int(const ProcessedWay &, int, int)> &surface_y,
 			const std::function<bool(int, int)> &built,
-			const element_processing::level_crossings::BreakMap *crossings = nullptr);
+			const element_processing::level_crossings::BreakMap *crossings = nullptr,
+			const SignalIndex *heads = nullptr,
+			const road_markings::RoadMarkingIndex *painted = nullptr);
 	void place_way(world_editor::WorldEditor &editor, std::uint64_t way) const;
 
 	std::size_t car_count() const { return cars_.size(); }

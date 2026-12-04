@@ -330,7 +330,7 @@ struct StationVoid
 // Render the hall/entrance shell and reserve open volumes before terrain/cave
 // passes. Clear the returned reserved cells after those passes finish.
 std::vector<StationVoid> render_underground_halls(
-		WorldEditor &editor, const TunnelPinIndex &index);
+		WorldEditor &editor, const TunnelPinIndex &index, bool post_apocalyptic = false);
 void clear_underground_voids(WorldEditor &editor, const std::vector<StationVoid> &voids);
 
 } // namespace arnis::stations

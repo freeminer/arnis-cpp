@@ -6,6 +6,7 @@
 #include "surfaces.h"
 #include "raceways.h"
 #include "stations.h"
+#include "road_width.h"
 
 #include <algorithm>
 #include <array>
@@ -33,6 +34,7 @@ struct Road
 	int oneway;
 	bool marked;
 	int half_width;
+	bool square;
 	std::span<const Block> surface;
 	std::vector<std::uint32_t> node_t;
 };
@@ -460,8 +462,60 @@ bool CarriagewayClip::contains(int x, int z) const
 	return std::any_of(centreline.begin(), centreline.end(), [&](const auto &cell) {
 		const auto dx = static_cast<std::int64_t>(x) - cell.first;
 		const auto dz = static_cast<std::int64_t>(z) - cell.second;
-		return std::abs(dx) <= half_width && std::abs(dz) <= half_width;
+		if (std::abs(dx) > half_width || std::abs(dz) > half_width)
+			return false;
+		if (square)
+			return true;
+		const float right =
+				static_cast<float>(dx) *
+						-along.value_or(std::pair<float, float>{0, 0}).second +
+				static_cast<float>(dz) *
+						along.value_or(std::pair<float, float>{0, 0}).first;
+		const int side_half = sides.first == sides.second
+									  ? std::max(sides.first, sides.second)
+							  : right > 0.01f  ? sides.second
+							  : right < -0.01f ? sides.first
+											   : std::max(sides.first, sides.second);
+		return dx * dx + dz * dz <=
+			   static_cast<std::int64_t>(side_half) * side_half + side_half;
 	});
+}
+
+std::optional<int> CarriagewayClip::kept_core(
+		const std::function<bool(int, int)> &on_path) const
+{
+	if (!way)
+		return std::nullopt;
+	const auto highway = way->tags.get("highway");
+	return arnis::highways::kept_core(*way, highway, scale, true, on_path);
+}
+
+bool CarriagewayClip::in_core(int core, int x, int z) const
+{
+	return std::any_of(centreline.begin(), centreline.end(), [&](const auto &cell) {
+		const auto dx = static_cast<std::int64_t>(x) - cell.first;
+		const auto dz = static_cast<std::int64_t>(z) - cell.second;
+		return dx * dx + dz * dz <= static_cast<std::int64_t>(core) * core + core;
+	});
+}
+
+std::optional<std::pair<int, int>> CarriagewayClip::nearest_centre(int x, int z) const
+{
+	if (centreline.empty())
+		return std::nullopt;
+	return *std::min_element(
+			centreline.begin(), centreline.end(), [&](const auto &a, const auto &b) {
+				const auto adx = static_cast<std::int64_t>(x) - a.first;
+				const auto adz = static_cast<std::int64_t>(z) - a.second;
+				const auto bdx = static_cast<std::int64_t>(x) - b.first;
+				const auto bdz = static_cast<std::int64_t>(z) - b.second;
+				return adx * adx + adz * adz < bdx * bdx + bdz * bdz;
+			});
+}
+
+bool CarriagewayClip::verges() const
+{
+	return !way || !road_width::parks_along(way->tags);
 }
 
 RoadMarkingIndex RoadMarkingIndex::build(const std::vector<ProcessedElement> &elements,
@@ -943,12 +997,13 @@ RoadMarkingIndex RoadMarkingIndex::build(const std::vector<ProcessedElement> &el
 			continue;
 		}
 		const auto range = arnis::highways::highway_block_range(highway, way.tags, scale);
+		const bool square = arnis::highways::stamps_bridge_square(way);
 		const auto surface = arnis::highways::surface_palette_view(highway, way.tags);
 		const auto [rank, link] = road_class(highway);
 		roads.push_back({&way, rank, link, is_roundabout(way.tags),
 				oneway_sign_impl(highway, way.tags),
 				arnis::highways::lane_marking_count(highway, way.tags) >= 2, range,
-				std::move(surface), node_path_index(way)});
+				square, std::move(surface), node_path_index(way)});
 	}
 	// A crossing way can share its crossing markings with a highway=node. Only
 	// road nodes are authoritative; a tag on an unrelated footpath node does not
@@ -1059,6 +1114,22 @@ RoadMarkingIndex RoadMarkingIndex::build(const std::vector<ProcessedElement> &el
 							centreline.emplace_back(cell.x, cell.z);
 				CarriagewayClip clip;
 				clip.half_width = road.half_width;
+				clip.square = road.square;
+				clip.way = road.way;
+				clip.scale = scale;
+				const auto highway = road.way->tags.get("highway");
+				clip.kerb = road_width::road_halves(highway, road.way->tags, scale).kerb;
+				clip.sides = road_width::kerb_sides(highway, road.way->tags, scale);
+				if (road.way->nodes.size() >= 2) {
+					const auto &a = road.way->nodes[ni == 0 ? 0 : ni - 1];
+					const auto &b =
+							road.way->nodes[std::min(ni + 1, road.way->nodes.size() - 1)];
+					const float dx = static_cast<float>(b.x - a.x);
+					const float dz = static_cast<float>(b.z - a.z);
+					const float length = std::hypot(dx, dz);
+					if (length > 0.0f)
+						clip.along = std::pair<float, float>{dx / length, dz / length};
+				}
 				clip.surface = road.surface;
 				clip.centreline = std::move(centreline);
 				result.crossings_[crossing->id].push_back(clip);
@@ -1671,6 +1742,28 @@ RoadMarkingIndex RoadMarkingIndex::build(const std::vector<ProcessedElement> &el
 								  }),
 				marks.marks.end());
 	}
+	// Like Rust's RoadMarkingIndex, resolve transverse stop marks to the exact
+	// painted cell and local direction only after the marks have been deduplicated.
+	for (const auto &road : roads) {
+		const auto marks_it = result.ways_.find(road.way->id);
+		if (marks_it == result.ways_.end())
+			continue;
+		const auto cells = way_cells(*road.way);
+		for (const auto &mark : marks_it->second.marks) {
+			if (mark.kind != TransverseMark::Kind::Stop || mark.t >= cells.size())
+				continue;
+			const std::size_t t = mark.t;
+			const std::size_t a = t == 0 ? 0 : t - 1;
+			const std::size_t b = std::min(t + 1, cells.size() - 1);
+			const float dx = static_cast<float>(cells[b].first - cells[a].first);
+			const float dz = static_cast<float>(cells[b].second - cells[a].second);
+			const float length = std::hypot(dx, dz);
+			if (length <= 1e-9f)
+				continue;
+			result.stop_lines_[road.way->id].push_back({cells[t].first, cells[t].second,
+					dx / length, dz / length, mark.side});
+		}
+	}
 	return result;
 }
 
@@ -1678,6 +1771,12 @@ const WayMarks *RoadMarkingIndex::way(std::uint64_t id) const
 {
 	const auto it = ways_.find(id);
 	return it == ways_.end() ? nullptr : &it->second;
+}
+
+const std::vector<StopLine> *RoadMarkingIndex::stop_lines(std::uint64_t id) const
+{
+	const auto it = stop_lines_.find(id);
+	return it == stop_lines_.end() ? nullptr : &it->second;
 }
 
 const std::vector<CarriagewayClip> *RoadMarkingIndex::crossing_clips(

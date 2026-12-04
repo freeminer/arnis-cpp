@@ -1037,6 +1037,7 @@ TerrainHints terrain_hints_in(const osm_parser::RawOsmDocument &data, double sca
 	auto ways = terrain_ways_in(data, include_graded, include_roads);
 	hints.bores = std::move(ways.bores);
 	hints.graded = std::move(ways.graded);
+	hints.bore_lift = include_structures;
 	if (include_models)
 		hints.tall_models = tall_models_in(data);
 	if (include_structures) {

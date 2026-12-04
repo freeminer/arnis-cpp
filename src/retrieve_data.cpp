@@ -6,6 +6,8 @@
 #include "osm_pbf_cache.h"
 #include "one_world.h"
 #include "telemetry.h"
+#include "porting.h"
+#include "version.h"
 #include <algorithm>
 #include <cctype>
 #include <curl/curl.h>
@@ -26,6 +28,20 @@
 
 namespace arnis::retrieve_data
 {
+
+std::string osm_user_agent()
+{
+	std::string result = "Arnis/Cpp";
+	result += " (+https://github.com/louis-e/arnis; build/";
+	result += g_version_hash ? g_version_hash : "unknown";
+	result += "; ";
+	result += porting::get_sysinfo();
+	// This C++ implementation runs in-process in Freeminer rather than as
+	// Arnis' standalone CLI, so all of its OSM requests are application requests.
+	result += "; app)";
+	return result;
+}
+
 namespace
 {
 size_t area_name_write(void *contents, size_t size, size_t count, void *user)
@@ -544,7 +560,8 @@ std::optional<std::string> fetch_area_name(double lat, double lon)
 	curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
 	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, area_name_write);
 	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
-	curl_easy_setopt(curl, CURLOPT_USERAGENT, OSM_USER_AGENT);
+	const auto user_agent = osm_user_agent();
+	curl_easy_setopt(curl, CURLOPT_USERAGENT, user_agent.c_str());
 	// Match reqwest/curl --compressed in the Rust downloader.  libcurl then
 	// advertises compression and transparently decodes gzip/zstd responses.
 	curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");

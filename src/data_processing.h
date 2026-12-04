@@ -45,14 +45,23 @@ enum class WorldFormat
 	LuantiWorld,
 	HytaleWorld
 };
+// Internal Y ceiling of Hytale's 320-block column after its -64 storage offset.
+inline constexpr std::int32_t HYTALE_MAX_Y = 383;
 using OutlineSuppression =
 		std::unordered_set<std::pair<std::string, std::uint64_t>, PairHashStringUint>;
 using PartGroups = std::unordered_map<std::uint64_t, std::uint64_t>;
+using RelationPartGroups = std::unordered_map<std::uint64_t, std::uint64_t>;
 
 struct PreparedBuildingData
 {
 	OutlineSuppression outline_suppression;
 	PartGroups part_groups;
+	RelationPartGroups relation_part_groups;
+	// Rust's parser propagates outline/relation tags to way and relation parts
+	// before feature processing. Keep the resulting additions separate so host-
+	// prepared inputs and the in-pipeline path apply identical tags.
+	std::unordered_map<std::uint64_t, tags_t> inherited_way_tags;
+	std::unordered_map<std::uint64_t, tags_t> inherited_relation_tags;
 	// Masonry facade tags mapped on an outline/relation are inherited by
 	// untagged building parts in the same prepared group, as in Rust parsing.
 	std::unordered_map<std::uint64_t, tags_t> inherited_facade_tags;
@@ -151,6 +160,7 @@ inline bool valid_generation_options(const GenerationOptions &o, const Args &bas
 	adapted.props_min_scale = o.props_min_scale;
 	adapted.bedrock = is_bedrock(o.format);
 	adapted.luanti = is_luanti(o.format);
+	adapted.hytale = o.format == WorldFormat::HytaleWorld;
 	if (!adapted.valid())
 		return false;
 #if !defined(USE_ARROW) || !USE_ARROW

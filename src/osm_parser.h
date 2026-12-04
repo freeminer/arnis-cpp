@@ -6,6 +6,7 @@
 #include <istream>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace arnis::osm_parser
@@ -86,6 +87,16 @@ std::optional<std::int32_t> building_start_year(const tags_t &tags);
 std::optional<std::int32_t> building_year_for_parts(const tags_t &tags);
 bool is_housing_type(const tags_t &tags);
 bool part_covers_ground(const tags_t &tags);
+inline std::optional<std::string_view> building_tag(
+		const tags_t &tags, std::string_view key)
+{
+	if (const auto it = tags.find(std::string(key)); it != tags.end())
+		return it->second;
+	const auto outline_key = "arnis:outline:" + std::string(key);
+	if (const auto it = tags.find(outline_key); it != tags.end())
+		return it->second;
+	return std::nullopt;
+}
 std::uint64_t seed_with_metadata(std::uint64_t seed, StyleHint hint,
 		std::optional<std::int32_t> year, bool residential);
 StyleHint building_style_hint(const tags_t &tags);

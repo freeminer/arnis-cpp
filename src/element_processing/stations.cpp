@@ -3599,7 +3599,7 @@ TunnelPinIndex underground_track_pins(const std::vector<ProcessedElement> &eleme
 }
 
 std::vector<StationVoid> render_underground_halls(
-		WorldEditor &editor, const TunnelPinIndex &index)
+		WorldEditor &editor, const TunnelPinIndex &index, bool post_apocalyptic)
 {
 	static const std::vector<Block> rails{RAIL, RAIL_NORTH_SOUTH, RAIL_EAST_WEST,
 			RAIL_ASCENDING_EAST, RAIL_ASCENDING_WEST, RAIL_ASCENDING_NORTH,
@@ -3618,16 +3618,48 @@ std::vector<StationVoid> render_underground_halls(
 	{
 		int x, z, lo, hi;
 		Block wall;
+		bool aged{};
 	};
 	std::vector<VoidRange> voids;
 	const auto [x0, z0, x1, z1] = editor.bounds();
 	const auto overlaps = [=](const std::array<int, 4> &box) {
 		return box[0] <= x1 && box[2] >= x0 && box[1] <= z1 && box[3] >= z0;
 	};
+	const auto aged = [post_apocalyptic](Block block, int x, int y, int z) {
+		if (!post_apocalyptic)
+			return block;
+		// Match Rust's Euclidean 3-block patches, including for negative world
+		// coordinates. structure_kit::mix is the same stable 64-bit mixer.
+		const auto div3 = [](int v) { return v / 3 - (v < 0 && v % 3 != 0 ? 1 : 0); };
+		const auto patch = structure_kit::mix(
+				static_cast<std::uint64_t>(static_cast<std::int64_t>(div3(x))),
+				static_cast<std::uint64_t>(static_cast<std::int64_t>(div3(z))));
+		const auto roll =
+				structure_kit::mix(
+						patch, static_cast<std::uint64_t>(static_cast<std::int64_t>(y))) %
+				100;
+		if (block == SMOOTH_QUARTZ || block == QUARTZ_BLOCK || block == QUARTZ_BRICKS ||
+				block == WHITE_CONCRETE || block == WHITE_TERRACOTTA) {
+			if (roll < 20)
+				return CALCITE;
+			if (roll < 28)
+				return DRIPSTONE_BLOCK;
+		} else if (block == CALCITE) {
+			if (roll < 22)
+				return DRIPSTONE_BLOCK;
+		} else if (block == SMOOTH_STONE || block == POLISHED_ANDESITE ||
+				   block == LIGHT_GRAY_CONCRETE || block == GRAY_CONCRETE) {
+			if (roll < 25)
+				return MOSSY_COBBLESTONE;
+		} else if (block == POLISHED_DEEPSLATE && roll < 25) {
+			return CRACKED_DEEPSLATE_TILES;
+		}
+		return block;
+	};
 	const auto open_void = [&](int x, int z, int lo, int hi, Block wall) {
 		if (lo > hi || !editor.in_bounds(x, z))
 			return;
-		voids.push_back({x, z, lo, hi, wall});
+		voids.push_back({x, z, lo, hi, wall, post_apocalyptic});
 		for (int y = lo; y <= hi; ++y)
 			editor.set_block_absolute(LIGHT, x, y, z, std::nullopt, rails);
 	};
@@ -3647,33 +3679,36 @@ std::vector<StationVoid> render_underground_halls(
 			const auto put = [&](Block block, int y) {
 				editor.set_block_absolute(block, x, y, z, std::nullopt, rails);
 			};
+			const auto wear = [&](Block block, int y) { return aged(block, x, y, z); };
+			const Block ceiling =
+					cell.light && !post_apocalyptic ? SEA_LANTERN : wear(style[1], roof);
 			switch (cell.part) {
 			case TunnelHallPart::Wall:
 				put(POLISHED_DEEPSLATE, floor);
-				put(style[4], floor + 1);
+				put(wear(style[4], floor + 1), floor + 1);
 				for (int y = floor + 2; y < roof; ++y)
-					put(y == floor + 3 ? hall.accent : style[0], y);
-				put(style[1], roof);
+					put(y == floor + 3 ? hall.accent : wear(style[0], y), y);
+				put(wear(style[1], roof), roof);
 				break;
 			case TunnelHallPart::Portal:
 				put(POLISHED_DEEPSLATE, floor);
 				open_void(x, z, floor + 1, floor + 4, style[0]);
-				put(style[0], floor + 5);
-				put(style[1], roof);
+				put(wear(style[0], floor + 5), floor + 5);
+				put(wear(style[1], roof), roof);
 				break;
 			case TunnelHallPart::Trackbed:
 				put(POLISHED_DEEPSLATE, floor);
 				open_void(x, z, floor + 1, roof - 1, style[0]);
-				put(cell.light ? SEA_LANTERN : style[1], roof);
+				put(ceiling, roof);
 				break;
 			case TunnelHallPart::Platform:
 				put(POLISHED_DEEPSLATE, floor);
 				put(cell.deck == TunnelHallDeck::Edge		? POLISHED_ANDESITE
 						: cell.deck == TunnelHallDeck::Line ? WHITE_CONCRETE
-															: style[2],
+															: wear(style[2], floor + 1),
 						floor + 1);
 				open_void(x, z, floor + 2, roof - 1, style[0]);
-				put(cell.light ? SEA_LANTERN : style[1], roof);
+				put(ceiling, roof);
 				break;
 			}
 		}
@@ -3697,8 +3732,8 @@ std::vector<StationVoid> render_underground_halls(
 			switch (cell.prop) {
 			case TunnelHallProp::Pillar:
 				for (int py = y; py < roof; ++py)
-					editor.set_block_absolute(
-							style[3], cell.x, py, cell.z, std::nullopt, rails);
+					editor.set_block_absolute(aged(style[3], cell.x, py, cell.z), cell.x,
+							py, cell.z, std::nullopt, rails);
 				break;
 			case TunnelHallProp::Bench: {
 				BlockWithProperties near_{
@@ -3752,10 +3787,11 @@ std::vector<StationVoid> render_underground_halls(
 			const auto put = [&](Block block, int y) {
 				editor.set_block_absolute(block, x, y, z, std::nullopt, rails);
 			};
+			const auto wear = [&](Block block, int y) { return aged(block, x, y, z); };
 			switch (cell.part) {
 			case TunnelEntrancePart::Stair: {
 				for (int y = cell.base; y < cell.y; ++y)
-					put(style[0], y);
+					put(wear(style[0], y), y);
 				BlockWithProperties stair{POLISHED_ANDESITE_STAIRS,
 						BlockWithProperties::Properties{
 								{"facing", stair_facing(cell.facing)},
@@ -3763,7 +3799,7 @@ std::vector<StationVoid> render_underground_halls(
 				editor.set_block_with_properties_absolute(
 						stair, x, cell.y, z, std::nullopt, rails);
 				if (cell.has_top)
-					put(style[1], cell.top);
+					put(wear(style[1], cell.top), cell.top);
 				break;
 			}
 			case TunnelEntrancePart::Wall: {
@@ -3771,24 +3807,27 @@ std::vector<StationVoid> render_underground_halls(
 				for (int y = cell.base; y <= top; ++y)
 					put(!cell.has_top && y == top ? SMOOTH_STONE
 							: y == cell.base + 2  ? entrance.accent
-												  : style[0],
+												  : wear(style[0], y),
 							y);
 				break;
 			}
 			case TunnelEntrancePart::Walk:
-				put(style[2], cell.y);
-				put(cell.light ? SEA_LANTERN : style[1], cell.y + WALK_HEIGHT);
+				put(wear(style[2], cell.y), cell.y);
+				put(cell.light && !post_apocalyptic
+								? SEA_LANTERN
+								: wear(style[1], cell.y + WALK_HEIGHT),
+						cell.y + WALK_HEIGHT);
 				break;
 			case TunnelEntrancePart::HallStair: {
 				for (int y = cell.base; y < cell.y; ++y)
-					put(style[2], y);
+					put(wear(style[2], y), y);
 				BlockWithProperties stair{POLISHED_ANDESITE_STAIRS,
 						BlockWithProperties::Properties{
 								{"facing", stair_facing(cell.facing)},
 								{"half", "bottom"}}};
 				editor.set_block_with_properties_absolute(
 						stair, x, cell.y, z, std::nullopt, rails);
-				put(style[1], cell.top + 1);
+				put(wear(style[1], cell.top + 1), cell.top + 1);
 				break;
 			}
 			case TunnelEntrancePart::Glass:
@@ -3846,12 +3885,14 @@ std::vector<StationVoid> render_underground_halls(
 				continue;
 			const int top = std::min(v.hi, editor.get_ground_level(nx, nz) - crust);
 			for (int y = v.lo; y <= top; ++y)
-				editor.set_block_absolute(v.wall, nx, y, nz);
+				editor.set_block_absolute(
+						v.aged ? aged(v.wall, nx, y, nz) : v.wall, nx, y, nz);
 		}
 		const int top = editor.get_ground_level(v.x, v.z) - crust;
 		for (const int y : {v.lo - 1, v.hi + 1})
 			if (y <= top)
-				editor.set_block_absolute(v.wall, v.x, y, v.z);
+				editor.set_block_absolute(
+						v.aged ? aged(v.wall, v.x, y, v.z) : v.wall, v.x, y, v.z);
 	}
 	std::vector<StationVoid> reserved;
 	reserved.reserve(voids.size());

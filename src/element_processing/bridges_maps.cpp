@@ -1075,7 +1075,7 @@ BridgeStructureMap BridgeStructureMap::build(
 		const std::vector<ProcessedElement> &elements, const WorldEditor &editor,
 		const bridge_styles::BridgeOutlineIndex &outlines, double scale)
 {
-	const auto connectivity = highways::build_highway_connectivity_map(elements);
+	const auto connectivity = highways::build_highway_connectivity_map(elements, scale);
 	return build(elements, editor, connectivity, outlines, scale);
 }
 

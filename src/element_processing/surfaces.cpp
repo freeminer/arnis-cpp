@@ -2,6 +2,7 @@
 
 #include "../unicode_text.h"
 #include "../ground_generation.h"
+#include "../land_cover/land_cover.h"
 
 #include <cstdint>
 #include <algorithm>
@@ -15,6 +16,7 @@ namespace arnis::surfaces
 namespace
 {
 std::atomic<bool> g_patches{false};
+std::atomic<bool> g_concrete_pavements{false};
 constexpr std::uint32_t PATCH_SALT = 0x5A7FACE5u;
 } // namespace
 
@@ -26,6 +28,43 @@ void set_patches(bool enabled)
 bool patches()
 {
 	return g_patches.load(std::memory_order_relaxed);
+}
+
+void set_concrete_pavements(bool enabled)
+{
+	g_concrete_pavements.store(enabled, std::memory_order_relaxed);
+}
+
+bool concrete_pavements()
+{
+	return g_concrete_pavements.load(std::memory_order_relaxed);
+}
+
+Block pavement_block(int x, int z)
+{
+	using namespace block_definitions;
+	if (!concrete_pavements())
+		return SMOOTH_STONE;
+	// Keep the same stable world-coordinate mix as Rust: broad concrete flags,
+	// interrupted by small andesite stains rather than independent random noise.
+	switch (land_cover::coord_hash(x, z) % 23) {
+	case 0:
+	case 1:
+	case 2:
+	case 3:
+	case 4:
+	case 5:
+	case 6:
+	case 7:
+	case 8:
+		return ANDESITE;
+	case 9:
+	case 10:
+	case 11:
+		return SMOOTH_STONE;
+	default:
+		return LIGHT_GRAY_CONCRETE_POWDER;
+	}
 }
 
 std::span<const Block> get_blocks_for_surface(const std::string &surface_type)

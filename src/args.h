@@ -314,6 +314,11 @@ struct Args
 	bool bedrock{false};
 	// Select the Luanti-compatible output path when embedding Arnis as a library.
 	bool luanti{false};
+	// Hytale is a sandbox output: no Minecraft packs/entities or auto-fitted height.
+	// Set by the native output adapter when WorldFormat::HytaleWorld is selected.
+	bool hytale{false};
+	bool sandbox() const { return luanti || hytale; }
+	bool java() const { return !bedrock && !sandbox(); }
 	// Keep terrain under the vanilla ceiling instead of automatically extending it.
 	bool vanilla_height{false};
 
@@ -384,6 +389,9 @@ struct Args
 	bool legacy_terrain{false};
 	// Match Rust's optional coherent multi-block paving/asphalt palettes.
 	bool surface_patches{false};
+	// Lower eligible at-grade town streets by one block beside their sidewalks.
+	// Rust defaults this on; One World runs deliberately disable it at dispatch.
+	bool lowered_streets{true};
 	// Optional final-world transformations introduced by Rust: environmental
 	// winter dressing and post-apocalyptic ruins/overgrowth.
 	bool winter{false};
@@ -615,6 +623,9 @@ struct Args
 	int64_t world_time{6000};
 	WorldType world_type{WorldType::Void};
 	SignageLevel signage{SignageLevel::Basic};
+	// Measure one map-wide turn from the complete OSM area before rotation.
+	// Chunked hosts must settle this once per job, not once per chunk.
+	bool align_to_streets{false};
 	// Java backend extras mirrored from Rust. Entity generation is opt-in.
 	bool traffic_lights{false};
 	// Optional Java data-pack extras. The library API carries the same requested
@@ -668,7 +679,7 @@ struct Args
 		if (min_y || max_y) {
 			constexpr std::int32_t vanilla_min_y = -64;
 			constexpr std::int32_t vanilla_max_y = 319;
-			if (!disable_height_limit || bedrock || luanti)
+			if (!disable_height_limit || !java())
 				return "--min-y/--max-y set the range of the extended build height: Java worlds only.";
 			if (one_world_enabled())
 				return "--min-y/--max-y do not combine with --one-world: the world fixes its own build height.";
@@ -716,8 +727,10 @@ struct Args
 			return "world time must be between 0 and 23999";
 		if (vanilla_height && disable_height_limit)
 			return "--vanilla-height conflicts with --disable-height-limit";
-		if (bedrock && luanti)
-			return "Bedrock and Luanti output cannot both be enabled";
+		if (static_cast<int>(bedrock) + static_cast<int>(luanti) +
+						static_cast<int>(hytale) >
+				1)
+			return "Pick one of --bedrock, --luanti and --hytale.";
 		const std::pair<bool, const char *> java_pack_extras[]{
 				{pause_menu, "--pause-menu"},
 				{discoveries, "--discoveries"},
@@ -728,14 +741,14 @@ struct Args
 				{moving_vehicles_enabled(), "--moving-vehicles"},
 				{pedestrians, "--pedestrians"},
 		};
-		if (bedrock || luanti) {
+		if (!java()) {
 			for (const auto &[enabled, flag] : java_pack_extras) {
 				// Bedrock moving vehicles are generated as an add-on, not a Java
 				// data pack. Luanti has no equivalent backend support.
 				if (enabled &&
 						!(bedrock && std::string_view(flag) == "--moving-vehicles"))
 					return std::string(flag) +
-						   " runs from a Java Edition data pack and is not available for Bedrock or Luanti worlds.";
+						   " runs from a Java Edition data pack and is not available for Bedrock, Luanti or Hytale worlds.";
 			}
 		}
 		if (one_world_enabled()) {
@@ -766,14 +779,20 @@ struct Args
 		if (climate_mode == climate::ClimateMode::PerPosition &&
 				std::abs(rotation) > std::numeric_limits<double>::epsilon())
 			return "per-position climate does not support rotation";
+		if (align_to_streets &&
+				std::abs(rotation) > std::numeric_limits<double>::epsilon())
+			return "--align-to-streets measures the turn itself; drop --rotation.";
+		if (align_to_streets && climate_mode == climate::ClimateMode::PerPosition)
+			return "--climate-mode per-position does not support --align-to-streets.";
 		const int floor = (disable_height_limit && !bedrock && !luanti
 										  ? (tall_range ? tall_range->first : -2032)
 										  : -64) +
 						  2;
-		const int top = !disable_height_limit || luanti ? 319
-						: bedrock						? 511
-						: tall_range					? tall_range->second
-														: 2031;
+		const int top = hytale							  ? 255
+						: !disable_height_limit || luanti ? 319
+						: bedrock						  ? 511
+						: tall_range					  ? tall_range->second
+														  : 2031;
 		const int ceiling = top - 15;
 		if (ground_level < floor || ground_level > ceiling)
 			return "--ground-level must be between " + std::to_string(floor) + " and " +
@@ -781,15 +800,19 @@ struct Args
 				   std::to_string(ground_level) + ").";
 		if (legacy_terrain && mode == GenerationMode::GeoOnly)
 			return "legacy terrain cannot be combined with geo-only mode";
-		if (map_preview && luanti)
-			return "map preview is not supported for Luanti output";
-		if (mob_spawning_enabled(mob_spawning) && luanti)
-			return "--mob-spawning is not available for Luanti worlds.";
+		if (map_preview && sandbox())
+			return "--map-preview is not supported for Luanti or Hytale worlds.";
+		if (mob_spawning_enabled(mob_spawning) && sandbox())
+			return "--mob-spawning is not available for Luanti or Hytale worlds.";
+		if (hytale && disable_height_limit)
+			return "--disable-height-limit is not available for Hytale worlds.";
 		if (one_world_enabled() &&
-				(bedrock || luanti || !is_earth(body) ||
+				(!java() || !is_earth(body) ||
 						std::abs(rotation) > std::numeric_limits<double>::epsilon() ||
 						mapillary_probe))
 			return "One World mode conflicts with the selected format, body, rotation, or Mapillary probe";
+		if (one_world_enabled() && align_to_streets)
+			return "--one-world keeps the world aligned to real-world coordinates; drop --align-to-streets.";
 		if (!one_world_enabled() && world_name)
 			return "--world-name only applies to --one-world.";
 		if (!one_world_enabled() && origin)
@@ -809,11 +832,11 @@ struct Args
 			return "facade pixel size must be 4, 8, 16, or 32";
 		if (mapillary_facade_debug_walls.size() > 4096)
 			return "Mapillary facade debug wall list exceeds 4096 characters";
-		if (mapillary_facades_wanted() && (bedrock || luanti) &&
+		if (mapillary_facades_wanted() && !java() &&
 				facade_mode_places_displays(mapillary_facade_mode))
-			return "Mapillary photo facades are incompatible with Bedrock/Luanti output";
-		if (building_facades && (bedrock || luanti))
-			return "building facades are incompatible with Bedrock/Luanti output";
+			return "Mapillary photo facades are incompatible with Bedrock/Luanti/Hytale output";
+		if (building_facades && !java())
+			return "building facades are incompatible with Bedrock/Luanti/Hytale output";
 		if (building_facades_dir) {
 			std::error_code ec;
 			if (!std::filesystem::is_directory(*building_facades_dir, ec))
@@ -844,8 +867,8 @@ struct Args
 			return "cave asset pack is missing cave_pack.json";
 		if (cave_zone_map_step && !cave_preview)
 			return "cave-zone-map step requires a cave-zone preview";
-		if (cave_preview && rotation != 0.0)
-			return "cave-zone preview does not support rotation";
+		if (cave_preview && (rotation != 0.0 || align_to_streets))
+			return "cave-zone preview does not support --rotation or --align-to-streets.";
 		if (!mapillary_facade_debug_walls.empty() && !mapillary_facade_debug_dir)
 			return "Mapillary facade debug walls require a debug output directory";
 		if (mapillary_facade_debug_dir && !mapillary_pipeline_on())

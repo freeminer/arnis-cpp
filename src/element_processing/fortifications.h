@@ -4,11 +4,20 @@
 
 #include <functional>
 #include <optional>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 namespace arnis::fortifications
 {
+
+inline constexpr const char *CASTLE_GROUNDS_TAG = "arnis:castle_grounds";
+inline constexpr const char *GROUNDS_AREA_TAG = "arnis:grounds_area";
+
+bool is_castle_grounds(const tags_t &tags);
+void mark_grounds_area(tags_t &tags, const std::vector<std::vector<ProcessedNode>> &outer,
+		const std::vector<std::vector<ProcessedNode>> &inner);
+void mark_castle_grounds(std::vector<ProcessedElement> &elements, double scale);
 
 enum class Kind
 {
@@ -19,6 +28,8 @@ enum class Kind
 bool line_wall(const tags_t &tags);
 std::optional<Kind> kind(const tags_t &tags);
 bool crenellated(const tags_t &tags, Kind kind);
+bool is_palace_type(std::string_view value);
+bool is_defensive_tower_type(std::string_view value);
 
 struct Mass
 {

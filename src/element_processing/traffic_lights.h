@@ -60,6 +60,12 @@ private:
 class SignalIndex
 {
 public:
+	struct Ground
+	{
+		std::function<bool(int, int)> stands;
+		std::function<bool(int, int)> lane;
+	};
+
 	enum class Kind : std::uint8_t
 	{
 		Car,
@@ -74,9 +80,16 @@ public:
 			const std::vector<ProcessedElement> &elements, double scale,
 			bool drives_on_left, const RoadMaskBitmap &road_mask,
 			const RoadMaskBitmap &mapped_paths, bool cycling);
+	static std::shared_ptr<const SignalIndex> build(
+			const std::vector<ProcessedElement> &elements, double scale,
+			bool drives_on_left, const RoadMaskBitmap &road_mask,
+			const RoadMaskBitmap &mapped_paths, Ground ground, bool cycling);
 
 	bool place_node(world_editor::WorldEditor &editor, const ProcessedNode &node,
 			const std::function<int(int, int)> &base_y) const;
+	/// True when a planned car head within reach faces the approaching traffic.
+	bool shows(std::pair<double, double> at, std::pair<double, double> facing,
+			double scale) const;
 
 private:
 	struct Head

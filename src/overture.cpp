@@ -234,7 +234,8 @@ std::vector<std::string> fetch_overture_release_listing()
 	curl_easy_setopt(curl, CURLOPT_URL, listing_url);
 	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, release_listing_write);
 	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
-	curl_easy_setopt(curl, CURLOPT_USERAGENT, retrieve_data::OSM_USER_AGENT);
+	const auto user_agent = retrieve_data::osm_user_agent();
+	curl_easy_setopt(curl, CURLOPT_USERAGENT, user_agent.c_str());
 	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
 	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
 	long status = 0;
@@ -1402,7 +1403,8 @@ std::optional<std::string> http_get_bytes(const std::string &url)
 	curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
 	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, binary_write);
 	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
-	curl_easy_setopt(curl, CURLOPT_USERAGENT, retrieve_data::OSM_USER_AGENT);
+	const auto user_agent = retrieve_data::osm_user_agent();
+	curl_easy_setopt(curl, CURLOPT_USERAGENT, user_agent.c_str());
 	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
 	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 20L);
 	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 90L);
@@ -1432,7 +1434,8 @@ std::optional<std::uint64_t> parquet_file_size(
 		return std::nullopt;
 	curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
 	curl_easy_setopt(curl, CURLOPT_NOBODY, 1L);
-	curl_easy_setopt(curl, CURLOPT_USERAGENT, retrieve_data::OSM_USER_AGENT);
+	const auto user_agent = retrieve_data::osm_user_agent();
+	curl_easy_setopt(curl, CURLOPT_USERAGENT, user_agent.c_str());
 	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
 	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 20L);
 	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 45L);
@@ -1477,7 +1480,8 @@ std::optional<std::vector<std::uint8_t>> fetch_parquet_range(const std::string &
 		curl_easy_setopt(curl, CURLOPT_RANGE, range.c_str());
 		curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, binary_write);
 		curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
-		curl_easy_setopt(curl, CURLOPT_USERAGENT, retrieve_data::OSM_USER_AGENT);
+		const auto user_agent = retrieve_data::osm_user_agent();
+		curl_easy_setopt(curl, CURLOPT_USERAGENT, user_agent.c_str());
 		curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
 		curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 20L);
 		curl_easy_setopt(curl, CURLOPT_TIMEOUT, 90L);

@@ -41,7 +41,9 @@ constexpr std::size_t MAX_NEAR = 120;
 constexpr double SPOT_CELL = 64.0;
 constexpr std::size_t LANES_PER_LINE = 256;
 constexpr std::size_t SPOT_CELLS_PER_LINE = 256;
-constexpr double STOP_BACK = 1.5;
+constexpr double STOP_BACK = 0.5;
+constexpr double LINE_GAP = 1.0;
+constexpr double LINE_REACH = 40.0;
 constexpr double JUNCTION_KMH = 25.0;
 constexpr double LANE_END_KMH = 32.0;
 constexpr double LANE_END_REACH = 10.0;
@@ -155,6 +157,8 @@ auto weighted_pick(const Choices &choices, std::uint64_t roll)
 	return choices.front();
 }
 
+std::optional<std::pair<double, double>> unit(double x, double z);
+
 struct Path
 {
 	std::vector<std::pair<double, double>> points;
@@ -177,6 +181,63 @@ struct Path
 		const double span = at[k] - at[k - 1];
 		const double t = span > 0.0 ? (distance - at[k - 1]) / span : 0.0;
 		return {ax + (bx - ax) * t, az + (bz - az) * t};
+	}
+	std::optional<std::tuple<double, double, double>> project(
+			std::pair<double, double> p) const
+	{
+		std::optional<std::tuple<double, double, double>> best;
+		for (std::size_t k = 0; k + 1 < points.size(); ++k) {
+			const auto [ax, az] = points[k];
+			const auto [bx, bz] = points[k + 1];
+			const double dx = bx - ax, dz = bz - az;
+			const double len = std::hypot(dx, dz);
+			if (len <= 1e-9)
+				continue;
+			const double ux = dx / len, uz = dz / len;
+			const double t =
+					std::clamp((p.first - ax) * ux + (p.second - az) * uz, 0.0, len);
+			const double qx = ax + ux * t, qz = az + uz * t;
+			const double off = std::hypot(p.first - qx, p.second - qz);
+			if (!best || off < std::get<2>(*best)) {
+				const double right = (p.first - qx) * -uz + (p.second - qz) * ux;
+				best = std::tuple{at[k] + t, right, off};
+			}
+		}
+		if (best && std::get<0>(*best) > 0.0 && std::get<0>(*best) < length())
+			return best;
+		return std::nullopt;
+	}
+	std::optional<double> painted_line(const std::vector<road_markings::StopLine> &lines,
+			std::pair<double, double> from_node, double reach, double off) const
+	{
+		const auto [from, node] = from_node;
+		const auto [nx, nz] = point_at(node);
+		std::optional<double> selected;
+		for (const auto &line : lines) {
+			if (std::hypot(line.x + 0.5 - nx, line.z + 0.5 - nz) > reach + off + 1.0)
+				continue;
+			const auto projection = project({line.x + 0.5, line.z + 0.5});
+			if (!projection)
+				continue;
+			const auto [s, right, aside] = *projection;
+			if (aside > off || s < std::max(node - reach, from) || s > node + 1.0)
+				continue;
+			const auto [ax, az] = point_at(s - 0.5);
+			const auto [bx, bz] = point_at(s + 0.5);
+			const auto along = unit(bx - ax, bz - az);
+			if (!along)
+				continue;
+			const double dot = along->first * line.dir_x + along->second * line.dir_z;
+			if (std::abs(dot) < 0.7)
+				continue;
+			const double right_sign = right > 0.0 ? 1.0 : (right < 0.0 ? -1.0 : 0.0);
+			const double lane_side = dot > 0.0 ? -right_sign : right_sign;
+			if (line.side != 0 && lane_side != static_cast<double>(line.side))
+				continue;
+			if (!selected || s > *selected)
+				selected = s;
+		}
+		return selected;
 	}
 	double bend(std::size_t k) const
 	{
@@ -581,7 +642,8 @@ CarNetwork CarNetwork::build(const std::vector<ProcessedElement> &elements, doub
 		bool drives_on_left, bool stop_at_signals, const ::XZBBox &world,
 		const std::function<int(const ProcessedWay &, int, int)> &surface_y,
 		const std::function<bool(int, int)> &built,
-		const element_processing::level_crossings::BreakMap *crossings)
+		const element_processing::level_crossings::BreakMap *crossings,
+		const SignalIndex *heads, const road_markings::RoadMarkingIndex *painted)
 {
 	std::vector<RoadRef> roads;
 	std::vector<std::pair<const ProcessedWay *, std::pair<int, int>>> found_roads;
@@ -657,6 +719,12 @@ CarNetwork CarNetwork::build(const std::vector<ProcessedElement> &elements, doub
 	}
 
 	const double upstream = std::max(UPSTREAM_M * scale, 6.0);
+	std::vector<road_markings::StopLine> stop_lines;
+	if (painted) {
+		for (const auto &road : roads)
+			if (const auto *lines = painted->stop_lines(road.way->id))
+				stop_lines.insert(stop_lines.end(), lines->begin(), lines->end());
+	}
 	std::vector<Segment> segments;
 	segments.reserve(lanes.size());
 	for (const auto &lane : lanes) {
@@ -773,12 +841,26 @@ CarNetwork CarNetwork::build(const std::vector<ProcessedElement> &elements, doub
 				const auto heading = unit(
 						node->x - lane.nodes[k - 1]->x, node->z - lane.nodes[k - 1]->z)
 											 .value_or(std::pair{1.0, 0.0});
+				const std::pair<double, double> at{node->x + 0.5, node->z + 0.5};
+				if (heads && !heads->shows(at, {-heading.first, -heading.second}, scale))
+					continue;
 				const std::uint8_t group =
 						group_of(heading.first, heading.second) == 'a' ? 1 : 2;
-				const double s = k + 1 == lane.nodes.size()
-										 ? to
-										 : path.at[k] - STOP_BACK * std::max(scale, 0.5);
-				marks.push_back({std::clamp(s, from, to), group, std::nullopt});
+				const auto painted_at = path.painted_line(stop_lines, {from, path.at[k]},
+						LINE_REACH * std::max(scale, 0.5), piece.half + 1.0);
+				const double front =
+						painted_at ? *painted_at - LINE_GAP * std::max(scale, 0.5)
+								   : (k + 1 == lane.nodes.size()
+													 ? to
+													 : path.at[k] -
+															   STOP_BACK * std::max(scale,
+																				   0.5));
+				constexpr double CARS_FRONT_M = 2.65;
+				constexpr double LONG_FRONT_M = 5.0;
+				marks.push_back({std::clamp(front - CARS_FRONT_M * car_size, from, to),
+						group, std::nullopt, 1});
+				marks.push_back({std::clamp(front - LONG_FRONT_M * car_size, from, to),
+						group, std::nullopt, 2});
 			}
 		}
 		std::stable_sort(marks.begin(), marks.end(),

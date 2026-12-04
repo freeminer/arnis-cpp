@@ -66,6 +66,45 @@ bool joins_with_editor(
 	return family(neighbour, &editor) == family(own, &editor) ||
 		   (!bars_or_pane(own, &editor) && fence_gate(neighbour, &editor));
 }
+
+bool whole_block(const Block &block, const WorldEditor &editor)
+{
+	static constexpr std::array<std::string_view, 24> partial_ends = {"_slab", "_stairs",
+			"_wall", "_fence", "_fence_gate", "_pane", "_door", "_trapdoor", "_sign",
+			"_carpet", "_button", "_pressure_plate", "_leaves", "_sapling", "_banner",
+			"_head", "_skull", "_candle", "_bed", "_rail", "_lantern", "_torch", "_rod",
+			"_chain"};
+	static constexpr std::array<std::string_view, 32> partial_names = {"air", "water",
+			"lava", "iron_bars", "chain", "lantern", "torch", "ladder", "vine",
+			"flower_pot", "snow", "chest", "trapped_chest", "ender_chest", "bell",
+			"campfire", "soul_campfire", "cake", "anvil", "cauldron", "hopper", "lectern",
+			"scaffolding", "short_grass", "tall_grass", "fern", "large_fern", "dead_bush",
+			"cobweb", "lever", "glass_pane", "rail"};
+	const auto name = editor.block_name(block);
+	if (!name)
+		return false;
+	const std::string_view full(*name);
+	const auto separator = full.rfind(':');
+	const auto base =
+			separator == std::string_view::npos ? full : full.substr(separator + 1);
+	return std::find(partial_names.begin(), partial_names.end(), base) ==
+				   partial_names.end() &&
+		   std::none_of(partial_ends.begin(), partial_ends.end(),
+				   [&](std::string_view suffix) { return base.ends_with(suffix); });
+}
+
+std::array<bool, 4> tie_run_ends(
+		const WorldEditor &editor, int x, int y, int z, const std::array<bool, 4> &sides)
+{
+	const auto solid = [&](int dx, int dz) {
+		const auto block = editor.get_block_absolute(x + dx, y, z + dz);
+		return block && whole_block(*block, editor);
+	};
+	const auto [north, south, east, west] = sides;
+	return {north || (south && solid(0, -1)), south || (north && solid(0, 1)),
+			east || (west && solid(1, 0)), west || (east && solid(-1, 0))};
+}
+
 bool flag(bool v)
 {
 	return v;
@@ -80,10 +119,14 @@ void refresh(WorldEditor &e, const Block &b, int x, int y, int z)
 		auto n = e.get_block_absolute(x + dx[i], y, z + dz[i]);
 		side[i] = n && joins_with_editor(b, *n, e);
 	}
+	const auto joined_sides =
+			tie_run_ends(e, x, y, z, {side[0], side[1], side[2], side[3]});
 	BlockWithProperties joined =
 			own == Family::Fence || bars_or_pane(b, &e)
-					? connected_fence(b, side[0], side[1], side[2], side[3])
-					: connected_wall(b, side[0], side[1], side[2], side[3]);
+					? connected_fence(b, joined_sides[0], joined_sides[1],
+							  joined_sides[2], joined_sides[3])
+					: connected_wall(b, joined_sides[0], joined_sides[1], joined_sides[2],
+							  joined_sides[3]);
 	e.set_block_with_properties_absolute(
 			joined, x, y, z, std::optional<std::vector<Block>>{{b}}, std::nullopt);
 }

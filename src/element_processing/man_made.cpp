@@ -303,10 +303,25 @@ void generate_antenna(WorldEditor &editor, const ProcessedElement &element,
 							*construction == "concrete"));
 	const bool banded = metres >= 100.0;
 	if (tube && (roof || height <= 12)) {
+		// A short mast is a stone pole, not a row of floating iron bars. On a
+		// stepped roof, fill the stair/slab cell beneath it so the pole starts
+		// flush with the roof surface (same rule as Rust's MastShape::Pole).
+		if (roof) {
+			const auto under_name = editor.block_name_absolute(x, base, z);
+			if (under_name && (under_name->ends_with("_stairs") ||
+									  under_name->ends_with("_slab"))) {
+				const auto under = editor.get_block_absolute(x, base, z);
+				if (under)
+					editor.set_block_absolute(ANDESITE_WALL, x, base, z,
+							std::optional<std::vector<Block>>(std::vector<Block>{*under}),
+							std::nullopt);
+			}
+		}
 		for (int y = base + 1; y < top; ++y)
-			editor.set_block_absolute(IRON_BARS, x, y, z, CANOPY_BLOCKS, std::nullopt);
+			editor.set_block_absolute(
+					ANDESITE_WALL, x, y, z, CANOPY_BLOCKS, std::nullopt);
 		editor.set_block_absolute(LIGHTNING_ROD, x, top, z, CANOPY_BLOCKS, std::nullopt);
-		if (height >= 6)
+		if (height >= 6 && lighting)
 			mast_head(editor, x, z, top - 2, 1, lighting);
 		return;
 	}

@@ -117,11 +117,92 @@ struct CellHash
 	}
 };
 
+void place(WorldEditor &editor, Block block, int x, int y, int z);
+BlockWithProperties prop_block(Block block,
+		std::initializer_list<std::pair<std::string, std::string>> properties);
+void place_props(
+		WorldEditor &editor, const BlockWithProperties &block, int x, int y, int z);
+
 void place_mast(WorldEditor &editor, int x, int y, int z, int height)
 {
-	for (int dy = 0; dy < height; ++dy)
-		editor.set_block_absolute(IRON_BARS, x, y + dy, z);
-	editor.set_block_absolute(LIGHTNING_ROD, x, y + height, z);
+	// At reduced world scales there is not enough room for a recognizable mast.
+	if (height < 2) {
+		place(editor, LIGHTNING_ROD, x, y, z);
+		return;
+	}
+	for (int dy = 0; dy < height - 1; ++dy)
+		arnis::connected_blocks::place_connected(editor, ANDESITE_WALL, x, y + dy, z);
+	const int top = y + height - 1;
+	const auto [dx, dz] = (x ^ z) & 1 ? std::pair{0, 1} : std::pair{1, 0};
+	for (const int k : {0, -1, 1})
+		arnis::connected_blocks::place_connected(
+				editor, IRON_BARS, x + k * dx, top, z + k * dz);
+	place(editor, LIGHTNING_ROD, x, top + 1, z);
+}
+
+enum class HomeWaterKind
+{
+	Tank,
+	SolarHeater
+};
+
+struct HomeWater
+{
+	HomeWaterKind kind;
+	double share;
+	bool blue_too{};
+};
+
+std::optional<HomeWater> home_water(const RooftopBrief &brief)
+{
+	const bool home = brief.residential || brief.category == BuildingCategory::House ||
+					  brief.category == BuildingCategory::Residential ||
+					  brief.category == BuildingCategory::Default;
+	if (!home)
+		return std::nullopt;
+	using R = building_style::MaterialRegion;
+	switch (brief.materials) {
+	case R::LatinAmerica:
+		return HomeWater{HomeWaterKind::Tank, 0.7, true};
+	case R::SouthernCone:
+		return HomeWater{HomeWaterKind::Tank, 0.4, false};
+	case R::SouthAsia:
+	case R::SubSaharanAfrica:
+		return HomeWater{HomeWaterKind::Tank, 0.6, false};
+	case R::MiddleEast:
+		return HomeWater{HomeWaterKind::SolarHeater, 0.6, false};
+	case R::Mediterranean:
+		return HomeWater{HomeWaterKind::SolarHeater, 0.3, false};
+	case R::EastAsia:
+		return HomeWater{HomeWaterKind::SolarHeater, 0.4, false};
+	default:
+		return std::nullopt;
+	}
+}
+
+void place_home_water(WorldEditor &editor, RoofDeck &deck, std::pair<int, int> origin,
+		const HomeWater &water, bool alternate)
+{
+	const auto [x, z] = origin;
+	const int y = deck.surface_y + 1;
+	if (water.kind == HomeWaterKind::Tank) {
+		place(editor, water.blue_too && alternate ? BLUE_CONCRETE : BLACK_CONCRETE, x, y,
+				z);
+		place_props(editor, bottom_slab(POLISHED_BLACKSTONE_SLAB), x, y + 1, z);
+		deck.reserve(x, z, 1, 1);
+		return;
+	}
+	const auto panel = prop_block(DARK_PRISMARINE_STAIRS,
+			{{"facing", "north"}, {"half", "bottom"}, {"shape", "straight"}});
+	for (int dx = 0; dx < 2; ++dx) {
+		place_props(editor, panel, x + dx, y, z + 1);
+		place_props(editor,
+				connected_blocks::connected_fence(
+						IRON_BARS, false, true, dx == 0, dx == 1),
+				x + dx, y, z);
+		place(editor, WHITE_CONCRETE, x + dx, y + 1, z);
+	}
+	deck.reserve(x, z, 2, 2);
 }
 
 int regional_family_for_roll(building_style::MaterialRegion material, int roll)
@@ -886,6 +967,34 @@ void fit_out_roof(WorldEditor &editor, RoofDeck &deck, const RooftopBrief &brief
 						place(editor, DAYLIGHT_DETECTOR, x, deck.surface_y + 1, z);
 				deck.reserve(origin->first, origin->second, size.first, size.second);
 			}
+	}
+
+	// Warm, dry-region housing carries roof water tanks or solar heaters.
+	if (const auto water = home_water(brief);
+			water && brief.whole_building && !brief.green && brief.storeys() <= 12 &&
+			usable >= 6 &&
+			(brief.category != BuildingCategory::Default ||
+					static_cast<double>(usable) <= 400.0 * brief.scale * brief.scale) &&
+			brief.scale >= 0.75 && rng.random_bool(water->share)) {
+		const int w = water->kind == HomeWaterKind::Tank ? 1 : 2;
+		const int d = w;
+		const int n = water->kind == HomeWaterKind::Tank
+							  ? std::clamp(static_cast<int>(usable / 40), 1, 6)
+							  : std::clamp(static_cast<int>(usable / 60), 1, 3);
+		for (int i = 0; i < n; ++i) {
+			const auto target =
+					i == 0 ? end_a
+						   : std::pair{
+									 deck.grid.min_x + static_cast<int>(rng.uniform(
+															   static_cast<std::uint32_t>(
+																	   deck.grid.width))),
+									 deck.grid.min_z +
+											 static_cast<int>(rng.uniform(
+													 static_cast<std::uint32_t>(
+															 deck.grid.height)))};
+			if (const auto origin = deck.find_near(target, w, d, 1, reach))
+				place_home_water(editor, deck, *origin, *water, rng.random_bool(.3));
+		}
 	}
 
 	const auto small = count(na ? 90.0 : 160.0, 6);

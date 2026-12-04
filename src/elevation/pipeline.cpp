@@ -4,6 +4,7 @@
 #include "../coordinate_system/transformation.h"
 #include "../land_cover/land_cover.h"
 #include "../water_depth.h"
+#include "../element_processing/rail_track.h"
 #include "../world_editor/floor_state.h"
 #include "selector.h"
 #include "detail.h"
@@ -63,9 +64,49 @@ std::vector<water_depth::BoreCrossing> station_crossings(
 			continue;
 		const double ground = heights[z][x];
 		if (std::isfinite(ground))
-			result.push_back({station.depth - 1 - water_depth::BORE_ROOM, ground});
+			result.push_back({station.depth + tunnel_grade::FLOOR_GUARD - 2 -
+									  water_depth::BORE_ROOM,
+					ground});
 	}
 	return result;
+}
+
+std::optional<double> height_at(const geographic::LLBBox &bbox,
+		const std::vector<std::vector<double>> &heights, double lat, double lon)
+{
+	const std::size_t gh = heights.size();
+	const std::size_t gw = gh ? heights.front().size() : 0;
+	if (gw < 2 || gh < 2 || !std::isfinite(lat) || !std::isfinite(lon))
+		return std::nullopt;
+	const double min_lat = bbox.min().lat(), max_lat = bbox.max().lat();
+	const double min_lon = bbox.min().lng(), max_lon = bbox.max().lng();
+	if (!(max_lat > min_lat) || !(max_lon > min_lon) || lat < min_lat || lat > max_lat ||
+			lon < min_lon || lon > max_lon)
+		return std::nullopt;
+	const auto x = static_cast<std::size_t>(
+			std::llround((lon - min_lon) / (max_lon - min_lon) * (gw - 1)));
+	const auto z = static_cast<std::size_t>(
+			std::llround((max_lat - lat) / (max_lat - min_lat) * (gh - 1)));
+	if (z >= gh || x >= heights[z].size() || !std::isfinite(heights[z][x]))
+		return std::nullopt;
+	return heights[z][x];
+}
+
+std::optional<water_depth::BoreCrossing> bore_ground_crossing(
+		const std::vector<std::pair<double, double>> &bores,
+		const geographic::LLBBox &bbox, const std::vector<std::vector<double>> &heights)
+{
+	std::optional<double> lowest;
+	for (const auto &[lat, lon] : bores)
+		if (const auto height = height_at(bbox, heights, lat, lon);
+				height && (!lowest || *height < *lowest))
+			lowest = *height;
+	if (!lowest)
+		return std::nullopt;
+	return water_depth::BoreCrossing{railways::RAIL_TUNNEL_FLOOR_DEPTH +
+											 tunnel_grade::FLOOR_GUARD - 2 -
+											 water_depth::BORE_ROOM,
+			*lowest};
 }
 
 HeightBand with_bore_room(HeightBand band,
@@ -284,6 +325,10 @@ ProcessedElevationData process_elevation_data(const geographic::LLBBox &bbox,
 			station_crossings(terrain_hints.stations, bbox, raw.heights);
 	crossings.insert(crossings.end(), station_water_crossings.begin(),
 			station_water_crossings.end());
+	if (terrain_hints.bore_lift)
+		if (const auto crossing =
+						bore_ground_crossing(terrain_hints.bores, bbox, raw.heights))
+			crossings.push_back(*crossing);
 	if (!crossings.empty()) {
 		double lowest = std::numeric_limits<double>::infinity();
 		double highest = -std::numeric_limits<double>::infinity();

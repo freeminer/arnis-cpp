@@ -32,11 +32,14 @@ struct IntersectionPost
 	std::vector<StreetNameBlade> blades;
 };
 using IntersectionIndex = std::unordered_map<std::uint64_t, IntersectionPost>;
+using CrossingRails =
+		std::pair<std::pair<int, int>, std::vector<std::pair<double, double>>>;
 
 struct NodeSignHeading
 {
 	std::pair<double, double> dir{0.0, 0.0};
 	bool both_ways{false};
+	int kerb{0};
 };
 
 struct SignageContext
@@ -46,6 +49,7 @@ struct SignageContext
 	decals::SignRegion region{decals::SignRegion::Europe};
 	IntersectionIndex intersections;
 	mutable std::unordered_map<std::uint64_t, NodeSignHeading> node_headings;
+	mutable std::unordered_map<std::uint64_t, CrossingRails> crossing_rails;
 	double scale{1.0};
 	// Placement-only mask. Cleared after signage placement to release the large
 	// per-column bitmap before serialization; summary/report data stays resident.
@@ -54,6 +58,7 @@ struct SignageContext
 	{
 		carriageway = RoadMaskBitmap::new_empty();
 		node_headings.clear();
+		crossing_rails.clear();
 	}
 	void note(const char *kind, int x, int y, int z) const;
 	std::string summary(bool verbose) const;
@@ -92,7 +97,7 @@ std::shared_ptr<const SignageContext> build_context(
 IntersectionIndex build_intersection_index(
 		const std::vector<ProcessedElement> &elements, double scale);
 std::unordered_map<std::uint64_t, NodeSignHeading> build_node_headings(
-		const std::vector<ProcessedElement> &elements, SignageLevel level);
+		const std::vector<ProcessedElement> &elements, SignageLevel level, double scale);
 void place_node_signage(world_editor::WorldEditor &editor, const ProcessedNode &node,
 		SignageLevel level, decals::SignRegion region);
 void place_way_signage(world_editor::WorldEditor &editor, const ProcessedWay &way,

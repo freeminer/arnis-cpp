@@ -817,7 +817,7 @@ struct SignRoadNetwork
 } // namespace
 
 std::unordered_map<std::uint64_t, NodeSignHeading> build_node_headings(
-		const std::vector<ProcessedElement> &elements, SignageLevel level)
+		const std::vector<ProcessedElement> &elements, SignageLevel level, double scale)
 {
 	std::unordered_map<std::uint64_t, std::pair<bool, std::optional<bool>>> signs;
 	for (const auto &element : elements) {
@@ -887,11 +887,43 @@ std::unordered_map<std::uint64_t, NodeSignHeading> build_node_headings(
 				dir.first = -dir.first;
 				dir.second = -dir.second;
 			}
-			result.emplace(node.id, NodeSignHeading{dir, !sign->second.first});
+			result.emplace(
+					node.id, NodeSignHeading{dir, !sign->second.first,
+									 arnis_highways::highway_block_range(
+											 way.tags.get("highway"), way.tags, scale)});
 		}
 	}
 	return result;
 }
+
+namespace
+{
+std::unordered_map<std::uint64_t, CrossingRails> build_crossing_rails(
+		const std::vector<ProcessedElement> &elements)
+{
+	std::unordered_map<std::uint64_t, CrossingRails> result;
+	for (const auto &element : elements) {
+		if (!element.is_way())
+			continue;
+		const auto &way = element.as_way();
+		if (!way.tags.contains("railway"))
+			continue;
+		for (std::size_t i = 0; i < way.nodes.size(); ++i) {
+			const auto &node = way.nodes[i];
+			if (node.tags.get("railway") != "level_crossing")
+				continue;
+			if (const auto direction = way_direction_at(way.nodes, i)) {
+				auto [it, inserted] =
+						result.try_emplace(node.id, CrossingRails{{node.x, node.z}, {}});
+				(void)inserted;
+				it->second.second.push_back(*direction);
+			}
+		}
+	}
+	return result;
+}
+} // namespace
+
 std::optional<decals::DecalKey> power_sign(const tags_t &tags)
 {
 	const auto p = tags.get("power");
@@ -1144,7 +1176,8 @@ std::shared_ptr<const SignageContext> build_context(
 	context->level = level;
 	context->region = region;
 	context->intersections = build_intersection_index(elements, scale);
-	context->node_headings = build_node_headings(elements, level);
+	context->node_headings = build_node_headings(elements, level, scale);
+	context->crossing_rails = build_crossing_rails(elements);
 	context->scale = scale;
 	context->carriageway = carriageway;
 	return context;
@@ -1458,6 +1491,20 @@ void generate_node_signage(world_editor::WorldEditor &editor, const ProcessedNod
 		return;
 	const auto &ctx = *editor.signage_context;
 	const auto &tags = node.tags;
+	auto post_ground = [&](int x, int z, int height) -> std::optional<int> {
+		if (editor.on_carriageway(x, z) || footprints.contains(x, z) ||
+				editor.is_lc_water(x, z))
+			return std::nullopt;
+		const int ground = editor.get_absolute_y(x, 0, z);
+		for (int dy = 1; dy <= height; ++dy) {
+			const int y = ground + dy;
+			const auto block = editor.get_block_absolute(x, y, z);
+			if (editor.cell_has_frame(x, y, z) ||
+					(block && *block != block_definitions::AIR))
+				return std::nullopt;
+		}
+		return ground;
+	};
 	auto place_rust_traffic_post = [&](int x, int z) -> std::optional<int> {
 		const int ground = editor.get_absolute_y(x, 0, z);
 		for (int dy = 1; dy <= 3; ++dy) {
@@ -1477,36 +1524,62 @@ void generate_node_signage(world_editor::WorldEditor &editor, const ProcessedNod
 			return std::nullopt;
 		return head;
 	};
-	auto kerb_for_heading = [&](double dx,
-									double dz) -> std::optional<std::pair<int, int>> {
+	auto nearest_post_off_road =
+			[&](int x, int z, int reach) -> std::optional<std::pair<int, int>> {
+		std::vector<std::pair<int, int>> offsets;
+		for (int dx = -reach; dx <= reach; ++dx)
+			for (int dz = -reach; dz <= reach; ++dz)
+				if (dx * dx + dz * dz <= reach * reach)
+					offsets.emplace_back(dx, dz);
+		std::stable_sort(
+				offsets.begin(), offsets.end(), [](const auto &a, const auto &b) {
+					return a.first * a.first + a.second * a.second <
+						   b.first * b.first + b.second * b.second;
+				});
+		for (const auto &[dx, dz] : offsets) {
+			const int px = x + dx, pz = z + dz;
+			if (editor.owns(px, pz) && !road_mask.contains(px, pz) &&
+					post_ground(px, pz, 3))
+				return std::pair{px, pz};
+		}
+		return std::nullopt;
+	};
+	auto kerb_for_heading =
+			[&](int origin_x, int origin_z, double dx, double dz,
+					int kerb_width) -> std::optional<std::pair<int, int>> {
 		const double side_x = decals::drives_on_left(ctx.region) ? dz : -dz;
 		const double side_z = decals::drives_on_left(ctx.region) ? -dx : dx;
+		const auto cell = [&](int k) {
+			return std::pair{origin_x + static_cast<int>(std::round(side_x * k)),
+					origin_z + static_cast<int>(std::round(side_z * k))};
+		};
+		const int first = std::max(kerb_width, 0);
 		int edge = 0;
-		for (int k = 1; k <= 12; ++k) {
-			const int cx = node.x + static_cast<int>(std::round(side_x * k));
-			const int cz = node.z + static_cast<int>(std::round(side_z * k));
-			if (!ctx.carriageway.contains(cx, cz)) {
+		for (int k = first + 1; k <= first + 12; ++k) {
+			const auto [cx, cz] = cell(k);
+			if (!editor.on_carriageway(cx, cz)) {
 				edge = k;
 				break;
 			}
 		}
 		if (!edge)
 			return std::nullopt;
-		for (int k = edge; k < edge + 4; ++k) {
-			const int cx = node.x + static_cast<int>(std::round(side_x * k));
-			const int cz = node.z + static_cast<int>(std::round(side_z * k));
-			if (ctx.carriageway.contains(cx, cz) || footprints.contains(cx, cz) ||
-					editor.is_lc_water(cx, cz))
-				continue;
-			const int ground = editor.get_absolute_y(cx, 0, cz);
-			bool open = true;
-			for (int dy = 1; dy <= 3; ++dy)
-				if (!editor.cell_open_at(cx, ground + dy, cz) ||
-						editor.cell_has_frame(cx, ground + dy, cz)) {
-					open = false;
+		const auto open = [&](int k) {
+			const auto [cx, cz] = cell(k);
+			return !editor.on_carriageway(cx, cz) && !editor.surface_is_sealed(cx, cz);
+		};
+		if (editor.knows_sealed_surface() && open(edge)) {
+			int inside = edge;
+			for (int k = edge - 1; k >= 1; --k) {
+				if (!open(k))
 					break;
-				}
-			if (open)
+				inside = k;
+			}
+			edge = inside;
+		}
+		for (int k = edge; k < edge + 4; ++k) {
+			const auto [cx, cz] = cell(k);
+			if (post_ground(cx, cz, 3))
 				return std::pair{cx, cz};
 		}
 		return std::nullopt;
@@ -1540,15 +1613,95 @@ void generate_node_signage(world_editor::WorldEditor &editor, const ProcessedNod
 			const auto heading_it = ctx.node_headings.find(node.id);
 			const NodeSignHeading *heading =
 					heading_it == ctx.node_headings.end() ? nullptr : &heading_it->second;
+			if (const auto crossing = ctx.crossing_rails.find(node.id);
+					crossing != ctx.crossing_rails.end()) {
+				using TrackLine =
+						std::pair<std::pair<int, int>, std::pair<double, double>>;
+				std::vector<TrackLine> rails;
+				for (const auto &[crossing_id, rail_data] : ctx.crossing_rails) {
+					(void)crossing_id;
+					const auto &[at, directions] = rail_data;
+					if (std::abs(at.first - node.x) <= 12 &&
+							std::abs(at.second - node.z) <= 12)
+						for (const auto &direction : directions)
+							rails.emplace_back(at, direction);
+				}
+				const double gap = 2.5 * std::max(ctx.scale, 1.0);
+				const auto clears_tracks = [&](int cx, int cz) {
+					return std::all_of(rails.begin(), rails.end(), [&](const auto &line) {
+						const auto &[tx, tz] = line.first;
+						const auto &[rx, rz] = line.second;
+						const double dx = cx - tx, dz = cz - tz;
+						return std::abs(dx * rz - dz * rx) >= gap;
+					});
+				};
+				std::vector<std::pair<std::pair<int, int>, std::int8_t>> posts;
+				if (heading) {
+					std::vector<std::pair<double, double>> directions{heading->dir};
+					if (heading->both_ways)
+						directions.emplace_back(
+								-heading->dir.first, -heading->dir.second);
+					for (const auto &[dx, dz] : directions) {
+						for (int step = 1; step <= 8; ++step) {
+							const int ox =
+									node.x - static_cast<int>(std::round(dx * step));
+							const int oz =
+									node.z - static_cast<int>(std::round(dz * step));
+							const auto kerb =
+									kerb_for_heading(ox, oz, dx, dz, heading->kerb);
+							if (kerb && clears_tracks(kerb->first, kerb->second)) {
+								posts.emplace_back(*kerb, facing_for_dir(-dx, -dz));
+								break;
+							}
+						}
+					}
+				}
+				if (posts.empty()) {
+					std::vector<std::pair<int, int>> nearby;
+					for (int dx = -10; dx <= 10; ++dx)
+						for (int dz = -10; dz <= 10; ++dz)
+							if (dx * dx + dz * dz <= 100)
+								nearby.emplace_back(dx, dz);
+					std::sort(nearby.begin(), nearby.end(),
+							[](const auto &a, const auto &b) {
+								return a.first * a.first + a.second * a.second <
+									   b.first * b.first + b.second * b.second;
+							});
+					for (const auto &[dx, dz] : nearby) {
+						const int px = node.x + dx, pz = node.z + dz;
+						if (!editor.owns(px, pz) || !clears_tracks(px, pz) ||
+								road_mask.contains(px, pz) ||
+								footprints.contains(px, pz) || editor.is_lc_water(px, pz))
+							continue;
+						const int ground = editor.get_absolute_y(px, 0, pz);
+						bool open = true;
+						for (int dy = 1; dy <= 3; ++dy)
+							open &= editor.cell_open_at(px, ground + dy, pz) &&
+									!editor.cell_has_frame(px, ground + dy, pz);
+						if (open) {
+							posts.emplace_back(std::pair{px, pz},
+									facing_for_dir(node.x - px, node.z - pz));
+							break;
+						}
+					}
+				}
+				for (const auto &[position, facing] : posts) {
+					const auto [px, pz] = position;
+					if (const auto head = place_rust_traffic_post(px, pz);
+							head && editor.place_decal(px, *head, pz, facing, *key))
+						ctx.note("stop/give-way/crossing signs", px, *head, pz);
+				}
+				return;
+			}
 			const auto kerb =
-					heading ? kerb_for_heading(heading->dir.first, heading->dir.second)
+					heading ? kerb_for_heading(node.x, node.z, heading->dir.first,
+									  heading->dir.second, heading->kerb)
 							: std::nullopt;
 			int sx = node.x, sz = node.z;
 			if (kerb) {
 				std::tie(sx, sz) = *kerb;
-			} else if (ctx.carriageway.contains(sx, sz)) {
-				const auto shoulder = element_processing::get_nearest_non_road_block(
-						node.x, node.z, 10, ctx.carriageway);
+			} else if (editor.on_carriageway(sx, sz) || road_mask.contains(sx, sz)) {
+				const auto shoulder = nearest_post_off_road(node.x, node.z, 10);
 				if (!shoulder)
 					return;
 				std::tie(sx, sz) = *shoulder;

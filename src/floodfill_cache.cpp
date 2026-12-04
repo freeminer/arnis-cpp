@@ -942,6 +942,11 @@ bool WorldEditor::surface_is_sealed(int x, int z) const
 	return sealed_surface && sealed_surface->contains(x, z);
 }
 
+bool WorldEditor::knows_sealed_surface() const
+{
+	return static_cast<bool>(sealed_surface);
+}
+
 bool WorldEditor::on_carriageway(int x, int z) const
 {
 	return carriageway && carriageway->contains(x, z);

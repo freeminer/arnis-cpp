@@ -372,15 +372,17 @@ PreparedBuildingData prepare_building_data(const std::vector<ProcessedElement> &
 	std::unordered_map<std::uint64_t, const ProcessedWay *> ways;
 	std::vector<const ProcessedWay *> ordered_ways;
 	std::vector<const ProcessedRelation *> building_relations;
+	std::vector<const ProcessedRelation *> relations;
 	for (const auto &element : elements) {
 		if (element.is_way()) {
 			const auto [it, inserted] =
 					ways.emplace(element.as_way().id, &element.as_way());
 			if (inserted)
 				ordered_ways.push_back(it->second);
-		} else if (element.is_relation() &&
-				   tag_is(element.as_relation().tags, "type", "building")) {
-			building_relations.push_back(&element.as_relation());
+		} else if (element.is_relation()) {
+			relations.push_back(&element.as_relation());
+			if (tag_is(element.as_relation().tags, "type", "building"))
+				building_relations.push_back(&element.as_relation());
 		}
 	}
 	std::unordered_map<std::uint64_t, const tags_t *> multipolygon_owners;
@@ -533,6 +535,7 @@ PreparedBuildingData prepare_building_data(const std::vector<ProcessedElement> &
 			has_part = true;
 			if (member.type == "relation") {
 				has_relation_part = true;
+				out.relation_part_groups[member.id] = group_seed;
 				if (housing)
 					out.housing_relation_parts.insert(member.id);
 				continue;
@@ -786,11 +789,10 @@ PreparedBuildingData prepare_building_data(const std::vector<ProcessedElement> &
 			const auto &outline = relation_outlines[*best];
 			if (part.way) {
 				out.part_groups.try_emplace(*part.way, outline.seed);
-			} else if (!part.listed_part &&
-					   osm_parser::residential_group_from_seed(outline.seed)) {
-				// Rust's spatial relation-part pass carries residential context for
-				// the relation itself; unlike a part way it cannot use PartGroups.
-				out.housing_relation_parts.insert(part.id);
+			} else if (!part.listed_part) {
+				out.relation_part_groups.try_emplace(part.id, outline.seed);
+				if (osm_parser::residential_group_from_seed(outline.seed))
+					out.housing_relation_parts.insert(part.id);
 			}
 		}
 	}
@@ -846,10 +848,22 @@ PreparedBuildingData prepare_building_data(const std::vector<ProcessedElement> &
 		}
 	}
 
-	// A material/color mapped on a masonry outline is the building-wide facade;
-	// untagged building:parts inherit it, while explicit part palettes still win.
-	static constexpr std::array<const char *, 5> facade_keys{"building:material",
-			"building:facade:material", "facade:material", "building:colour", "colour"};
+	// Port Rust's PartInheritance pass: relation tags, relation outlines, and
+	// multipolygon owners all contribute to the group's building identity,
+	// fabric, facade material and colour before feature-specific processing.
+	static constexpr std::array<std::string_view, 9> identity_keys{"building", "amenity",
+			"historic", "castle_type", "heritage", "wikidata", "tourism", "ruins",
+			"abandoned"};
+	static constexpr std::array<std::string_view, 10> fabric_keys{"roof:colour",
+			"roof:material", "building:architecture", "architecture", "building:use",
+			"ruins:building", "abandoned:building", "disused:building",
+			"construction:building", "construction"};
+	static constexpr std::array<std::string_view, 2> colour_keys{
+			"building:colour", "colour"};
+	static constexpr std::array<std::string_view, 4> material_keys{"building:material",
+			"building:facade:material", "facade:material", "building:cladding"};
+	static constexpr std::array<std::string_view, 3> glass_keys{
+			"building:material", "building:facade:material", "facade:material"};
 	const auto normalized = [](std::string value) {
 		std::string result;
 		for (unsigned char c : value)
@@ -857,69 +871,266 @@ PreparedBuildingData prepare_building_data(const std::vector<ProcessedElement> &
 				result.push_back(static_cast<char>(std::tolower(c)));
 		return result;
 	};
-	const auto masonry = [&](const tags_t &tags) {
-		std::string material = tags.get("building:material");
-		if (material.empty())
-			material = tags.get("building:facade:material");
-		const auto value = normalized(std::move(material));
-		return value == "brick" || value == "bricks" || value == "stone" ||
-			   value == "naturalstone" || value == "limestone" || value == "sandstone" ||
-			   value == "marble" || value == "granite" || value == "plaster" ||
-			   value == "stucco" || value == "render" || value == "concrete";
+	const auto tag_value = [](const tags_t &tags,
+								   std::string_view key) -> const std::string * {
+		const auto it = tags.find(std::string(key));
+		return it != tags.end() &&
+							   !std::all_of(it->second.begin(), it->second.end(),
+									   [](unsigned char c) { return std::isspace(c); })
+					   ? &it->second
+					   : nullptr;
 	};
-	const auto facade_of = [&](const tags_t &tags) {
-		tags_t result;
-		for (const auto *key : facade_keys)
-			if (const auto found = tags.find(key); found != tags.end())
-				result.emplace(found->first, found->second);
-		return result;
+	const auto any_key = [](const tags_t &tags, auto keys) {
+		return std::any_of(keys.begin(), keys.end(),
+				[&](std::string_view key) { return tags.contains(std::string(key)); });
+	};
+	const auto any_nonempty = [&](const tags_t &tags, auto keys) {
+		return std::any_of(keys.begin(), keys.end(),
+				[&](std::string_view key) { return tag_value(tags, key) != nullptr; });
 	};
 	std::unordered_set<std::uint64_t> groups;
 	for (const auto &[_, seed] : out.part_groups)
 		groups.insert(osm_parser::group_key(seed));
-	std::unordered_map<std::uint64_t, tags_t> facade_by_group;
-	std::unordered_map<std::uint64_t, std::uint64_t> relation_outline_group;
-	for (const auto *relation : building_relations) {
-		const auto key = RELATION_SEED_BIT | relation->id;
-		if (!groups.contains(key))
+	for (const auto &[_, seed] : out.relation_part_groups)
+		groups.insert(osm_parser::group_key(seed));
+	std::unordered_map<std::uint64_t, std::vector<const tags_t *>> sources;
+	std::unordered_map<std::uint64_t, const tags_t *> multipolygons;
+	std::unordered_map<std::uint64_t, const tags_t *> ring_owners;
+	for (const auto *relation : relations) {
+		if (!tag_is(relation->tags, "type", "multipolygon") ||
+				!relation->tags.contains("building"))
 			continue;
-		if (masonry(relation->tags)) {
-			facade_by_group.emplace(key, facade_of(relation->tags));
-			continue;
-		}
-		if (!relation->source_members.empty()) {
-			for (const auto &member : relation->source_members)
-				if (member.type == "way" && (normalized(member.role) == "outline" ||
-													normalized(member.role) == "outer"))
-					relation_outline_group.emplace(member.id, key);
-		} else {
+		multipolygons.emplace(relation->id, &relation->tags);
+		const auto add_owner = [&](const ProcessedMemberRef &member) {
+			const auto role = normalized_role(member.role);
+			if (member.type == "way" && (role == "outline" || role == "outer"))
+				ring_owners.try_emplace(member.id, &relation->tags);
+		};
+		for (const auto &member : relation->source_members)
+			add_owner(member);
+		if (relation->source_members.empty())
 			for (const auto &member : relation->members)
-				if (member.role == ProcessedMemberRole::Outer)
-					relation_outline_group.emplace(member.way->id, key);
+				if (member.role == ProcessedMemberRole::Outer && member.way)
+					ring_owners.try_emplace(member.way->id, &relation->tags);
+	}
+	std::unordered_map<std::uint64_t, std::vector<std::uint64_t>> outline_groups;
+	std::vector<std::pair<std::uint64_t, std::uint64_t>> ordered_outlines;
+	for (const auto *relation : relations) {
+		const auto group = osm_parser::group_key(RELATION_SEED_BIT | relation->id);
+		if (!groups.contains(group))
+			continue;
+		sources[group].push_back(&relation->tags);
+		for (const auto &member : relation->source_members) {
+			const auto role = normalized_role(member.role);
+			if (role != "outline" && role != "outer")
+				continue;
+			if (member.type == "way") {
+				outline_groups[member.id].push_back(group);
+				ordered_outlines.emplace_back(group, member.id);
+			} else if (member.type == "relation") {
+				if (const auto owner = multipolygons.find(member.id);
+						owner != multipolygons.end())
+					sources[group].push_back(owner->second);
+			}
 		}
+		if (relation->source_members.empty())
+			for (const auto &member : relation->members)
+				if (member.role == ProcessedMemberRole::Outer && member.way) {
+					outline_groups[member.way->id].push_back(group);
+					ordered_outlines.emplace_back(group, member.way->id);
+				}
 	}
 	for (const auto *way : ordered_ways) {
-		if (!masonry(way->tags))
-			continue;
-		if (groups.contains(way->id))
-			facade_by_group.insert_or_assign(way->id, facade_of(way->tags));
-		else if (const auto relation = relation_outline_group.find(way->id);
-				 relation != relation_outline_group.end())
-			facade_by_group.try_emplace(relation->second, facade_of(way->tags));
+		if (groups.contains(osm_parser::group_key(way->id)))
+			sources[osm_parser::group_key(way->id)].push_back(&way->tags);
+		if (const auto found = outline_groups.find(way->id);
+				found != outline_groups.end())
+			for (const auto group : found->second)
+				sources[group].push_back(&way->tags);
 	}
+	for (const auto &[group, way_id] : ordered_outlines)
+		if (const auto owner = ring_owners.find(way_id); owner != ring_owners.end())
+			sources[group].push_back(owner->second);
+
+	const auto inherited_for = [&](const std::vector<const tags_t *> &sets) {
+		// Build the exact additions/overrides Rust's Inherited::apply makes for a
+		// particular part. The caller applies them over that part's own tags.
+		tags_t delta;
+		const auto first = [&](std::string_view key) -> const std::string * {
+			for (const auto *set : sets)
+				if (const auto *value = tag_value(*set, key))
+					return value;
+			return nullptr;
+		};
+		const std::string *kind = nullptr;
+		for (const auto *set : sets) {
+			if (const auto *value = tag_value(*set, "building")) {
+				const auto v = normalized(*value);
+				if (v != "yes" && v != "no") {
+					kind = value;
+					break;
+				}
+			}
+		}
+		for (const auto key : identity_keys) {
+			const auto *value = key == "building" ? kind : first(key);
+			if (value)
+				delta.emplace("arnis:outline:" + std::string(key), *value);
+		}
+		for (const auto key : fabric_keys)
+			if (const auto *value = first(key))
+				delta.emplace(std::string(key), *value);
+
+		const tags_t *material_set = nullptr;
+		for (const auto *set : sets)
+			if (any_nonempty(*set, material_keys)) {
+				material_set = set;
+				break;
+			}
+		bool glass = false;
+		if (material_set) {
+			for (const auto key : glass_keys)
+				if (const auto *value = tag_value(*material_set, key)) {
+					const auto v = normalized(*value);
+					glass = v == "glass" || v == "mirror";
+					break;
+				}
+		}
+		if (material_set && !glass)
+			for (const auto key : material_keys)
+				if (const auto *value = tag_value(*material_set, key))
+					delta.emplace(std::string(key), *value);
+		const tags_t *colour_set = nullptr;
+		for (const auto *set : sets)
+			if (any_nonempty(*set, colour_keys)) {
+				colour_set = set;
+				break;
+			}
+		if (colour_set)
+			for (const auto key : colour_keys)
+				if (const auto *value = tag_value(*colour_set, key))
+					delta.emplace(std::string(key), *value);
+		return std::pair{std::move(delta), glass};
+	};
+	std::unordered_map<std::uint64_t, tags_t> inherited_by_group;
+	std::unordered_map<std::uint64_t, bool> glass_by_group;
+	for (auto &[group, source_sets] : sources) {
+		if (source_sets.empty())
+			continue;
+		auto [tags, glass] = inherited_for(source_sets);
+		inherited_by_group.emplace(group, std::move(tags));
+		glass_by_group.emplace(group, glass);
+	}
+	const auto material_signature = [&](const tags_t &tags) {
+		for (const auto key : material_keys)
+			if (const auto *value = tag_value(tags, key))
+				return normalized(*value);
+		return std::string{};
+	};
+	const auto apply_inherited = [&](std::uint64_t seed, tags_t &tags) {
+		const auto group = osm_parser::group_key(seed);
+		const auto found = inherited_by_group.find(group);
+		if (found == inherited_by_group.end())
+			return;
+		const auto &inherited = found->second;
+		const auto inherited_kind = inherited.find("arnis:outline:building");
+		const auto part_kind = normalized(tags.get("building:part"));
+		if (part_kind == "yes" && inherited_kind != inherited.end()) {
+			const auto v = normalized(inherited_kind->second);
+			static const std::unordered_set<std::string> not_handed_down{
+					"stadium", "grandstand", "bleachers", "tribune", "roof"};
+			if (!not_handed_down.contains(v)) {
+				tags.insert_or_assign("building:part", inherited_kind->second);
+				tags.insert_or_assign("arnis:part_kind_taken", "yes");
+			}
+		}
+		const bool own_material = any_key(tags, material_keys);
+		if (!any_key(tags, colour_keys)) {
+			bool takes_colour = false;
+			if (glass_by_group[group]) {
+				for (const auto key : glass_keys)
+					if (const auto *value = tag_value(tags, key)) {
+						const auto v = normalized(*value);
+						takes_colour = v == "glass" || v == "mirror";
+						break;
+					}
+			} else {
+				takes_colour = !own_material ||
+							   material_signature(tags) == material_signature(inherited);
+			}
+			if (takes_colour)
+				for (const auto key : colour_keys)
+					if (const auto *value = tag_value(inherited, key))
+						tags.try_emplace(std::string(key), *value);
+		}
+		if (!own_material)
+			for (const auto key : material_keys)
+				if (const auto *value = tag_value(inherited, key))
+					tags.try_emplace(std::string(key), *value);
+		const bool own_roof =
+				tags.contains("roof:colour") || tags.contains("roof:material");
+		for (const auto &[key, value] : inherited) {
+			if (key.rfind("arnis:outline:", 0) == 0)
+				tags.try_emplace(key, value);
+			else if (key == "roof:colour" || key == "roof:material") {
+				if (!own_roof)
+					tags.try_emplace(key, value);
+			} else if (key != "building" && key != "building:material" &&
+					   key != "building:facade:material" && key != "facade:material" &&
+					   key != "building:cladding" && key != "building:colour" &&
+					   key != "colour")
+				tags.try_emplace(key, value);
+		}
+	};
 	for (const auto *way : ordered_ways) {
-		const auto group = out.part_groups.find(way->id);
-		if (group == out.part_groups.end())
+		const auto seed = out.part_groups.find(way->id);
+		if (seed == out.part_groups.end())
 			continue;
-		const auto facade = facade_by_group.find(osm_parser::group_key(group->second));
-		if (facade == facade_by_group.end() ||
-				std::any_of(std::begin(facade_keys), std::end(facade_keys),
-						[&](const char *key) { return way->tags.contains(key); }))
-			continue;
-		out.inherited_facade_tags.emplace(way->id, facade->second);
+		auto tags = way->tags;
+		apply_inherited(seed->second, tags);
+		for (const auto &[key, value] : tags)
+			if (const auto found = way->tags.find(key);
+					found == way->tags.end() || found->second != value)
+				out.inherited_way_tags[way->id].emplace(key, value);
 	}
+	for (const auto *relation : relations) {
+		const auto seed = out.relation_part_groups.find(relation->id);
+		if (seed == out.relation_part_groups.end())
+			continue;
+		auto tags = relation->tags;
+		apply_inherited(seed->second, tags);
+		for (const auto &[key, value] : tags)
+			if (const auto found = relation->tags.find(key);
+					found == relation->tags.end() || found->second != value)
+				out.inherited_relation_tags[relation->id].emplace(key, value);
+	}
+	out.inherited_facade_tags = out.inherited_way_tags;
 
 	return out;
+}
+
+void apply_part_inheritance(
+		std::vector<ProcessedElement> &elements, const PreparedBuildingData &prepared)
+{
+	for (auto &element : elements) {
+		const tags_t *inherited = nullptr;
+		if (element.is_way()) {
+			const auto found = prepared.inherited_way_tags.find(element.as_way().id);
+			if (found != prepared.inherited_way_tags.end())
+				inherited = &found->second;
+		} else if (element.is_relation()) {
+			const auto found =
+					prepared.inherited_relation_tags.find(element.as_relation().id);
+			if (found != prepared.inherited_relation_tags.end())
+				inherited = &found->second;
+		}
+		if (!inherited)
+			continue;
+		auto &tags =
+				element.is_way() ? element.as_way().tags : element.as_relation().tags;
+		for (const auto &[key, value] : *inherited)
+			tags.insert_or_assign(key, value);
+	}
 }
 
 void lower_outlines_under_parts(

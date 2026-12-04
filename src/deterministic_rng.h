@@ -25,9 +25,14 @@ inline void set_world_seed(std::uint64_t seed)
 	WORLD_SEED.store(seed, std::memory_order_relaxed);
 }
 
+inline std::uint64_t world_seed()
+{
+	return WORLD_SEED.load(std::memory_order_relaxed);
+}
+
 inline std::uint64_t seeded(std::uint64_t value)
 {
-	const auto seed = WORLD_SEED.load(std::memory_order_relaxed);
+	const auto seed = world_seed();
 	return seed == 0 ? value : value ^ building_facades::hash64(seed);
 }
 

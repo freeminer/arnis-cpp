@@ -111,4 +111,6 @@ bool generate_highway_tunnel_shell(WorldEditor &editor, const ProcessedWay &way,
 std::vector<TunnelLight> carve_highway_tunnel_interior(
 		WorldEditor &editor, const std::vector<HighwayTunnelCell> &cells);
 void hang_tunnel_lights(WorldEditor &editor, const std::vector<TunnelLight> &lights);
+void light_tunnels(WorldEditor &editor, const std::vector<TunnelLight> &lights,
+		bool post_apocalyptic);
 }

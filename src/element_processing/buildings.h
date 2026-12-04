@@ -1,5 +1,8 @@
 #pragma once
+#include <array>
 #include <optional>
+#include <functional>
+#include <string_view>
 #include <utility>
 #include <unordered_map>
 #include <unordered_set>
@@ -22,6 +25,30 @@ namespace buildings
 
 using NeighbourHeights = std::unordered_map<std::uint64_t, std::vector<double>>;
 using InsetPlan = std::unordered_map<std::uint64_t, std::optional<std::vector<bool>>>;
+
+// Shared mapped-neighbour wall tops used to decide where party facades may
+// open above a shorter attached building. Built once from the complete input
+// element set before any building is rendered.
+class PartyTops
+{
+	struct Ring
+	{
+		std::vector<std::pair<int, int>> nodes;
+		std::array<int, 4> bounds{};
+		int top{};
+		std::array<std::uint64_t, 2> owners{};
+	};
+	std::vector<Ring> rings_;
+	std::vector<std::pair<std::int64_t, std::uint32_t>> index_;
+
+public:
+	double window_share{0.6};
+	static PartyTops build(const std::vector<ProcessedElement> &elements,
+			const CoordinateBitmap &footprints,
+			const std::function<bool(std::string_view, std::uint64_t)> &replaced,
+			double scale, double window_share);
+	std::optional<int> top_at(int x, int z, std::uint64_t own) const;
+};
 
 NeighbourHeights tagged_neighbour_heights(
 		const std::vector<ProcessedElement> &elements, double scale);
@@ -138,7 +165,10 @@ void generate_building_from_relation(WorldEditor &editor,
 		const std::unordered_map<std::uint64_t, std::vector<std::uint64_t>>
 				*group_members = nullptr,
 		const std::unordered_set<std::uint64_t> *housing_relation_parts = nullptr,
-		const railways::RailPassages *rail_passages = nullptr);
+		const railways::RailPassages *rail_passages = nullptr,
+		const PartyTops *party_tops = nullptr,
+		const std::unordered_map<std::uint64_t, std::uint64_t> *relation_part_groups =
+				nullptr);
 std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *editor,
 		const ProcessedWay &element, const Args &args,
 		const std::optional<int> &relation_levels);
@@ -154,6 +184,6 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 		const interior_uses::InteriorUseIndex *interior_index = nullptr,
 		const railways::RailPassages *rail_passages = nullptr,
 		const NeighbourHeights *neighbour_heights = nullptr,
-		const InsetPlan *inset_plan = nullptr);
+		const InsetPlan *inset_plan = nullptr, const PartyTops *party_tops = nullptr);
 }
 }

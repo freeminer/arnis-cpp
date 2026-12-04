@@ -72,6 +72,8 @@ struct TerrainHints
 	std::vector<TallModel> tall_structures;
 	std::vector<std::vector<std::pair<double, double>>> graded;
 	std::vector<std::pair<double, double>> bores;
+	// Dry-ground tunnels also need vertical room under the terrain floor.
+	bool bore_lift{};
 	std::vector<StationHint> stations;
 	bool overture_follows{};
 };

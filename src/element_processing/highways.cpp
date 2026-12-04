@@ -32,9 +32,11 @@
 #include "highway_tunnels.h"
 #include "highways.h"
 #include "connected_blocks.h"
+#include "way_segments.h"
 #include "road_mask_search.h"
 #include "signage.h"
 #include "../floodfill.h"
+#include "../land_cover/land_cover.h"
 #include "../rust_numeric.h"
 #include "../unicode_text.h"
 #include "../structures/helicopter.h"
@@ -52,6 +54,29 @@ namespace highways
 
 constexpr int MAX_BLOCK_RANGE = 8;
 constexpr int LAYERED_LAMP_DECK_REACH = 3;
+
+static std::span<const crate::block_definitions::Block> sidewalk_paving_palette()
+{
+	using namespace crate::block_definitions;
+	static const std::vector<Block> palette{
+			LIGHT_GRAY_CONCRETE_POWDER, ANDESITE, SMOOTH_STONE};
+	return palette;
+}
+
+static bool is_sidewalk_paving(std::span<const crate::block_definitions::Block> blocks)
+{
+	const auto sidewalk = sidewalk_paving_palette();
+	return blocks.size() == sidewalk.size() &&
+		   std::equal(blocks.begin(), blocks.end(), sidewalk.begin());
+}
+
+static crate::block_definitions::Block paving_block(
+		int x, int z, std::span<const crate::block_definitions::Block> block_types)
+{
+	if (is_sidewalk_paving(block_types))
+		return crate::surfaces::pavement_block(x, z);
+	return crate::surfaces::semirandom_surface(x, z, block_types);
+}
 
 std::optional<double> parse_width_tag_m(
 		const std::unordered_map<std::string, std::string> &tags)
@@ -196,7 +221,8 @@ std::vector<int> level_profile(
 std::vector<int> road_profile(const crate::world_editor::WorldEditor &editor,
 		const crate::osm_parser::ProcessedWay &way, int block_range,
 		const HighwayConnectivity &connectivity,
-		const std::function<std::optional<int>(int, int)> &pin_at)
+		const std::function<std::optional<int>(int, int)> &pin_at,
+		const std::function<int(int, int)> &hold_at)
 {
 	if (way.nodes.empty())
 		return {};
@@ -243,9 +269,57 @@ std::vector<int> road_profile(const crate::world_editor::WorldEditor &editor,
 						 smoothing_weight;
 		}
 	std::vector<std::optional<int>> pins(n);
-	for (std::size_t i = 0; i < way.nodes.size(); ++i)
-		if (auto y = pin_at(way.nodes[i].x, way.nodes[i].z))
+	struct HeldPin
+	{
+		std::size_t cell;
+		int radius;
+		int level;
+	};
+	std::vector<HeldPin> held;
+	for (std::size_t i = 0; i < way.nodes.size(); ++i) {
+		if (auto y = pin_at(way.nodes[i].x, way.nodes[i].z)) {
 			pins[node_cells[i]] = *y;
+			const int reach = hold_at ? hold_at(way.nodes[i].x, way.nodes[i].z) : 0;
+			if (reach > 0)
+				held.push_back({node_cells[i], reach + block_range, *y});
+		}
+	}
+	for (std::size_t i = 1; i < held.size(); ++i) {
+		auto &previous = held[i - 1];
+		auto &current = held[i];
+		if (previous.level == current.level)
+			continue;
+		const auto climb =
+				static_cast<std::size_t>(3 * std::abs(previous.level - current.level));
+		const auto room = current.cell > previous.cell + climb
+								  ? current.cell - previous.cell - climb
+								  : 0;
+		const auto radii = static_cast<std::size_t>(previous.radius) + current.radius;
+		if (radii > room) {
+			current.radius =
+					static_cast<int>(std::min<std::size_t>(current.radius, room / 2));
+			previous.radius = static_cast<int>(std::min<std::size_t>(
+					previous.radius, room - static_cast<std::size_t>(current.radius)));
+		}
+	}
+	for (const auto &pin : held) {
+		const auto near = [&](std::size_t i) {
+			return std::abs(smooth[i] - static_cast<double>(pin.level)) <= 1.0;
+		};
+		std::size_t begin = pin.cell > static_cast<std::size_t>(pin.radius)
+									? pin.cell - pin.radius
+									: 0;
+		std::size_t i = pin.cell;
+		while (i > begin && near(i - 1)) {
+			--i;
+			if (!pins[i])
+				pins[i] = pin.level;
+		}
+		const auto end = std::min(n - 1, pin.cell + static_cast<std::size_t>(pin.radius));
+		for (i = pin.cell + 1; i <= end && near(i); ++i)
+			if (!pins[i])
+				pins[i] = pin.level;
+	}
 	if (connectivity.area) {
 		auto inside = [&](std::size_t i) {
 			return connectivity.area->contains(
@@ -262,7 +336,8 @@ std::vector<int> road_profile(const crate::world_editor::WorldEditor &editor,
 				pins[i] = y;
 		}
 	}
-	return level_profile(smooth, pins);
+	auto profile = level_profile(smooth, pins);
+	return profile;
 }
 
 int junction_level(const crate::world_editor::WorldEditor &editor, int x, int z)
@@ -309,7 +384,8 @@ std::vector<int> at_grade_profile(const crate::world_editor::WorldEditor &editor
 		const ProcessedWay &way, int block_range, const HighwayConnectivity &connectivity,
 		const TunnelPortalMap &tunnel_portals, const bridges::BridgeStructureMap &bridges)
 {
-	return road_profile(editor, way, block_range, connectivity,
+	return road_profile(
+			editor, way, block_range, connectivity,
 			[&](int x, int z) -> std::optional<int> {
 				if (!connectivity.is_shared(x, z))
 					return std::nullopt;
@@ -319,6 +395,12 @@ std::vector<int> at_grade_profile(const crate::world_editor::WorldEditor &editor
 					return editor.terrain_level(x, z).value_or(
 							editor.get_ground_level(x, z));
 				return junction_level(editor, x, z);
+			},
+			[&](int x, int z) {
+				return bridges.landing_y(x, z).has_value() ||
+									   tunnel_portals.is_open_end({x, z})
+							   ? 0
+							   : connectivity.junction_reach(x, z);
 			});
 }
 
@@ -409,9 +491,17 @@ std::shared_ptr<const RoadSurfaces::WaySurface> RoadSurfaces::surface_of(
 		const int half = highway_block_range(way.tags.get("highway"), way.tags, scale_);
 		ys = at_grade_profile(
 				editor_, way, half, connectivity_, tunnel_portals_, bridges_);
-		if (const auto approach = tunnel_portals_.approach(way.id))
-			for (std::size_t i = 0; i < ys.size(); ++i)
-				ys[i] += std::min(0, approach->offset(static_cast<int>(i)));
+		const auto approach = tunnel_portals_.approach(way.id);
+		for (std::size_t i = 0; i < ys.size(); ++i) {
+			const int drop =
+					approach ? std::min(0, approach->offset(static_cast<int>(i))) : 0;
+			ys[i] += drop;
+			// Rust lowers a sunk street only until its tunnel approach starts. Applying
+			// this after the tunnel offset avoids lowering the same profile cell twice.
+			if (drop == 0 && i < cells.size() &&
+					editor_.on_sunk_street(cells[i].first, cells[i].second))
+				--ys[i];
+		}
 	}
 	return std::make_shared<const WaySurface>(std::move(cells), std::move(ys));
 }
@@ -534,8 +624,7 @@ std::span<const crate::block_definitions::Block> pedestrian_paving_palette(
 	const auto surface = tags.get("surface");
 	static const std::vector<crate::block_definitions::Block> gray_concrete{
 			crate::block_definitions::GRAY_CONCRETE};
-	static const std::vector<crate::block_definitions::Block> smooth_stone{
-			crate::block_definitions::SMOOTH_STONE};
+	const auto smooth_stone = sidewalk_paving_palette();
 	if (!tags.contains("surface") && tags.get("footway") == "sidewalk")
 		return smooth_stone;
 	if (surface == "concrete" || surface == "concrete:plates" ||
@@ -551,6 +640,113 @@ bool is_walkway(const std::string &highway)
 {
 	return highway == "footway" || highway == "path" || highway == "cycleway" ||
 		   highway == "bridleway" || highway == "pedestrian" || highway == "steps";
+}
+
+bool stamps_bridge_square(const ProcessedWay &way)
+{
+	const bool ring = way.nodes.size() > 2 && way.nodes.front().x == way.nodes.back().x &&
+					  way.nodes.front().z == way.nodes.back().z;
+	const auto highway = way.tags.get("highway");
+	const bool stop_ring = ring && (highway == "platform" || highway == "bus_stop");
+	return bridges::is_bridge_way(way) && !stop_ring && way.tags.get("area") != "yes";
+}
+
+std::optional<int> wall_core(
+		const ProcessedWay &way, const std::string &highway, double scale)
+{
+	if (stamps_bridge_square(way) || way.tags.get("tunnel") == "building_passage")
+		return std::nullopt;
+	const int kerb = road_width::road_halves(highway, way.tags, scale).kerb;
+	const int core = road_width::wall_half(highway, way.tags, scale);
+	return core < kerb ? std::optional<int>(core) : std::nullopt;
+}
+
+std::optional<int> path_core_candidate(
+		const ProcessedWay &way, const std::string &highway, double scale)
+{
+	if (wall_core(way, highway, scale) || stamps_bridge_square(way) ||
+			way.tags.get("tunnel") == "building_passage" || !is_carriageway(highway) ||
+			highway == "motorway" || highway == "motorway_link")
+		return std::nullopt;
+	const int kerb = road_width::road_halves(highway, way.tags, scale).kerb;
+	const int lane_core = std::max(
+			1, static_cast<int>(std::lround(
+					   (road_markings::oneway_sign(highway, way.tags) != 0 ? 1.0 : 2.0) *
+					   scale)));
+	return lane_core < kerb ? std::optional<int>(lane_core) : std::nullopt;
+}
+
+bool is_mapped_path_way(const ProcessedWay &way, const std::string &highway)
+{
+	const auto alongside = way.tags.get("footway") == "sidewalk" ||
+						   way.tags.get("cycleway") == "sidewalk" ||
+						   way.tags.get("path") == "sidewalk" ||
+						   way.tags.get("is_sidepath") == "yes";
+	if (is_carriageway(highway) || !alongside || bridges::is_bridge_way(way) ||
+			(way.tags.contains("tunnel") && way.tags.get("tunnel") != "no"))
+		return false;
+	for (const auto key : {"layer", "level"}) {
+		if (const auto it = way.tags.find(key); it != way.tags.end()) {
+			const auto level = strict_parse::f64(it->second);
+			if (!level || *level != 0.0)
+				return false;
+		}
+	}
+	return true;
+}
+
+bool sidewalks_run_along(const ProcessedWay &way, int core, int kerb,
+		const std::function<bool(int, int)> &on_path)
+{
+	std::uint32_t samples = 0;
+	std::uint32_t hits = 0;
+	for (std::size_t i = 1; i < way.nodes.size(); ++i) {
+		const auto &a = way.nodes[i - 1];
+		const auto &b = way.nodes[i];
+		const double ax = static_cast<double>(a.x) + 0.5;
+		const double az = static_cast<double>(a.z) + 0.5;
+		const double dx = static_cast<double>(b.x - a.x);
+		const double dz = static_cast<double>(b.z - a.z);
+		const double length = std::hypot(dx, dz);
+		if (length < 1.0)
+			continue;
+		const double ux = dx / length;
+		const double uz = dz / length;
+		for (int t = 0; t < static_cast<int>(length); t += 2) {
+			const double px = ax + ux * t;
+			const double pz = az + uz * t;
+			++samples;
+			bool found = false;
+			for (const double side : {-1.0, 1.0}) {
+				for (int offset = core + 1; offset <= kerb; ++offset) {
+					const double distance = offset * side;
+					if (on_path(static_cast<int>(std::floor(px - uz * distance)),
+								static_cast<int>(std::floor(pz + ux * distance)))) {
+						found = true;
+						break;
+					}
+				}
+				if (found)
+					break;
+			}
+			hits += static_cast<std::uint32_t>(found);
+		}
+	}
+	return hits >= 3 && hits * 4 >= samples;
+}
+
+std::optional<int> kept_core(const ProcessedWay &way, const std::string &highway,
+		double scale, bool narrow_to_paths, const std::function<bool(int, int)> &on_path)
+{
+	if (const auto core = wall_core(way, highway, scale))
+		return core;
+	if (!narrow_to_paths)
+		return std::nullopt;
+	const auto candidate = path_core_candidate(way, highway, scale);
+	if (!candidate)
+		return std::nullopt;
+	const int kerb = road_width::road_halves(highway, way.tags, scale).kerb;
+	return sidewalks_run_along(way, *candidate, kerb, on_path) ? candidate : std::nullopt;
 }
 
 bool paves_like_road(const std::string &highway, const crate::tags_t &tags)
@@ -584,7 +780,7 @@ std::span<const crate::block_definitions::Block> car_free_paving(
 			return {};
 	}
 	static const std::vector<Block> path_asphalt{POLISHED_ANDESITE};
-	static const std::vector<Block> smooth_stone{SMOOTH_STONE};
+	const auto smooth_stone = sidewalk_paving_palette();
 	if (surface == "asphalt" || surface == "chipseal" || surface == "bitmac")
 		return path_asphalt;
 	if (surface == "concrete" || surface == "concrete:plates" ||
@@ -912,7 +1108,7 @@ void drop_lamps_in_water(crate::world_editor::WorldEditor &editor)
 }
 
 HighwayConnectivity build_highway_connectivity_map(
-		const std::vector<crate::osm_parser::ProcessedElement> &elements)
+		const std::vector<crate::osm_parser::ProcessedElement> &elements, double scale)
 {
 	HighwayConnectivity connectivity;
 	std::vector<std::uint64_t> points;
@@ -957,6 +1153,30 @@ HighwayConnectivity build_highway_connectivity_map(
 	connectivity.shared.erase(
 			std::unique(connectivity.shared.begin(), connectivity.shared.end()),
 			connectivity.shared.end());
+	std::unordered_map<std::uint64_t, std::pair<std::uint32_t, int>> arms;
+	for (const auto &element : elements) {
+		if (!element.is_way())
+			continue;
+		const auto &way = element.as_way();
+		if (way.nodes.empty())
+			continue;
+		const auto type = surface_highway_type(way);
+		if (!type || !is_carriageway(*type))
+			continue;
+		const int half = highway_block_range(*type, way.tags, scale);
+		const std::size_t last = way.nodes.size() - 1;
+		for (std::size_t i = 0; i < way.nodes.size(); ++i) {
+			const auto &node = way.nodes[i];
+			const auto packed =
+					(std::uint64_t(std::uint32_t(node.x)) << 32) | std::uint32_t(node.z);
+			auto &entry = arms[packed];
+			entry.first += (i == 0 || i == last) ? 1u : 2u;
+			entry.second = std::max(entry.second, half + 1);
+		}
+	}
+	for (const auto &[packed, data] : arms)
+		if (data.first >= 3)
+			connectivity.reach.emplace(packed, data.second);
 	return connectivity;
 }
 
@@ -1371,8 +1591,12 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 								std::move(cells));
 			}
 			for (const auto &p : *filled_area) {
-				const auto surface_block = crate::surfaces::semirandom_surface(
-						p.first, p.second, surface_blocks);
+				const auto surface_block = [&] {
+					if (is_sidewalk_paving(surface_blocks))
+						return crate::surfaces::pavement_block(p.first, p.second);
+					return surface_blocks.empty() ? crate::block_definitions::STONE
+												  : surface_blocks.front();
+				}();
 				editor.set_block(surface_block, p.first, 0, p.second,
 						std::optional<std::vector<Block>>(),
 						std::optional<std::vector<Block>>());
@@ -1512,12 +1736,14 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 					  way.tags.get("highway") == "bus_stop") &&
 					way.nodes.size() > 2 && way.nodes.front().x == way.nodes.back().x &&
 					way.nodes.front().z == way.nodes.back().z);
-	const auto road_halves =
-			road_width::road_halves(highway_type, way.tags, scale_factor);
 	const int wall_half = road_width::wall_half(highway_type, way.tags, scale_factor);
+	const auto kept_by_walls =
+			kept_core(way, highway_type, scale_factor, editor.narrows_to_paths(),
+					[&editor](int x, int z) { return editor.on_mapped_path(x, z); });
+	const int core_half = kept_by_walls.value_or(wall_half);
 	const bool can_cut_beside = !bridge_area &&
 								way.tags.get("tunnel") != "building_passage" &&
-								wall_half < road_halves.kerb;
+								kept_by_walls.has_value();
 	const auto kerb_sides = road_width::kerb_sides(highway_type, way.tags, scale_factor);
 	const bool keep_verges = !road_width::parks_along(way.tags);
 	const auto *walls = wall_footprints ? wall_footprints : building_footprints;
@@ -1541,18 +1767,87 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 		}
 		return false;
 	};
+	const auto crossing_paint =
+			is_pedestrian_way_tags(way.tags) &&
+							road_detail::paints_crossings(args.road_detail)
+					? markings.crossing_way_paint(way)
+					: std::nullopt;
 	CutCellMemo cut_beside_cache;
 	const auto cut_beside_at = [&](int px, int pz) {
 		return cut_beside_cache.get_or(px, pz, [&] {
-			const auto paved = [&](int tx, int tz) {
+			const std::function<bool(int, int)> paved = [&](int tx, int tz) {
 				return (walls && walls->contains(tx, tz)) ||
-					   near_centreline(wall_half, tx, tz);
+					   near_centreline(core_half, tx, tz);
 			};
 			const bool kept = keep_verges ? editor.keeps_its_ground(px, pz, paved)
 										  : editor.keeps_a_pit(px, pz, paved);
 			return (walls && walls->contains(px, pz)) || editor.on_mapped_path(px, pz) ||
 				   editor.is_mapped_water(px, pz) || kept;
 		});
+	};
+	const auto *crossing_clips =
+			crossing_paint ? markings.crossing_clips(way.id) : nullptr;
+	std::vector<std::optional<int>> crossing_kept_cores;
+	std::vector<CutCellMemo> crossing_cut_memos;
+	if (crossing_clips) {
+		crossing_kept_cores.reserve(crossing_clips->size());
+		for (const auto &clip : *crossing_clips)
+			crossing_kept_cores.push_back(clip.kept_core([&editor](int x, int z) {
+				return editor.narrows_to_paths() && editor.on_mapped_path(x, z);
+			}));
+		crossing_cut_memos.resize(crossing_clips->size());
+	}
+	const auto crossing_carriageway_at =
+			[&](int x, int z) -> const crate::road_markings::CarriagewayClip * {
+		if (!crossing_clips)
+			return nullptr;
+		for (std::size_t i = 0; i < crossing_clips->size(); ++i) {
+			const auto &clip = (*crossing_clips)[i];
+			if (!clip.contains(x, z))
+				continue;
+			const auto core = crossing_kept_cores[i];
+			if (core && !clip.in_core(*core, x, z)) {
+				const auto nearest =
+						clip.nearest_centre(x, z).value_or(std::pair<int, int>{x, z});
+				int dx = x - nearest.first;
+				int dz = z - nearest.second;
+				const auto in_stamp = [](int sx, int sz, int half) {
+					return sx * sx + sz * sz <= half * half + half;
+				};
+				bool cut = false;
+				while (!in_stamp(dx, dz, *core)) {
+					const int ax = nearest.first + dx;
+					const int az = nearest.second + dz;
+					cut = crossing_cut_memos[i].get_or(ax, az, [&] {
+						const auto paved = [&](int px, int pz) {
+							return (walls && walls->contains(px, pz)) ||
+								   clip.in_core(*core, px, pz);
+						};
+						const bool kept = clip.verges()
+												  ? editor.keeps_its_ground(ax, az, paved)
+												  : editor.keeps_a_pit(ax, az, paved);
+						return (walls && walls->contains(ax, az)) ||
+							   editor.on_mapped_path(ax, az) ||
+							   editor.is_mapped_water(ax, az) || kept;
+					});
+					if (cut)
+						return nullptr;
+					const double length =
+							std::hypot(static_cast<double>(dx), static_cast<double>(dz));
+					if (length == 0.0)
+						break;
+					const double keep = (length - 1.0) / length;
+					const int next_x = static_cast<int>(std::round(dx * keep));
+					const int next_z = static_cast<int>(std::round(dz * keep));
+					if (next_x == dx && next_z == dz)
+						break;
+					dx = next_x;
+					dz = next_z;
+				}
+			}
+			return &clip;
+		}
+		return nullptr;
 	};
 	const auto append_protected =
 			[](std::vector<crate::block_definitions::Block> &into,
@@ -1584,11 +1879,6 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 		}
 	}
 	const int race_deck = highway_type == "raceway" ? raceways::deck(way.tags) : 0;
-	const bool pedestrian = is_pedestrian_way_tags(way.tags);
-	const auto crossing_paint =
-			pedestrian && road_detail::paints_crossings(args.road_detail)
-					? markings.crossing_way_paint(way)
-					: std::nullopt;
 	const bool marked_crossing =
 			crossing_paint &&
 			crossing_paint->kind == crate::road_markings::CrossingPaint::Kind::Zebra;
@@ -1640,7 +1930,8 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 			std::clamp(static_cast<double>(total_way_length) * 0.35, 15.0, 50.0));
 	std::vector<int> own_profile;
 	if (!is_bridge_member && !is_bridge_ramp)
-		own_profile = road_profile(editor, way, block_range, highway_connectivity,
+		own_profile = road_profile(
+				editor, way, block_range, highway_connectivity,
 				[&](int x, int z) -> std::optional<int> {
 					if (!highway_connectivity.is_shared(x, z))
 						return std::nullopt;
@@ -1653,7 +1944,25 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 						for (int dx = -3; dx <= 3; ++dx)
 							sum += terrain_exact(editor, x + dx, z + dz);
 					return static_cast<int>(std::lround(sum / 49.0));
+				},
+				[&](int x, int z) {
+					return bridge_structures.landing_y(x, z).has_value() ||
+										   tunnel_portals.is_open_end({x, z})
+								   ? 0
+								   : highway_connectivity.junction_reach(x, z);
 				});
+	if (!own_profile.empty()) {
+		const auto profile_cells = bridges::way_cells(way);
+		for (std::size_t i = 0; i < own_profile.size() && i < profile_cells.size(); ++i) {
+			const int drop =
+					tunnel_approach
+							? std::min(0, tunnel_approach->offset(static_cast<int>(i)))
+							: 0;
+			if (drop == 0 && editor.on_sunk_street(
+									 profile_cells[i].first, profile_cells[i].second))
+				--own_profile[i];
+		}
+	}
 
 	std::optional<std::pair<int, int>> previous_node;
 	std::size_t segment_index = 0;
@@ -1885,7 +2194,7 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 						const int offset = side * (block_range + 1);
 						const int lx = dir_horizontal ? x + offset : x;
 						const int lz = dir_horizontal ? z : z + offset;
-						const auto *line_road = markings.carriageway_at(way.id, lx, lz);
+						const auto *line_road = crossing_carriageway_at(lx, lz);
 						if (!line_road)
 							continue;
 						const auto line_palette = palette_copy(line_road->palette());
@@ -1944,14 +2253,15 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 																	set_x, set_z) +
 																	current_y)
 										: current_y;
+						const int road_y = surface_y;
 						if (tds < drowned_centres.size() && drowned_centres[tds] &&
 								editor.is_lc_water(set_x, set_z) &&
 								editor.carved_bed(set_x, set_z).has_value())
 							continue;
-						if (can_cut_beside && !in_road_stamp(dx, dz, wall_half)) {
+						if (can_cut_beside && !in_road_stamp(dx, dz, core_half)) {
 							int cut_x = dx, cut_z = dz;
 							bool cut = false;
-							while (!in_road_stamp(cut_x, cut_z, wall_half)) {
+							while (!in_road_stamp(cut_x, cut_z, core_half)) {
 								const int px = set_x - dx + cut_x;
 								const int pz = set_z - dz + cut_z;
 								if (cut_beside_at(px, pz)) {
@@ -1977,7 +2287,7 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 						if (flatten_width && elevation_offset == 0 &&
 								!(approach_y && tunnel_footprint &&
 										tunnel_footprint->contains(set_x, set_z)))
-							editor.register_road_surface_y(set_x, set_z, surface_y);
+							editor.register_road_surface_y(set_x, set_z, road_y);
 
 						bool zebra = false;
 						bool crossing_horizontal = false;
@@ -1993,15 +2303,15 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 							}
 						}
 						const auto *crossed_road =
-								crossing_paint
-										? markings.carriageway_at(way.id, set_x, set_z)
-										: nullptr;
+								crossing_paint ? crossing_carriageway_at(set_x, set_z)
+											   : nullptr;
 						if (marked_crossing && !crossed_road)
 							zebra = false;
 
 						// Node-mapped crossings and junction controls are indexed before
 						// rendering so that marks remain stable across way boundaries.
 						bool transverse_white = false;
+						bool transverse_crossing = false;
 						if (segment_norm > 0.0f &&
 								road_detail::paints_crossings(args.road_detail)) {
 							if (const auto *way_marks = markings.way(way.id)) {
@@ -2032,6 +2342,13 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 													: true;
 									if (!on_side)
 										continue;
+									transverse_crossing |=
+											mark.kind ==
+													crate::road_markings::TransverseMark::
+															Kind::Zebra ||
+											mark.kind ==
+													crate::road_markings::TransverseMark::
+															Kind::CrossingLines;
 									const float spacing = std::abs(px) + std::abs(pz);
 									const int stripe = static_cast<int>(std::floor(
 											(set_x * px + set_z * pz) / spacing));
@@ -2067,6 +2384,10 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 								}
 							}
 						}
+						// Keep the full marked crossing footprint even on unpainted zebra bars;
+						// ground generation uses this shared mask to leave the kerb dropped here.
+						if (transverse_crossing || (crossing_paint && crossed_road))
+							editor.mark_crossing(set_x, set_z);
 
 						if (zebra || transverse_white) {
 							if (transverse_white)
@@ -2090,7 +2411,7 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 													  block_types.begin(),
 													  block_types.end());
 							if (surface_absolute) {
-								editor.set_block_absolute(zebra_block, set_x, surface_y,
+								editor.set_block_absolute(zebra_block, set_x, road_y,
 										set_z,
 										std::optional<std::vector<
 												crate::block_definitions::Block>>(
@@ -2098,7 +2419,7 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 										std::optional<std::vector<
 												crate::block_definitions::Block>>());
 							} else {
-								editor.set_block(zebra_block, set_x, surface_y, set_z,
+								editor.set_block(zebra_block, set_x, road_y, set_z,
 										std::optional<std::vector<
 												crate::block_definitions::Block>>(
 												zebra_hosts),
@@ -2120,18 +2441,18 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 													sidewalk_protection
 											? sidewalk_protection
 											: way_surface_protection;
-							const auto road_block = race_mark.value_or(
-									crate::surfaces::semirandom_surface(set_x, set_z,
+							const auto road_block =
+									race_mark.value_or(paving_block(set_x, set_z,
 											crossed_road ? crossed_road->palette()
 														 : block_types));
 							if (surface_absolute) {
-								editor.set_block_absolute(road_block, set_x, surface_y,
+								editor.set_block_absolute(road_block, set_x, road_y,
 										set_z,
 										std::optional<std::vector<
 												crate::block_definitions::Block>>(),
 										surface_protection);
 							} else {
-								editor.set_block(road_block, set_x, surface_y, set_z,
+								editor.set_block(road_block, set_x, road_y, set_z,
 										std::optional<std::vector<
 												crate::block_definitions::Block>>(),
 										surface_protection);
@@ -2477,7 +2798,7 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 		for (const auto &cell : editor.kerb_strips->of(way.id)) {
 			const int x = cell.cell.first, z = cell.cell.second;
 			const int y = editor.get_absolute_y(cell.from.first, 0, cell.from.second);
-			const auto block = crate::surfaces::semirandom_surface(x, z, block_types);
+			const auto block = paving_block(x, z, block_types);
 			editor.set_block_absolute(block, x, y, z, std::nullopt, protected_surfaces);
 		}
 	}
@@ -2493,7 +2814,7 @@ void generate_highways(crate::world_editor::WorldEditor &editor,
 		const TunnelPortalMap &tunnel_portals,
 		const crate::CoordinateBitmap *tunnel_footprint)
 {
-	auto highway_connectivity = build_highway_connectivity_map(all_elements);
+	auto highway_connectivity = build_highway_connectivity_map(all_elements, args.scale);
 	if (args.one_world_run) {
 		const auto [min_x, min_z] = editor.get_min_coords();
 		const auto [max_x, max_z] = editor.get_max_coords();
@@ -2526,50 +2847,132 @@ void generate_highways(crate::world_editor::WorldEditor &editor,
 			empty_tunnel_portals, nullptr);
 }
 
-void generate_siding(crate::world_editor::WorldEditor &editor,
-		const crate::osm_parser::ProcessedWay &element,
-		const crate::bridges::BridgeSurfaceMap &bridge_surface)
+void mark_crossings_for_ground(crate::world_editor::WorldEditor &editor,
+		const std::vector<crate::osm_parser::ProcessedElement> &elements,
+		const crate::road_markings::RoadMarkingIndex &markings, double scale)
 {
-	const std::optional<std::vector<crate::block_definitions::Block>> protected_surfaces{
-			road_protected_surfaces()};
-	std::optional<crate::coordinate_system::cartesian::XZPoint> previous_node;
-	crate::block_definitions::Block siding_block =
-			crate::block_definitions::STONE_BRICK_SLAB;
-	for (const auto &node : element.nodes) {
-		crate::coordinate_system::cartesian::XZPoint current_node = node.xz();
-		if (previous_node.has_value()) {
-			std::vector<std::tuple<int, int, int>> bresenham_points =
-					crate::bresenham::bresenham_line(previous_node->x, 0,
-							previous_node->z, current_node.x, 0, current_node.z);
-			for (const auto &p : bresenham_points) {
-				int bx = std::get<0>(p);
-				int bz = std::get<2>(p);
-				if (auto deck_y = bridge_surface.deck_y_at(bx, bz)) {
-					if (!editor.check_for_block_absolute(
-								bx, *deck_y, bz, protected_surfaces)) {
-						editor.set_block_absolute(siding_block, bx, *deck_y + 1, bz,
-								std::optional<
-										std::vector<crate::block_definitions::Block>>(),
-								std::optional<
-										std::vector<crate::block_definitions::Block>>());
-					}
-				} else if (!editor.check_for_block(bx, 0, bz, protected_surfaces)) {
-					editor.set_block(siding_block, bx, 1, bz,
-							std::optional<std::vector<crate::block_definitions::Block>>(),
-							std::optional<
-									std::vector<crate::block_definitions::Block>>());
+	const auto [min_x, min_z] = editor.get_min_coords();
+	const auto [max_x, max_z] = editor.get_max_coords();
+	const auto in_ground_bounds = [&](int x, int z, int margin) {
+		return x >= min_x - margin && x <= max_x + margin && z >= min_z - margin &&
+			   z <= max_z + margin;
+	};
+	for (const auto &element : elements) {
+		if (!element.is_way())
+			continue;
+		const auto &way = element.as_way();
+		if (way.nodes.size() < 2)
+			continue;
+		const auto crossing_paint = markings.crossing_way_paint(way);
+		const auto *crossing_clips =
+				crossing_paint ? markings.crossing_clips(way.id) : nullptr;
+		std::vector<std::optional<int>> kept_cores;
+		std::vector<CutCellMemo> cut_memos;
+		if (crossing_clips) {
+			kept_cores.reserve(crossing_clips->size());
+			for (const auto &clip : *crossing_clips)
+				kept_cores.push_back(clip.kept_core([&editor](int x, int z) {
+					return editor.narrows_to_paths() && editor.on_mapped_path(x, z);
+				}));
+			cut_memos.resize(crossing_clips->size());
+		}
+		const auto on_kept_crossing = [&](int x, int z) {
+			if (!crossing_clips)
+				return false;
+			for (std::size_t ci = 0; ci < crossing_clips->size(); ++ci) {
+				const auto &clip = (*crossing_clips)[ci];
+				if (!clip.contains(x, z))
+					continue;
+				const auto core = kept_cores[ci];
+				if (!core || clip.in_core(*core, x, z))
+					return true;
+				const auto centre =
+						clip.nearest_centre(x, z).value_or(std::pair<int, int>{x, z});
+				int dx = x - centre.first;
+				int dz = z - centre.second;
+				const auto in_stamp = [](int sx, int sz, int half) {
+					return sx * sx + sz * sz <= half * half + half;
+				};
+				while (!in_stamp(dx, dz, *core)) {
+					const int px = centre.first + dx;
+					const int pz = centre.second + dz;
+					const bool cut = cut_memos[ci].get_or(px, pz, [&] {
+						const auto paved = [&](int sx, int sz) {
+							return editor.on_wall_footprint(sx, sz) ||
+								   clip.in_core(*core, sx, sz);
+						};
+						const bool kept = clip.verges()
+												  ? editor.keeps_its_ground(px, pz, paved)
+												  : editor.keeps_a_pit(px, pz, paved);
+						return editor.on_wall_footprint(px, pz) ||
+							   editor.on_mapped_path(px, pz) ||
+							   editor.is_mapped_water(px, pz) || kept;
+					});
+					if (cut)
+						break;
+					const double length =
+							std::hypot(static_cast<double>(dx), static_cast<double>(dz));
+					if (length == 0.0)
+						break;
+					const double keep = (length - 1.0) / length;
+					const int next_x = static_cast<int>(std::round(dx * keep));
+					const int next_z = static_cast<int>(std::round(dz * keep));
+					if (next_x == dx && next_z == dz)
+						break;
+					dx = next_x;
+					dz = next_z;
+				}
+				if (in_stamp(dx, dz, *core))
+					return true;
+			}
+			return false;
+		};
+		std::unordered_set<std::uint32_t> transverse_crossings;
+		if (const auto *way_marks = markings.way(way.id))
+			for (const auto &mark : way_marks->marks)
+				if (mark.kind == crate::road_markings::TransverseMark::Kind::Zebra ||
+						mark.kind ==
+								crate::road_markings::TransverseMark::Kind::CrossingLines)
+					transverse_crossings.insert(mark.t);
+		if ((!crossing_paint || !crossing_clips || crossing_clips->empty()) &&
+				transverse_crossings.empty())
+			continue;
+
+		const auto highway_type = surface_highway_type(way);
+		const int half_width =
+				highway_type ? highway_block_range(*highway_type, way.tags, scale) : 0;
+		std::size_t distance = 0;
+		for (std::size_t segment = 1; segment < way.nodes.size(); ++segment) {
+			const auto &a = way.nodes[segment - 1];
+			const auto &b = way.nodes[segment];
+			const auto points =
+					crate::bresenham::bresenham_line(a.x, 0, a.z, b.x, 0, b.z);
+			const double dx = static_cast<double>(b.x - a.x);
+			const double dz = static_cast<double>(b.z - a.z);
+			const double length = std::hypot(dx, dz);
+			const double normal_x = length > 0.0 ? -dz / length : 0.0;
+			const double normal_z = length > 0.0 ? dx / length : 0.0;
+			for (std::size_t i = 0; i < points.size(); ++i) {
+				const auto t = distance + i;
+				const int x = std::get<0>(points[i]);
+				const int z = std::get<2>(points[i]);
+				if (crossing_clips && in_ground_bounds(x, z, 2) && on_kept_crossing(x, z))
+					editor.mark_crossing(x, z);
+
+				if (!transverse_crossings.contains(static_cast<std::uint32_t>(t)) ||
+						length == 0.0)
+					continue;
+				for (int lateral = -half_width - 1; lateral <= half_width + 1;
+						++lateral) {
+					const int px = static_cast<int>(std::lround(x + normal_x * lateral));
+					const int pz = static_cast<int>(std::lround(z + normal_z * lateral));
+					if (in_ground_bounds(px, pz, 2))
+						editor.mark_crossing(px, pz);
 				}
 			}
+			distance += points.size() > 0 ? points.size() - 1 : 0;
 		}
-		previous_node.emplace(current_node);
 	}
-}
-
-void generate_siding(crate::world_editor::WorldEditor &editor,
-		const crate::osm_parser::ProcessedWay &element)
-{
-	static const crate::bridges::BridgeSurfaceMap empty_bridge_surface;
-	generate_siding(editor, element, empty_bridge_surface);
 }
 
 void generate_aeroway_impl(crate::world_editor::WorldEditor &editor,
@@ -2897,9 +3300,10 @@ crate::CoordinateBitmap collect_road_surface_coords(
 		double scale, WaterDetail detail,
 		const crate::CoordinateBitmap *building_footprints,
 		const crate::CoordinateBitmap *wall_footprints,
-		const crate::CoordinateBitmap *mapped_paths)
+		const crate::CoordinateBitmap *mapped_paths, crate::CoordinateBitmap *cut_cells)
 {
 	crate::CoordinateBitmap bitmap(xzbbox);
+	std::vector<std::uint64_t> cut_points;
 	const auto *walls = wall_footprints ? wall_footprints : building_footprints;
 	const auto in_road_stamp = [](int dx, int dz, int half) {
 		return dx * dx + dz * dz <= half * half + half;
@@ -2941,13 +3345,17 @@ crate::CoordinateBitmap collect_road_surface_coords(
 										 way.nodes.size() > 2 &&
 										 way.nodes.front().x == way.nodes.back().x &&
 										 way.nodes.front().z == way.nodes.back().z);
-		const bool has_core = !bridge_area &&
-							  way.tags.get("tunnel") != "building_passage" &&
-							  wall_half < halves.kerb;
+		const auto kept_by_walls = kept_core(
+				way, *highway_type, scale, editor.narrows_to_paths(), [&](int x, int z) {
+					return mapped_paths ? mapped_paths->contains(x, z)
+										: editor.on_mapped_path(x, z);
+				});
+		const int core_half = kept_by_walls.value_or(wall_half);
+		const bool has_core = !bridge_area && kept_by_walls.has_value();
 		const bool verges = !road_width::parks_along(way.tags);
 		const auto near_centreline = [&](int px, int pz) {
 			const double reach =
-					std::sqrt(static_cast<double>(wall_half * wall_half + wall_half));
+					std::sqrt(static_cast<double>(core_half * core_half + core_half));
 			for (std::size_t n = 1; n < way.nodes.size(); ++n) {
 				const auto &a = way.nodes[n - 1];
 				const auto &b = way.nodes[n];
@@ -3027,10 +3435,10 @@ crate::CoordinateBitmap collect_road_surface_coords(
 						}
 						if (!bridge_area && !in_road_stamp(dx, dz, side_half))
 							continue;
-						if (has_core && !in_road_stamp(dx, dz, wall_half)) {
+						if (has_core && !in_road_stamp(dx, dz, core_half)) {
 							int cx = dx, cz = dz;
 							bool cut = false;
-							while (!in_road_stamp(cx, cz, wall_half)) {
+							while (!in_road_stamp(cx, cz, core_half)) {
 								const int px = bx + cx, pz = bz + cz;
 								if (cut_beside_at(px, pz)) {
 									cut = true;
@@ -3047,8 +3455,10 @@ crate::CoordinateBitmap collect_road_surface_coords(
 								cx = nx;
 								cz = nz;
 							}
-							if (cut)
+							if (cut) {
+								cut_points.push_back(point_key(bx + dx, bz + dz));
 								continue;
+							}
 						}
 						bitmap.set(bx + dx, bz + dz);
 					}
@@ -3057,7 +3467,620 @@ crate::CoordinateBitmap collect_road_surface_coords(
 			}
 		}
 	}
+	if (cut_cells) {
+		std::sort(cut_points.begin(), cut_points.end());
+		cut_points.erase(
+				std::unique(cut_points.begin(), cut_points.end()), cut_points.end());
+		for (const auto point : cut_points) {
+			const auto x =
+					static_cast<std::int32_t>(static_cast<std::uint32_t>(point >> 32));
+			const auto z = static_cast<std::int32_t>(static_cast<std::uint32_t>(point));
+			if (!bitmap.contains(x, z))
+				cut_cells->set(x, z);
+		}
+	}
 	return bitmap;
+}
+
+crate::CoordinateBitmap collect_lowered_street_coords(
+		const std::vector<crate::osm_parser::ProcessedElement> &elements,
+		const ::XZBBox &xzbbox, const crate::CoordinateBitmap &wall_footprints,
+		const world_editor::WorldEditor &editor, double scale, bool enabled,
+		const bridges::BridgeStructureMap *bridge_structures)
+{
+	crate::CoordinateBitmap sunk(xzbbox);
+	if (!enabled)
+		return sunk;
+	static constexpr std::array<std::string_view, 12> sinkable{"primary", "primary_link",
+			"secondary", "secondary_link", "tertiary", "tertiary_link", "trunk",
+			"trunk_link", "unclassified", "residential", "road", "busway"};
+	static constexpr std::array<std::string_view, 4> sidewalk_keys{
+			"sidewalk", "sidewalk:both", "sidewalk:left", "sidewalk:right"};
+	crate::CoordinateBitmap tram_beds(xzbbox);
+	for (const auto &element : elements) {
+		if (!element.is_way())
+			continue;
+		const auto &way = element.as_way();
+		const auto railway = way.tags.get("railway");
+		if (railway != "tram" && railway != "light_rail")
+			continue;
+		const auto raised = [&](const char *key) {
+			const auto value = way.tags.get(key);
+			return way.tags.contains(key) && value != "no";
+		};
+		const auto layer = way.tags.get("layer");
+		const auto layer_start = layer.find_first_not_of(" \t\r\n");
+		const auto layer_end = layer.find_last_not_of(" \t\r\n");
+		const auto trimmed_layer =
+				layer_start == std::string::npos
+						? std::string{}
+						: layer.substr(layer_start, layer_end - layer_start + 1);
+		if (raised("bridge") || raised("tunnel") ||
+				(way.tags.contains("layer") && trimmed_layer != "0"))
+			continue;
+		for (std::size_t i = 1; i < way.nodes.size(); ++i) {
+			const auto &a = way.nodes[i - 1];
+			const auto &b = way.nodes[i];
+			for (const auto &[x, unused_y, z] :
+					crate::bresenham::bresenham_line(a.x, 0, a.z, b.x, 0, b.z)) {
+				(void)unused_y;
+				tram_beds.set(x, z);
+			}
+		}
+	}
+	const auto tram_runs_along = [&](const ProcessedWay &way, int core, int reach) {
+		std::uint32_t samples = 0;
+		std::uint32_t hits = 0;
+		for (std::size_t i = 1; i < way.nodes.size(); ++i) {
+			const auto &a = way.nodes[i - 1];
+			const auto &b = way.nodes[i];
+			const double ax = static_cast<double>(a.x) + 0.5;
+			const double az = static_cast<double>(a.z) + 0.5;
+			const double dx = static_cast<double>(b.x - a.x);
+			const double dz = static_cast<double>(b.z - a.z);
+			const double length = std::hypot(dx, dz);
+			if (length < 1.0)
+				continue;
+			const double ux = dx / length;
+			const double uz = dz / length;
+			for (int t = 0; t < static_cast<int>(length); t += 2) {
+				const double px = ax + ux * t;
+				const double pz = az + uz * t;
+				++samples;
+				bool found = false;
+				for (const double side : {-1.0, 1.0}) {
+					for (int k = core + 1; k <= reach; ++k) {
+						const double offset = k * side;
+						if (tram_beds.contains(
+									static_cast<int>(std::floor(px - uz * offset)),
+									static_cast<int>(std::floor(pz + ux * offset)))) {
+							found = true;
+							break;
+						}
+					}
+					if (found)
+						break;
+				}
+				hits += found;
+			}
+		}
+		return hits >= 3 && hits * 4 >= samples;
+	};
+	const auto wall_share = [&](const ProcessedWay &way, int min_distance,
+									int max_distance, double share, bool both_sides) {
+		std::uint32_t samples = 0;
+		std::uint32_t lined = 0;
+		for (std::size_t i = 1; i < way.nodes.size(); ++i) {
+			const auto &a = way.nodes[i - 1];
+			const auto &b = way.nodes[i];
+			const double dx = static_cast<double>(b.x) - a.x;
+			const double dz = static_cast<double>(b.z) - a.z;
+			const double length = std::hypot(dx, dz);
+			if (length < 1.0)
+				continue;
+			const double nx = -dz / length;
+			const double nz = dx / length;
+			const auto line = crate::bresenham::bresenham_line(a.x, 0, a.z, b.x, 0, b.z);
+			for (std::size_t p = 2; p < line.size(); p += 4) {
+				const auto [cx, unused_y, cz] = line[p];
+				(void)unused_y;
+				if (both_sides && wall_footprints.contains(cx, cz))
+					continue;
+				++samples;
+				const auto wall_on_side = [&](double side) {
+					for (int d = min_distance; d <= max_distance; ++d) {
+						const int wx = static_cast<int>(std::lround(cx + nx * d * side));
+						const int wz = static_cast<int>(std::lround(cz + nz * d * side));
+						if (wall_footprints.contains(wx, wz))
+							return true;
+					}
+					return false;
+				};
+				const bool hit = both_sides ? wall_on_side(-1.0) && wall_on_side(1.0)
+											: wall_on_side(-1.0) || wall_on_side(1.0);
+				lined += hit;
+			}
+		}
+		return samples > 0 && static_cast<double>(lined) >= samples * share;
+	};
+	const auto built_up_share = [&](const ProcessedWay &way) {
+		std::uint32_t samples = 0;
+		std::uint32_t built_up = 0;
+		for (std::size_t i = 1; i < way.nodes.size(); ++i) {
+			const auto &a = way.nodes[i - 1];
+			const auto &b = way.nodes[i];
+			const auto line = crate::bresenham::bresenham_line(a.x, 0, a.z, b.x, 0, b.z);
+			for (std::size_t p = 2; p < line.size(); p += 4) {
+				const auto [x, unused_y, z] = line[p];
+				(void)unused_y;
+				++samples;
+				built_up += editor.cover_class(x, z) == land_cover::LC_BUILT_UP;
+			}
+		}
+		return static_cast<std::uint64_t>(built_up) * 2 >=
+			   std::max<std::uint32_t>(samples, 1);
+	};
+	std::vector<const ProcessedWay *> maybe_sunk;
+	std::unordered_set<std::uint64_t> lowered_way_ids;
+	for (const auto &element : elements) {
+		if (!element.is_way())
+			continue;
+		const auto &way = element.as_way();
+		if (bridge_structures && bridge_structures->lookup_ramp(way.id))
+			continue;
+		const auto type = way.tags.get("highway");
+		if (!std::any_of(sinkable.begin(), sinkable.end(),
+					[&](std::string_view candidate) { return candidate == type; }) ||
+				way.nodes.size() < 2 || way.tags.get("area") == "yes")
+			continue;
+		const auto layer = way.tags.get("layer");
+		const auto tunnel = way.tags.get("tunnel");
+		const auto off_grade = [&](std::string_view key) {
+			const auto owned_key = std::string(key);
+			return way.tags.contains(owned_key) && way.tags.get(owned_key) != "no";
+		};
+		const auto layer_start = layer.find_first_not_of(" \t\r\n");
+		const auto layer_end = layer.find_last_not_of(" \t\r\n");
+		const auto trimmed_layer =
+				layer_start == std::string::npos
+						? std::string{}
+						: layer.substr(layer_start, layer_end - layer_start + 1);
+		if (off_grade("bridge") || off_grade("ford") || off_grade("indoor") ||
+				(way.tags.contains("tunnel") && tunnel != "no" &&
+						tunnel != "building_passage") ||
+				(way.tags.contains("layer") && trimmed_layer != "0"))
+			continue;
+		bool tagged = false;
+		bool explicit_sidewalk = false;
+		bool separate_sidewalk = false;
+		for (const auto key : sidewalk_keys) {
+			const auto owned_key = std::string(key);
+			if (!way.tags.contains(owned_key))
+				continue;
+			const auto value = way.tags.get(owned_key);
+			tagged = true;
+			if (value == "both" || value == "left" || value == "right" || value == "yes")
+				explicit_sidewalk = true;
+			if (value == "separate")
+				separate_sidewalk = true;
+		}
+		const int half = highway_block_range(type, way.tags, scale);
+		const int kerb = road_width::road_halves(type, way.tags, scale).kerb;
+		if (!tram_beds.is_empty() && tram_runs_along(way, kerb, kerb + 6))
+			continue;
+		const int wall_reach = static_cast<int>(std::max(4.0, std::round(20.0 * scale)));
+		const bool lined =
+				wall_share(way, 3, wall_reach, separate_sidewalk ? 0.25 : 0.5, false);
+		const bool hemmed = wall_share(way, 1, half + 2, 0.5, true);
+		const bool under_building =
+				tunnel == "building_passage" ||
+				(way.tags.contains("covered") && way.tags.get("covered") != "no");
+		const bool should_sink = explicit_sidewalk ||
+								 (separate_sidewalk && (built_up_share(way) || lined)) ||
+								 (!tagged && (under_building || !hemmed) && lined);
+		if (!should_sink && !tagged && !under_building && hemmed)
+			continue;
+		if (!should_sink) {
+			maybe_sunk.push_back(&way);
+			continue;
+		}
+		lowered_way_ids.insert(way.id);
+		const bool passage = tunnel == "building_passage";
+		for (std::size_t i = 1; i < way.nodes.size(); ++i) {
+			const auto &a = way.nodes[i - 1];
+			const auto &b = way.nodes[i];
+			for (const auto &[x, unused_y, z] :
+					crate::bresenham::bresenham_line(a.x, 0, a.z, b.x, 0, b.z)) {
+				(void)unused_y;
+				for (int ox = -half; ox <= half; ++ox) {
+					for (int oz = -half; oz <= half; ++oz) {
+						if (ox * ox + oz * oz > half * half + half)
+							continue;
+						const int px = x + ox;
+						const int pz = z + oz;
+						if (xzbbox.contains(px, pz) &&
+								(passage || !wall_footprints.contains(px, pz)))
+							sunk.set(px, pz);
+					}
+				}
+			}
+		}
+	}
+	// Carry the sunk grade over parallel carriageways, as for the other half of a
+	// divided road. Two passes allow a three-carriageway boulevard to settle together.
+	const auto sample_way = [](const ProcessedWay &way, auto &&sink) {
+		for (std::size_t i = 1; i < way.nodes.size(); ++i) {
+			const auto &a = way.nodes[i - 1];
+			const auto &b = way.nodes[i];
+			const double dx = static_cast<double>(b.x) - a.x;
+			const double dz = static_cast<double>(b.z) - a.z;
+			const double length = std::hypot(dx, dz);
+			if (length < 1.0)
+				continue;
+			const double ux = dx / length, uz = dz / length;
+			for (double t = 2.0; t < length; t += 2.0)
+				sink(a.x + ux * t, a.z + uz * t, ux, uz);
+		}
+	};
+	const auto stamp_lowered = [&](const ProcessedWay &way) {
+		const int half = highway_block_range(way.tags.get("highway"), way.tags, scale);
+		const bool passage = way.tags.get("tunnel") == "building_passage";
+		for (std::size_t i = 1; i < way.nodes.size(); ++i) {
+			const auto &a = way.nodes[i - 1];
+			const auto &b = way.nodes[i];
+			for (const auto &[x, unused_y, z] :
+					crate::bresenham::bresenham_line(a.x, 0, a.z, b.x, 0, b.z)) {
+				(void)unused_y;
+				for (int ox = -half; ox <= half; ++ox) {
+					for (int oz = -half; oz <= half; ++oz) {
+						if (ox * ox + oz * oz > half * half + half)
+							continue;
+						const int px = x + ox, pz = z + oz;
+						if (xzbbox.contains(px, pz) &&
+								(passage || !wall_footprints.contains(px, pz)))
+							sunk.set(px, pz);
+					}
+				}
+			}
+		}
+	};
+	const double alongside_reach = std::max(10.0 * scale, 3.0);
+	const auto bucket_size = static_cast<std::int64_t>(std::ceil(alongside_reach));
+	const auto pack_bucket = [](std::int64_t x, std::int64_t z) {
+		return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(x)) << 32) |
+			   static_cast<std::uint32_t>(z);
+	};
+	const auto bucket = [bucket_size, pack_bucket](double x, double z) {
+		const auto euclidean_div = [bucket_size](double value) {
+			const auto truncated = static_cast<std::int64_t>(value);
+			return truncated >= 0 ? truncated / bucket_size
+								  : -((-truncated + bucket_size - 1) / bucket_size);
+		};
+		return pack_bucket(euclidean_div(x), euclidean_div(z));
+	};
+	for (int pass = 0; pass < 2 && !maybe_sunk.empty(); ++pass) {
+		std::unordered_set<std::uint64_t> near;
+		for (const auto *way : maybe_sunk) {
+			sample_way(*way, [&](double x, double z, double, double) {
+				const auto key = bucket(x, z);
+				const auto bx = static_cast<std::int32_t>(key >> 32);
+				const auto bz = static_cast<std::int32_t>(key);
+				for (int dx = -1; dx <= 1; ++dx)
+					for (int dz = -1; dz <= 1; ++dz)
+						near.insert(pack_bucket(static_cast<std::int64_t>(bx) + dx,
+								static_cast<std::int64_t>(bz) + dz));
+			});
+		}
+		std::unordered_map<std::uint64_t, std::vector<std::array<float, 4>>> grid;
+		for (const auto &element : elements) {
+			if (!element.is_way())
+				continue;
+			const auto &way = element.as_way();
+			if (!lowered_way_ids.contains(way.id))
+				continue;
+			sample_way(way, [&](double x, double z, double ux, double uz) {
+				const auto key = bucket(x, z);
+				if (near.contains(key))
+					grid[key].push_back({static_cast<float>(x), static_cast<float>(z),
+							static_cast<float>(ux), static_cast<float>(uz)});
+			});
+		}
+		std::vector<const ProcessedWay *> remain;
+		for (const auto *way : maybe_sunk) {
+			std::uint32_t samples = 0, hits = 0;
+			sample_way(*way, [&](double x, double z, double ux, double uz) {
+				++samples;
+				const auto key = bucket(x, z);
+				const auto bx = static_cast<std::int32_t>(key >> 32);
+				const auto bz = static_cast<std::int32_t>(key);
+				bool found = false;
+				for (int dx = -1; dx <= 1 && !found; ++dx) {
+					for (int dz = -1; dz <= 1 && !found; ++dz) {
+						const auto it =
+								grid.find(pack_bucket(static_cast<std::int64_t>(bx) + dx,
+										static_cast<std::int64_t>(bz) + dz));
+						if (it == grid.end())
+							continue;
+						for (const auto &point : it->second) {
+							if (std::hypot(static_cast<double>(point[0]) - x,
+										static_cast<double>(point[1]) - z) <=
+											alongside_reach &&
+									std::abs(ux * point[2] + uz * point[3]) >= 0.9) {
+								found = true;
+								break;
+							}
+						}
+					}
+				}
+				hits += found;
+			});
+			if (samples >= 1 && hits >= 3 && hits * 2 >= samples) {
+				lowered_way_ids.insert(way->id);
+				stamp_lowered(*way);
+			} else {
+				remain.push_back(way);
+			}
+		}
+		maybe_sunk = std::move(remain);
+	}
+	// Untagged links between two lowered streets belong to the same lowered junction.
+	const auto node_key = [](int x, int z) {
+		return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(x)) << 32) |
+			   static_cast<std::uint32_t>(z);
+	};
+	std::unordered_set<std::uint64_t> sunk_nodes;
+	for (const auto &element : elements) {
+		if (!element.is_way())
+			continue;
+		const auto &way = element.as_way();
+		if (!lowered_way_ids.contains(way.id))
+			continue;
+		for (const auto &node : way.nodes)
+			if (sunk.contains(node.x, node.z))
+				sunk_nodes.insert(node_key(node.x, node.z));
+	}
+	for (const auto *way : maybe_sunk) {
+		const bool has_sidewalk_tag = std::any_of(
+				sidewalk_keys.begin(), sidewalk_keys.end(), [&](std::string_view key) {
+					return way->tags.contains(std::string(key));
+				});
+		if (!has_sidewalk_tag && !way->nodes.empty() &&
+				sunk_nodes.contains(
+						node_key(way->nodes.front().x, way->nodes.front().z)) &&
+				sunk_nodes.contains(node_key(way->nodes.back().x, way->nodes.back().z))) {
+			lowered_way_ids.insert(way->id);
+			stamp_lowered(*way);
+		}
+	}
+	// At-grade rail crossings keep the road at its original level. Ignore long
+	// parallel runs: those are tram streets and sink together with the roadway.
+	const auto crossing_run =
+			static_cast<std::size_t>(std::max(6.0, std::round(30.0 * scale)));
+	for (const auto &element : elements) {
+		if (!element.is_way())
+			continue;
+		const auto &way = element.as_way();
+		const auto railway = way.tags.get("railway");
+		if (railway != "rail" && railway != "light_rail" && railway != "narrow_gauge" &&
+				railway != "preserved" && railway != "subway")
+			continue;
+		const auto bridge = way.tags.get("bridge");
+		const auto tunnel = way.tags.get("tunnel");
+		if ((way.tags.contains("bridge") && bridge != "no") ||
+				(way.tags.contains("tunnel") && tunnel != "no"))
+			continue;
+		std::vector<std::pair<int, int>> rail_cells;
+		for (std::size_t i = 1; i < way.nodes.size(); ++i) {
+			const auto &a = way.nodes[i - 1];
+			const auto &b = way.nodes[i];
+			for (const auto &[x, unused_y, z] :
+					crate::bresenham::bresenham_line(a.x, 0, a.z, b.x, 0, b.z)) {
+				(void)unused_y;
+				if (rail_cells.empty() || rail_cells.back() != std::pair{x, z})
+					rail_cells.emplace_back(x, z);
+			}
+		}
+		std::size_t i = 0;
+		while (i < rail_cells.size()) {
+			while (i < rail_cells.size() &&
+					!sunk.contains(rail_cells[i].first, rail_cells[i].second))
+				++i;
+			const auto start = i;
+			while (i < rail_cells.size() &&
+					sunk.contains(rail_cells[i].first, rail_cells[i].second))
+				++i;
+			if (i - start > crossing_run)
+				continue;
+			for (std::size_t p = start; p < i; ++p)
+				for (int dx = -2; dx <= 2; ++dx)
+					for (int dz = -2; dz <= 2; ++dz)
+						sunk.clear(rail_cells[p].first + dx, rail_cells[p].second + dz);
+		}
+	}
+	return sunk;
+}
+
+crate::CoordinateBitmap collect_square_cells(
+		const std::vector<crate::osm_parser::ProcessedElement> &elements,
+		const crate::CoordinateBitmap &sunk_streets, const ::XZBBox &xzbbox, double scale)
+{
+	crate::CoordinateBitmap cells(xzbbox);
+	const auto fill_ring = [&](const std::vector<ProcessedNode> &nodes,
+								   crate::CoordinateBitmap &target, bool clear) {
+		std::vector<std::pair<int, int>> ring;
+		ring.reserve(nodes.size());
+		for (const auto &node : nodes)
+			ring.emplace_back(node.x, node.z);
+		if (ring.size() < 4 || ring.front() != ring.back())
+			return;
+		for (const auto &[x, z] : floodfill::flood_fill_area(ring, nullptr)) {
+			if (clear)
+				target.clear(x, z);
+			else
+				target.set(x, z);
+		}
+	};
+	for (const auto &element : elements) {
+		if (element.is_relation()) {
+			const auto &relation = element.as_relation();
+			if (relation.tags.get("type") != "multipolygon" ||
+					relation.tags.get("highway") != "pedestrian")
+				continue;
+			std::vector<std::vector<ProcessedNode>> outer, inner;
+			for (const auto &member : relation.members) {
+				if (!member.way)
+					continue;
+				if (member.role == ProcessedMemberRole::Outer)
+					outer.push_back(member.way->nodes);
+				else if (member.role == ProcessedMemberRole::Inner)
+					inner.push_back(member.way->nodes);
+			}
+			merge_way_segments(outer);
+			merge_way_segments(inner);
+			CoordinateBitmap area(xzbbox);
+			for (const auto &ring : outer)
+				fill_ring(ring, area, false);
+			for (const auto &ring : inner)
+				fill_ring(ring, area, true);
+			cells.union_with(area);
+			continue;
+		}
+		if (!element.is_way())
+			continue;
+		const auto &way = element.as_way();
+		if (way.tags.get("highway") != "pedestrian")
+			continue;
+		if (way.tags.get("area") == "yes") {
+			fill_ring(way.nodes, cells, false);
+			continue;
+		}
+		const int half = std::max(1, highway_block_range("pedestrian", way.tags, scale));
+		std::vector<std::pair<int, int>> meets;
+		for (const auto &node : way.nodes) {
+			bool near_sunk = false;
+			for (int dx = -2; dx <= 2 && !near_sunk; ++dx)
+				for (int dz = -2; dz <= 2; ++dz)
+					if (sunk_streets.contains(node.x + dx, node.z + dz)) {
+						near_sunk = true;
+						break;
+					}
+			if (near_sunk)
+				meets.emplace_back(node.x, node.z);
+		}
+		if (meets.empty())
+			continue;
+		const auto near_meeting = [&](int x, int z) {
+			return std::any_of(meets.begin(), meets.end(), [&](const auto &point) {
+				const std::int64_t dx = static_cast<std::int64_t>(x) - point.first;
+				const std::int64_t dz = static_cast<std::int64_t>(z) - point.second;
+				return dx * dx + dz * dz <= 16 * 16;
+			});
+		};
+		for (std::size_t i = 1; i < way.nodes.size(); ++i) {
+			const auto &a = way.nodes[i - 1];
+			const auto &b = way.nodes[i];
+			const int steps = std::max({std::abs(b.x - a.x), std::abs(b.z - a.z), 1});
+			for (int step = 0; step <= steps; ++step) {
+				const double t = static_cast<double>(step) / steps;
+				const int x = static_cast<int>(std::lround(a.x + (b.x - a.x) * t));
+				const int z = static_cast<int>(std::lround(a.z + (b.z - a.z) * t));
+				if (!near_meeting(x, z))
+					continue;
+				for (int dx = -half; dx <= half; ++dx)
+					for (int dz = -half; dz <= half; ++dz)
+						if (dx * dx + dz * dz <= half * half)
+							cells.set(x + dx, z + dz);
+			}
+		}
+	}
+	return cells;
+}
+
+std::pair<crate::CoordinateBitmap, crate::CoordinateBitmap>
+collect_sunk_street_adjacent_masks(
+		const std::vector<crate::osm_parser::ProcessedElement> &elements,
+		const crate::world_editor::WorldEditor &editor,
+		const crate::CoordinateBitmap &wall_footprints,
+		const crate::CoordinateBitmap &mapped_paths,
+		crate::CoordinateBitmap &sunk_streets, const crate::CoordinateBitmap &carriageway,
+		const ::XZBBox &xzbbox, double scale, WaterDetail water_detail)
+{
+	crate::CoordinateBitmap walks(xzbbox), drives(xzbbox);
+	if (sunk_streets.is_empty())
+		return {std::move(walks), std::move(drives)};
+	std::optional<crate::CoordinateBitmap> fallback_walkways;
+	const crate::CoordinateBitmap *walkway_stamps = &mapped_paths;
+	if (walkway_stamps->is_empty()) {
+		std::vector<ProcessedElement> walk_elements;
+		for (const auto &element : elements) {
+			if (!element.is_way())
+				continue;
+			const auto &way = element.as_way();
+			const auto type = surface_highway_type(way);
+			if (type && !is_carriageway(*type))
+				walk_elements.push_back(element);
+		}
+		if (!walk_elements.empty()) {
+			fallback_walkways.emplace(collect_road_surface_coords(walk_elements, editor,
+					xzbbox, scale, water_detail, &wall_footprints));
+			walkway_stamps = &*fallback_walkways;
+		}
+	}
+	const crate::CoordinateBitmap original_sunk = sunk_streets;
+	const auto beside_sunk = [&](int x, int z) {
+		return original_sunk.contains(x - 1, z) || original_sunk.contains(x + 1, z) ||
+			   original_sunk.contains(x, z - 1) || original_sunk.contains(x, z + 1);
+	};
+	for (int x = xzbbox.min_x(); x <= xzbbox.max_x(); ++x) {
+		for (int z = xzbbox.min_z(); z <= xzbbox.max_z(); ++z) {
+			if (!walkway_stamps->contains(x, z))
+				continue;
+			if (original_sunk.contains(x, z) && !carriageway.contains(x, z)) {
+				sunk_streets.clear(x, z);
+				walks.set(x, z);
+			} else if (beside_sunk(x, z)) {
+				walks.set(x, z);
+			}
+		}
+	}
+	for (const auto &element : elements) {
+		if (!element.is_way())
+			continue;
+		const auto &way = element.as_way();
+		const auto type = surface_highway_type(way);
+		if (!type || way.tags.get("highway") != "service" ||
+				!tunnel_renders_at_surface(way, nullptr, scale) || way.nodes.size() < 2)
+			continue;
+		const int half = std::max(1, highway_block_range(*type, way.tags, scale));
+		for (std::size_t i = 1; i < way.nodes.size(); ++i) {
+			const auto &a = way.nodes[i - 1];
+			const auto &b = way.nodes[i];
+			for (const auto &[cx, unused_y, cz] :
+					crate::bresenham::bresenham_line(a.x, 0, a.z, b.x, 0, b.z)) {
+				(void)unused_y;
+				for (int dx = -half; dx <= half; ++dx) {
+					for (int dz = -half; dz <= half; ++dz) {
+						if (dx * dx + dz * dz > half * half + half)
+							continue;
+						const int x = cx + dx;
+						const int z = cz + dz;
+						if (!xzbbox.contains(x, z) || sunk_streets.contains(x, z))
+							continue;
+						bool touches = false;
+						for (int ox = -1; ox <= 1 && !touches; ++ox)
+							for (int oz = -1; oz <= 1; ++oz)
+								if (original_sunk.contains(x + ox, z + oz)) {
+									touches = true;
+									break;
+								}
+						if (touches)
+							drives.set(x, z);
+					}
+				}
+			}
+		}
+	}
+	return {std::move(walks), std::move(drives)};
 }
 
 crate::CoordinateBitmap collect_mapped_path_coords(
@@ -3071,8 +4094,8 @@ crate::CoordinateBitmap collect_mapped_path_coords(
 					return false;
 				const auto &way = element.as_way();
 				const auto type = surface_highway_type(way);
-				return type && road_width::wall_half(*type, way.tags, scale) <
-									   highway_block_range(*type, way.tags, scale);
+				return type && (wall_core(way, *type, scale).has_value() ||
+									   is_mapped_path_way(way, *type));
 			});
 	if (!roads_widen)
 		return CoordinateBitmap::new_empty();
@@ -3084,7 +4107,7 @@ crate::CoordinateBitmap collect_mapped_path_coords(
 			continue;
 		const auto &way = element.as_way();
 		const auto type = surface_highway_type(way);
-		if (type && !is_carriageway(*type))
+		if (type && is_mapped_path_way(way, *type))
 			path_elements.push_back(element);
 	}
 	return path_elements.empty() ? CoordinateBitmap::new_empty()

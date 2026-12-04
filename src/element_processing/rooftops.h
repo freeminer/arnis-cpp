@@ -61,6 +61,7 @@ struct RoofDeck
 struct RooftopBrief
 {
 	building_style::BuildingRegion region{building_style::BuildingRegion::Other};
+	building_style::MaterialRegion materials{building_style::MaterialRegion::Other};
 	BuildingCategory category{BuildingCategory::Default};
 	ArchEra era{ArchEra::Unknown};
 	int height{};

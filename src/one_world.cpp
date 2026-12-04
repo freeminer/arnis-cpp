@@ -382,11 +382,12 @@ std::optional<Session> prepare(const std::filesystem::path &world_dir,
 	if (args.shapes)
 		return fail(
 				"--polygon makes a world of its own; --one-world generates rectangles.");
-	if (args.bedrock || args.luanti)
+	if (!args.java())
 		return fail("One World is available for Java Edition worlds only.");
 	if (!is_earth(args.body))
 		return fail("One World is available for Earth only.");
-	if (std::abs(args.rotation) > std::numeric_limits<double>::epsilon())
+	if (std::abs(args.rotation) > std::numeric_limits<double>::epsilon() ||
+			args.align_to_streets)
 		return fail(
 				"One World keeps the world aligned to real-world coordinates, so rotation must be 0.");
 	if (requested.min().lat() < -85.0 || requested.max().lat() > 85.0)

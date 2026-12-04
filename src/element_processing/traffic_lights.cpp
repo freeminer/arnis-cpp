@@ -186,6 +186,31 @@ std::optional<std::tuple<int, int, int>> kerb_cell(double ox, double oz, double 
 	return std::tuple{x, z, offset};
 }
 
+bool valid_post(const SignalIndex::Ground &ground, int x, int z)
+{
+	return (!ground.stands || ground.stands(x, z)) &&
+		   (!ground.lane || !ground.lane(x, z));
+}
+
+std::optional<std::tuple<int, int, int>> kerb_cell(double ox, double oz, double sx,
+		double sz, int half, const RoadMaskBitmap &road_mask, const RoadMaskBitmap &paths,
+		const SignalIndex::Ground &ground)
+{
+	const auto found = kerb_cell(ox, oz, sx, sz, half, road_mask, paths);
+	if (!found)
+		return std::nullopt;
+	const auto [x, z, offset] = *found;
+	if (valid_post(ground, x, z))
+		return found;
+	if (offset <= 1)
+		return std::nullopt;
+	const int inner_x = static_cast<int>(std::floor(ox + sx * (offset - 1)));
+	const int inner_z = static_cast<int>(std::floor(oz + sz * (offset - 1)));
+	if (valid_post(ground, inner_x, inner_z))
+		return std::tuple{inner_x, inner_z, offset - 1};
+	return std::nullopt;
+}
+
 std::uint64_t packed_coord(int x, int z)
 {
 	return (std::uint64_t(static_cast<std::uint32_t>(x)) << 32) |
@@ -281,21 +306,23 @@ Walkways collect_walkways(const std::vector<ProcessedElement> &elements,
 
 std::optional<std::tuple<int, int, int>> planned_kerb_cell(double ox, double oz,
 		double sx, double sz, int half, const RoadMaskBitmap &road_mask,
-		const RoadMaskBitmap &paths, const Walkways &walkways)
+		const RoadMaskBitmap &paths, const Walkways &walkways,
+		const SignalIndex::Ground &ground)
 {
 	const double along_x = -sz, along_z = sx;
 	for (const double offset : {0.0, 1.0, -1.0, 2.0, -2.0, 3.0, -3.0}) {
 		auto kerb = kerb_cell(ox + along_x * offset, oz + along_z * offset, sx, sz, half,
-				road_mask, paths);
+				road_mask, paths, ground);
 		if (kerb && paths.contains(std::get<0>(*kerb), std::get<1>(*kerb)) &&
 				walkways.clear(std::get<0>(*kerb), std::get<1>(*kerb)))
 			return kerb;
 	}
-	return kerb_cell(ox, oz, sx, sz, half, road_mask, RoadMaskBitmap::new_empty());
+	return kerb_cell(
+			ox, oz, sx, sz, half, road_mask, RoadMaskBitmap::new_empty(), ground);
 }
 
-std::optional<std::tuple<int, int, int>> island_cell(
-		double ox, double oz, const RoadMaskBitmap &road_mask)
+std::optional<std::tuple<int, int, int>> island_cell(double ox, double oz,
+		const RoadMaskBitmap &road_mask, const SignalIndex::Ground &ground)
 {
 	const int x0 = static_cast<int>(std::floor(ox));
 	const int z0 = static_cast<int>(std::floor(oz));
@@ -304,7 +331,8 @@ std::optional<std::tuple<int, int, int>> island_cell(
 		for (int dx = -radius; dx <= radius; ++dx)
 			for (int dz = -radius; dz <= radius; ++dz) {
 				if (std::max(std::abs(dx), std::abs(dz)) != radius ||
-						road_mask.contains(x0 + dx, z0 + dz))
+						road_mask.contains(x0 + dx, z0 + dz) ||
+						(ground.stands && !ground.stands(x0 + dx, z0 + dz)))
 					continue;
 				const auto candidate = std::pair{dx, dz};
 				if (!best || std::tuple{dx * dx + dz * dz, dx, dz} <
@@ -627,6 +655,15 @@ std::shared_ptr<const SignalIndex> SignalIndex::build(
 		const std::vector<ProcessedElement> &elements, double scale, bool drives_on_left,
 		const RoadMaskBitmap &road_mask, const RoadMaskBitmap &mapped_paths, bool cycling)
 {
+	return build(
+			elements, scale, drives_on_left, road_mask, mapped_paths, Ground{}, cycling);
+}
+
+std::shared_ptr<const SignalIndex> SignalIndex::build(
+		const std::vector<ProcessedElement> &elements, double scale, bool drives_on_left,
+		const RoadMaskBitmap &road_mask, const RoadMaskBitmap &mapped_paths,
+		Ground ground, bool cycling)
+{
 	std::vector<const ProcessedWay *> ways;
 	for (const auto &element : elements)
 		if (element.is_way()) {
@@ -740,12 +777,12 @@ std::shared_ptr<const SignalIndex> SignalIndex::build(
 			const double ox = node.x + .5 + arm.dx * back;
 			const double oz = node.z + .5 + arm.dz * back;
 			auto kerb = planned_kerb_cell(ox, oz, side.first, side.second, arm.half,
-					road_mask, mapped_paths, walkways);
+					road_mask, mapped_paths, walkways, ground);
 			if (!kerb)
 				kerb = planned_kerb_cell(ox, oz, -side.first, -side.second, arm.half,
-						road_mask, mapped_paths, walkways);
+						road_mask, mapped_paths, walkways, ground);
 			if (!kerb)
-				kerb = island_cell(ox, oz, road_mask);
+				kerb = island_cell(ox, oz, road_mask, ground);
 			if (!kerb)
 				continue;
 			const auto [px, pz, offset] = *kerb;
@@ -800,14 +837,14 @@ std::shared_ptr<const SignalIndex> SignalIndex::build(
 						const double from_x = node.x + .5 + road.dx * along;
 						const double from_z = node.z + .5 + road.dz * along;
 						kerb = planned_kerb_cell(from_x, from_z, sx, sz, road.half,
-								road_mask, mapped_paths, walkways);
+								road_mask, mapped_paths, walkways, ground);
 						if (kerb)
 							break;
 					}
 					if (!kerb) {
 						const double ahead_x = node.x + .5 + sx * road.half;
 						const double ahead_z = node.z + .5 + sz * road.half;
-						kerb = island_cell(ahead_x, ahead_z, road_mask);
+						kerb = island_cell(ahead_x, ahead_z, road_mask, ground);
 					}
 					if (!kerb)
 						continue;
@@ -901,6 +938,27 @@ bool SignalIndex::place_node(world_editor::WorldEditor &editor, const ProcessedN
 			}
 		}
 	return handled_.contains(node.id);
+}
+
+bool SignalIndex::shows(std::pair<double, double> at, std::pair<double, double> facing,
+		double scale) const
+{
+	constexpr double head_reach_m = 20.0;
+	const double reach = std::max(head_reach_m * scale, 12.0);
+	for (const auto &pole : poles_) {
+		const double dx = pole.x + 0.5 - at.first;
+		const double dz = pole.z + 0.5 - at.second;
+		if (std::hypot(dx, dz) > reach)
+			continue;
+		const auto faces_traffic = [&](const Head &head) {
+			return head.kind == Kind::Car &&
+				   head.facing_x * facing.first + head.facing_z * facing.second > 0.7;
+		};
+		if (std::any_of(pole.heads.begin(), pole.heads.end(), faces_traffic) ||
+				(pole.has_mast && faces_traffic(pole.mast_head)))
+			return true;
+	}
+	return false;
 }
 
 } // namespace arnis::highways

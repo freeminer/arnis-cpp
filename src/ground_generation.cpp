@@ -6,6 +6,7 @@
 #include "element_processing/bush.h"
 #include "element_processing/swimming_pools.h"
 #include "element_processing/field_texture.h"
+#include "element_processing/surfaces.h"
 #include "land_cover/land_cover.h"
 #include "trees/schematic.h"
 #include "climate.h"
@@ -33,6 +34,7 @@
 #include <cstdint>
 #include <optional>
 #include <limits>
+#include <string_view>
 #include <utility>
 #include <vector>
 #include <iostream>
@@ -389,7 +391,8 @@ int ground_level_at(WorldEditor &editor, const ChunkGroundCache *cache,
 {
 	if (cache)
 		return cache->get(editor, x, z);
-	return terrain_enabled ? editor.get_ground_level(x, z) : fallback_y;
+	return terrain_enabled ? editor.get_ground_level(x, z)
+						   : fallback_y - static_cast<int>(editor.on_sunk_street(x, z));
 }
 
 constexpr std::uint32_t SALT_FOREST_FLOOR = 0xF0E57F10u;
@@ -484,6 +487,492 @@ bool is_protected_surface(WorldEditor &editor, int x, int y, int z)
 	return editor.check_for_block_absolute(x, y, z, protected_surfaces());
 }
 
+bool street_side(const WorldEditor &editor, int x, int z)
+{
+	static constexpr std::array<int, 4> lane_reach{{1, 3, 5, 6}};
+	static constexpr std::array<int, 9> wall_reach{{1, 2, 4, 6, 8, 10, 12, 14, 16}};
+	const auto near = [&](const auto &hit, const auto &reach) {
+		for (const int distance : reach)
+			if (hit(x + distance, z) || hit(x - distance, z) || hit(x, z + distance) ||
+					hit(x, z - distance))
+				return true;
+		return false;
+	};
+	return near([&](int a, int b) { return editor.on_carriageway(a, b); }, lane_reach) &&
+		   near([&](int a, int b) { return editor.on_wall_footprint(a, b); }, wall_reach);
+}
+
+bool is_road_top(Block block)
+{
+	return block == GRAY_CONCRETE_POWDER || block == CYAN_TERRACOTTA ||
+		   block == WHITE_CONCRETE || block == YELLOW_CONCRETE;
+}
+
+bool is_street_surface(WorldEditor &editor, int x, int y, int z)
+{
+	if (editor.on_sunk_street(x, z) || editor.was_road_top(x, y, z))
+		return true;
+	if (const auto block = editor.get_block_absolute(x, y, z))
+		return *block == GRAY_CONCRETE_POWDER || *block == CYAN_TERRACOTTA ||
+			   *block == WHITE_CONCRETE || *block == YELLOW_CONCRETE;
+	return false;
+}
+
+bool straight_kerb(WorldEditor &editor, int x, int y, int z)
+{
+	const auto asphalt = [&](int px, int pz) {
+		return is_street_surface(editor, px, y, pz);
+	};
+	const auto kerb = [&](int px, int pz, int dx, int dz) {
+		return !asphalt(px, pz) && asphalt(px + dx, pz + dz);
+	};
+	const auto run = [&](int px, int pz, int dx, int dz, int ax, int az) {
+		int count = 0;
+		for (int step = 1; step <= 4 && kerb(px + step * ax, pz + step * az, dx, dz);
+				++step)
+			++count;
+		return count;
+	};
+	static constexpr std::array<std::pair<int, int>, 4> directions{
+			{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}};
+	for (const auto &[dx, dz] : directions) {
+		if (!asphalt(x + dx, z + dz))
+			continue;
+		const int ax = std::abs(dz), az = std::abs(dx);
+		const int forward = run(x, z, dx, dz, ax, az);
+		const int backward = run(x, z, dx, dz, -ax, -az);
+		if (forward + backward + 1 >= 5)
+			return true;
+		if (forward + backward + 1 < 3)
+			continue;
+		for (const auto &[sign, length] :
+				std::array<std::pair<int, int>, 2>{{{1, forward}, {-1, backward}}}) {
+			const int ex = x + sign * length * ax;
+			const int ez = z + sign * length * az;
+			if (asphalt(ex + sign * ax, ez + sign * az) &&
+					run(ex, ez, sign * ax, sign * az, -dx, -dz) >= 2)
+				return true;
+		}
+	}
+	return false;
+}
+
+bool kerb_slab(WorldEditor &editor, int x, int y, int z)
+{
+	const auto asphalt = [&](int px, int pz) {
+		return is_street_surface(editor, px, y, pz);
+	};
+	const auto kerb = [&](int px, int pz) {
+		if (asphalt(px, pz))
+			return false;
+		return asphalt(px + 1, pz) || asphalt(px - 1, pz) || asphalt(px, pz + 1) ||
+			   asphalt(px, pz - 1);
+	};
+	if (!kerb(x, z))
+		return false;
+	if (straight_kerb(editor, x, y, z))
+		return true;
+	std::vector<std::pair<int, int>> seen{{x, z}}, ring{{x, z}};
+	for (int depth = 0; depth < 3; ++depth) {
+		std::vector<std::pair<int, int>> next;
+		for (const auto &[px, pz] : ring) {
+			for (int dx = -1; dx <= 1; ++dx)
+				for (int dz = -1; dz <= 1; ++dz) {
+					const std::pair<int, int> cell{px + dx, pz + dz};
+					if (std::find(seen.begin(), seen.end(), cell) != seen.end() ||
+							!kerb(cell.first, cell.second))
+						continue;
+					if (straight_kerb(editor, cell.first, y, cell.second))
+						return true;
+					seen.push_back(cell);
+					next.push_back(cell);
+				}
+		}
+		ring = std::move(next);
+	}
+	return false;
+}
+
+bool near_sunk_street(const WorldEditor &editor, int x, int z)
+{
+	for (int dx = -2; dx <= 2; ++dx)
+		for (int dz = -2; dz <= 2; ++dz)
+			if (std::abs(dx) + std::abs(dz) <= 2 && editor.on_sunk_street(x + dx, z + dz))
+				return true;
+	return false;
+}
+
+std::optional<Block> curb_ramp(Block surface)
+{
+	if (surface == GRAY_CONCRETE_POWDER || surface == CYAN_TERRACOTTA ||
+			surface == WHITE_CONCRETE || surface == YELLOW_CONCRETE)
+		return POLISHED_DEEPSLATE_SLAB;
+	if (surface == GRAY_CONCRETE || surface == BLACK_CONCRETE)
+		return STONE_BLOCK_SLAB;
+	return std::nullopt;
+}
+
+bool block_name_contains(WorldEditor &editor, Block block, std::string_view needle)
+{
+	const auto name = editor.block_name(block);
+	return name && name->find(needle) != std::string::npos;
+}
+
+bool is_ground_cover(WorldEditor &editor, Block block)
+{
+	const auto name = editor.block_name(block);
+	if (!name)
+		return false;
+	static constexpr std::array<std::string_view, 11> names{{"short_grass", "tall_grass",
+			"fern", "large_fern", "dandelion", "poppy", "allium", "cornflower",
+			"oxeye_daisy", "azure_bluet", "lily_of_the_valley"}};
+	const auto separator = name->find(':');
+	const std::string_view local_name =
+			separator == std::string::npos
+					? std::string_view(*name)
+					: std::string_view(*name).substr(separator + 1);
+	return std::find(names.begin(), names.end(), local_name) != names.end() ||
+		   local_name.ends_with("_tulip");
+}
+
+bool is_column_post(WorldEditor &editor, Block block)
+{
+	if (block == IRON_BARS)
+		return true;
+	const auto name = editor.block_name(block);
+	if (!name)
+		return false;
+	static constexpr std::array<std::string_view, 5> endings{
+			{"_wall", "_fence", "_log", "_wood", "_stem"}};
+	return std::any_of(endings.begin(), endings.end(),
+			[&](std::string_view ending) { return name->ends_with(ending); });
+}
+
+bool block_holds_data(WorldEditor &editor, Block block)
+{
+	const auto name = editor.block_name(block);
+	if (!name)
+		return false;
+	static constexpr std::array<std::string_view, 26> names{
+			{"sign", "banner", "chest", "barrel", "lectern", "bell", "skull", "head",
+					"shulker", "furnace", "smoker", "hopper", "dropper", "dispenser",
+					"spawner", "beehive", "bee_nest", "campfire", "pot", "jukebox", "bed",
+					"brewing", "frame", "shelf", "vault", "crafter"}};
+	return std::any_of(names.begin(), names.end(),
+			[&](std::string_view part) { return name->find(part) != std::string::npos; });
+}
+
+bool shift_ground_column(WorldEditor &editor, int x, int y, int z, int delta)
+{
+	if (delta == 0)
+		return true;
+	int top = y;
+	while (top < y + 8 && editor.check_for_block_absolute(x, top + 1, z))
+		++top;
+	std::vector<Block> stack;
+	for (int yy = y + 1; yy <= top; ++yy) {
+		const auto block = editor.get_block_absolute(x, yy, z);
+		if (!block || *block == AIR)
+			continue;
+		if (block_holds_data(editor, *block))
+			return false;
+		stack.push_back(*block);
+	}
+	const bool post = !stack.empty() && is_column_post(editor, stack.front()) &&
+					  (delta < 0 || static_cast<int>(stack.size()) >= 2 + delta);
+	if (!post && stack.size() > 5)
+		return false;
+	const auto copy = [&](int from, int to) {
+		const auto block = editor.get_block_with_properties_absolute(x, from, z);
+		if (block && block->block != AIR)
+			editor.set_block_with_properties_absolute(
+					*block, x, to, z, std::nullopt, std::vector<Block>{});
+		else
+			editor.clear_block_absolute(x, to, z);
+	};
+	if (delta < 0 && post) {
+		copy(y, y + delta);
+		for (int yy = y + delta + 1; yy <= y; ++yy)
+			copy(y + 1, yy);
+	} else if (delta < 0) {
+		for (int yy = y; yy <= top; ++yy)
+			copy(yy, yy + delta);
+		for (int yy = top + delta + 1; yy <= top; ++yy)
+			editor.clear_block_absolute(x, yy, z);
+	} else if (post) {
+		for (int yy = y + 1; yy <= y + delta; ++yy)
+			copy(y, yy);
+	} else {
+		for (int yy = top; yy >= y; --yy)
+			copy(yy, yy + delta);
+		for (int yy = y + 1; yy < y + delta; ++yy)
+			copy(y, yy);
+	}
+	return true;
+}
+
+int street_step(
+		WorldEditor &editor, int x, int y, int z, bool street_here, const Args &args)
+{
+	if (!args.lowered_streets || args.one_world_enabled() || editor.on_sunk_street(x, z))
+		return 0;
+	const auto walked = [&](int px, int pz) {
+		return (editor.walks_by_sunk_at(px, pz) && !editor.on_carriageway(px, pz)) ||
+			   editor.drives_by_sunk_at(px, pz);
+	};
+	const auto road_at = [&](int px, int pz) -> std::optional<int> {
+		if (!editor.surface_is_sealed(px, pz) || walked(px, pz))
+			return std::nullopt;
+		const auto road_y = editor.surface_override(px, pz);
+		if (!road_y)
+			return std::nullopt;
+		const auto surface = editor.get_block_absolute(px, *road_y, pz);
+		return surface && (is_road_top(*surface) || editor.was_road_top(px, *road_y, pz))
+					   ? road_y
+					   : std::nullopt;
+	};
+	const bool on_road = road_at(x, z).has_value();
+	const bool walked_here = walked(x, z);
+	const bool by_level_roads = street_here && !on_road;
+	static constexpr std::array<std::pair<int, int>, 4> offsets{
+			{{0, -1}, {0, 1}, {1, 0}, {-1, 0}}};
+	static constexpr std::array<StairFacing, 4> away{{StairFacing::South,
+			StairFacing::North, StairFacing::West, StairFacing::East}};
+	const auto street_at = [&](int dx, int dz) -> std::optional<std::pair<int, bool>> {
+		const int sx = x + dx, sz = z + dz;
+		if (editor.on_sunk_street(sx, sz))
+			return std::pair{editor.get_ground_level(sx, sz) + 1, true};
+		if (!by_level_roads)
+			return std::nullopt;
+		if (const auto road_y = road_at(sx, sz))
+			return std::pair{*road_y + 1, false};
+		return std::nullopt;
+	};
+	struct StreetSide
+	{
+		int index;
+		int level;
+		bool sunk;
+	};
+	std::vector<StreetSide> sides;
+	for (int i = 0; i < 4; ++i) {
+		const auto [dx, dz] = offsets[i];
+		if (const auto street = street_at(dx, dz))
+			sides.push_back({i, street->first, street->second});
+	}
+	const bool any_sunk = std::any_of(
+			sides.begin(), sides.end(), [](const StreetSide &side) { return side.sunk; });
+	if (any_sunk)
+		sides.erase(std::remove_if(sides.begin(), sides.end(),
+							[](const StreetSide &side) { return !side.sunk; }),
+				sides.end());
+	const auto above = editor.get_block_absolute(x, y + 1, z);
+	const bool bare = !above || *above == AIR || *above == SNOW_LAYER;
+	if (any_sunk && sides.size() >= 3 && bare && !on_road) {
+		const auto side = *std::min_element(
+				sides.begin(), sides.end(), [](const StreetSide &a, const StreetSide &b) {
+					return a.level < b.level;
+				});
+		const int road_y = side.level - 1;
+		const int delta = road_y - y;
+		if (std::abs(delta) > 2 || !shift_ground_column(editor, x, y, z, delta))
+			return 0;
+		const auto [dx, dz] = offsets[side.index];
+		if (const auto road = editor.get_block_absolute(x + dx, road_y, z + dz);
+				road && !editor.get_block_absolute(x, road_y + 1, z))
+			editor.set_block_absolute(
+					*road, x, road_y, z, std::nullopt, std::vector<Block>{});
+		return delta;
+	}
+	const int reach = street_here ? 2 : 1;
+	if (sides.empty()) {
+		static constexpr std::array<std::pair<int, int>, 4> corners{
+				{{1, 1}, {1, -1}, {-1, 1}, {-1, -1}}};
+		std::vector<std::tuple<int, int, int, bool>> diagonal_streets;
+		for (const auto &[dx, dz] : corners) {
+			if (const auto street = street_at(dx, dz))
+				diagonal_streets.emplace_back(dx, dz, street->first, street->second);
+		}
+		if (diagonal_streets.size() == 1) {
+			const auto [dx, dz, level, sunk] = diagonal_streets.front();
+			const int delta = level - y;
+			if ((!sunk && delta >= 0) || std::abs(delta) > reach ||
+					(on_road && delta != 0) ||
+					!shift_ground_column(editor, x, y, z, delta))
+				return 0;
+			const StairFacing facing = dz < 0 ? StairFacing::South : StairFacing::North;
+			const StairFacing front = dx > 0 ? StairFacing::West : StairFacing::East;
+			const auto ccw = [](StairFacing f) {
+				switch (f) {
+				case StairFacing::North:
+					return StairFacing::West;
+				case StairFacing::West:
+					return StairFacing::South;
+				case StairFacing::South:
+					return StairFacing::East;
+				case StairFacing::East:
+					return StairFacing::North;
+				}
+				return StairFacing::North;
+			};
+			const auto shape =
+					front == ccw(facing) ? StairShape::InnerLeft : StairShape::InnerRight;
+			const int top = level;
+			const auto above = editor.get_block_absolute(x, top + 1, z);
+			if (!above || *above == AIR || *above == SNOW_LAYER ||
+					is_ground_cover(editor, *above)) {
+				if (above && is_ground_cover(editor, *above))
+					editor.set_block_absolute(
+							AIR, x, top + 1, z, std::nullopt, std::vector<Block>{});
+				if (editor.check_for_block_absolute(x, top, z))
+					editor.set_block_with_properties_absolute(
+							create_stair_with_properties(STONE_STAIRS, facing, shape), x,
+							top, z, std::nullopt, std::vector<Block>{});
+			}
+			return delta;
+		}
+		if (!street_here || on_road || editor.on_carriageway(x, z) ||
+				editor.in_square(x, z))
+			return 0;
+		const auto surface = editor.get_block_absolute(x, y, z);
+		const bool lot = !walked_here && !editor.on_mapped_path(x, z) &&
+						 !editor.surface_override(x, z) && surface && curb_ramp(*surface);
+		const auto lot_on = [&](int dx, int dz, int distance) {
+			for (int step = 1; step < distance; ++step) {
+				const int px = x + step * dx, pz = z + step * dz;
+				if (!editor.surface_is_sealed(px, pz) || editor.on_mapped_path(px, pz))
+					return false;
+			}
+			return true;
+		};
+		const auto sidewalk = [&](int px, int pz) {
+			return editor.on_mapped_path(px, pz) ||
+				   (editor.cover_class(px, pz) == land_cover::LC_BUILT_UP &&
+						   street_side(editor, px, pz));
+		};
+		const auto sidewalk_on = [&](int dx, int dz, int distance, int level) {
+			if (lot && !lot_on(dx, dz, distance))
+				return false;
+			for (int step = 1; step < distance - 1; ++step) {
+				const int px = x + step * dx, pz = z + step * dz;
+				if (!sidewalk(px, pz) ||
+						std::abs(level - editor.get_ground_level(px, pz)) > reach)
+					return false;
+			}
+			return true;
+		};
+		const auto look = [&](bool want_sunk) -> std::optional<std::pair<int, bool>> {
+			std::optional<std::pair<int, bool>> nearest;
+			int nearest_distance = std::numeric_limits<int>::max();
+			for (const auto &[dx, dz] : offsets) {
+				for (int distance = 2; distance <= 8; ++distance) {
+					if (editor.on_wall_footprint(x + distance * dx, z + distance * dz))
+						break;
+					const auto street = street_at(distance * dx, distance * dz);
+					if (!street || street->second != want_sunk ||
+							!sidewalk_on(dx, dz, distance, street->first))
+						continue;
+					if (distance < nearest_distance) {
+						nearest_distance = distance;
+						nearest = street;
+					}
+					break;
+				}
+			}
+			return nearest;
+		};
+		auto behind = look(true);
+		if (!behind)
+			behind = look(false);
+		if (!behind)
+			return 0;
+		const int delta = behind->first - y;
+		if (std::abs(delta) < 1 || std::abs(delta) > reach ||
+				(!behind->second && delta >= 0) ||
+				!shift_ground_column(editor, x, y, z, delta))
+			return 0;
+		return delta;
+	}
+	const int high = std::max_element(
+			sides.begin(), sides.end(), [](const StreetSide &a, const StreetSide &b) {
+				return a.level < b.level;
+			})->level;
+	const int low = std::min_element(
+			sides.begin(), sides.end(), [](const StreetSide &a, const StreetSide &b) {
+				return a.level < b.level;
+			})->level;
+	const int level = any_sunk && high - low == 1 && !on_road ? low : high;
+	std::vector<int> curb_sides;
+	for (const auto &side : sides)
+		if (level == high || side.level == level)
+			curb_sides.push_back(side.index);
+	std::optional<BlockWithProperties> stair;
+	if (curb_sides.size() == 1) {
+		stair = create_stair_with_properties(
+				STONE_STAIRS, away[curb_sides.front()], StairShape::Straight);
+	} else if (curb_sides.size() == 2) {
+		const auto a = curb_sides[0], b = curb_sides[1];
+		const auto [ax, az] = offsets[a];
+		const auto [bx, bz] = offsets[b];
+		if ((ax == 0 && bz == 0) || (bx == 0 && az == 0)) {
+			const auto facing = away[a];
+			const auto next = away[b];
+			const auto ccw = [](StairFacing f) {
+				switch (f) {
+				case StairFacing::North:
+					return StairFacing::West;
+				case StairFacing::West:
+					return StairFacing::South;
+				case StairFacing::South:
+					return StairFacing::East;
+				case StairFacing::East:
+					return StairFacing::North;
+				}
+				return StairFacing::North;
+			};
+			stair = create_stair_with_properties(STONE_STAIRS, facing,
+					next == ccw(facing) ? StairShape::OuterLeft : StairShape::OuterRight);
+		}
+	}
+	const int delta = level - y;
+	if ((!any_sunk && delta >= 0) || std::abs(delta) > reach || (on_road && delta != 0) ||
+			!shift_ground_column(editor, x, y, z, delta))
+		return 0;
+	const int top = level;
+	const auto cover_block = editor.get_block_absolute(x, top + 1, z);
+	const bool cover = cover_block && is_ground_cover(editor, *cover_block);
+	const bool open =
+			cover || !cover_block || *cover_block == AIR || *cover_block == SNOW_LAYER;
+	const auto surface = editor.get_block_absolute(x, top, z);
+	if (surface && *surface != AIR && open) {
+		if (cover) {
+			editor.set_block_absolute(
+					AIR, x, top + 1, z, std::nullopt, std::vector<Block>{});
+			const auto second = editor.get_block_absolute(x, top + 2, z);
+			if (second && cover_block &&
+					editor.block_name(*second) == editor.block_name(*cover_block))
+				editor.set_block_absolute(
+						AIR, x, top + 2, z, std::nullopt, std::vector<Block>{});
+		}
+		const bool lanes = editor.on_carriageway(x, z);
+		const auto ramp = curb_ramp(*surface);
+		const auto driven = lanes ? std::optional<Block>(STONE_BLOCK_SLAB) : std::nullopt;
+		if (ramp || driven) {
+			const Block placed = (ramp && (walked_here || !lanes)) ? STONE_BLOCK_SLAB
+								 : ramp							   ? *ramp
+																   : *driven;
+			if (is_road_top(*surface))
+				editor.mark_slabbed_road_top(x, y, z);
+			editor.set_block_absolute(
+					placed, x, top, z, std::nullopt, std::vector<Block>{});
+		} else if (stair) {
+			editor.set_block_with_properties_absolute(
+					*stair, x, top, z, std::nullopt, std::vector<Block>{});
+		}
+	}
+	return delta;
+}
+
 std::pair<Block, Block> natural_surface_palette(WorldEditor &editor, int x, int z,
 		int ground_y, int slope, int slope_t27, std::uint8_t cover, bool has_cover,
 		terrain_surface::Rock rock, bool surface_patches)
@@ -511,6 +1000,18 @@ std::pair<Block, Block> natural_surface_palette(WorldEditor &editor, int x, int 
 	if (cover == land_cover::LC_CROPLAND)
 		return {FARMLAND, DIRT};
 	if (cover == land_cover::LC_BUILT_UP) {
+		if (street_side(editor, x, z)) {
+			static constexpr std::array<std::pair<int, int>, 4> offsets{
+					{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}};
+			const bool beside_street =
+					std::any_of(offsets.begin(), offsets.end(), [&](const auto &offset) {
+						return is_street_surface(
+								editor, x + offset.first, ground_y, z + offset.second);
+					});
+			if (beside_street)
+				return {SMOOTH_STONE, STONE};
+			return {surfaces::pavement_block(x, z), STONE};
+		}
 		if (surface_patches)
 			return built_up_patch(x, z);
 		const auto h = land_cover::coord_hash(x, z) % 100;
@@ -591,9 +1092,10 @@ std::pair<bool, bool> canopy_verdict_impl(const WorldEditor &editor, int x, int 
 void maybe_place_vegetation(WorldEditor &editor, int x, int ground_y, int z,
 		const BuildingFootprintBitmap &building_footprints, int origin_x, int origin_z,
 		const CoordinateBitmap *tunnel_footprint,
-		const bridges::BridgeSurfaceMap *bridge_surface, double scale, int slope,
-		double forest_fern_share, bool floored, int tree_spacing, bool schematic_trees,
-		bool cropland_enabled, const field_texture::Plot *cropland_plot, bool garden_laid,
+		const bridges::BridgeSurfaceMap *bridge_surface, int street_shift, double scale,
+		int slope, double forest_fern_share, bool floored, int tree_spacing,
+		bool schematic_trees, bool cropland_enabled,
+		const field_texture::Plot *cropland_plot, bool garden_laid,
 		const survey::Cell *survey_owned)
 {
 	const bool sealed = editor.surface_is_sealed(x, z);
@@ -609,7 +1111,8 @@ void maybe_place_vegetation(WorldEditor &editor, int x, int ground_y, int z,
 	const bool garden_tree_surface =
 			ground_block &&
 			(*ground_block == SMOOTH_STONE || *ground_block == STONE_BRICKS ||
-					*ground_block == CRACKED_STONE_BRICKS);
+					*ground_block == CRACKED_STONE_BRICKS || *ground_block == ANDESITE ||
+					*ground_block == LIGHT_GRAY_CONCRETE_POWDER);
 	const bool ground_allows_trees = ground_is_natural || (garden_laid && !sealed) ||
 									 (!sealed && garden_tree_surface);
 
@@ -644,9 +1147,23 @@ void maybe_place_vegetation(WorldEditor &editor, int x, int ground_y, int z,
 	if (canopy_tree && survey_allows_tree && slope <= 4 && ground_allows_trees &&
 			!(tunnel_footprint && tunnel_footprint->contains(x, z)) &&
 			!editor.check_for_block_absolute(x, ground_y + 1, z) &&
-			!editor.under_mapped_crown(x, z))
-		Tree::create_from_canopy(
-				editor, Coord{x, 1, z}, &building_footprints, bridge_surface);
+			!editor.under_mapped_crown(x, z)) {
+		static const std::vector<Block> sidewalk_paving{
+				LIGHT_GRAY_CONCRETE_POWDER, ANDESITE, SMOOTH_STONE};
+		const auto paved =
+				ground_block && std::find(sidewalk_paving.begin(), sidewalk_paving.end(),
+										*ground_block) != sidewalk_paving.end()
+						? ground_block
+						: std::optional<Block>{};
+		if (paved)
+			editor.set_block_absolute(
+					COARSE_DIRT, x, ground_y, z, std::nullopt, sidewalk_paving);
+		Tree::create_from_canopy(editor, Coord{x, 1 + street_shift, z},
+				&building_footprints, bridge_surface);
+		if (paved && !editor.block_exists_absolute(x, ground_y + 1, z))
+			editor.set_block_absolute(*paved, x, ground_y, z, std::nullopt,
+					std::vector<Block>{COARSE_DIRT});
+	}
 	// Surveyed cells own their surface decoration. A measured tree may receive
 	// the independently sampled canopy tree above, but must not also receive a
 	// procedural land-cover tree, crop, grass tuft, or bush.
@@ -683,7 +1200,8 @@ void maybe_place_vegetation(WorldEditor &editor, int x, int ground_y, int z,
 		const auto tree_rate = scale < MICRO_TREE_MAX_SCALE ? 4u : 30u;
 		const auto choice = rng.uniform(tree_rate);
 		if (choice == 0 && !canopy_covered && !editor.under_mapped_crown(x, z)) {
-			Tree::create(editor, Coord{x, 1, z}, &building_footprints, bridge_surface);
+			Tree::create(editor, Coord{x, 1 + street_shift, z}, &building_footprints,
+					bridge_surface);
 		} else if (ground_is_natural &&
 				   undergrowth_roll(x, z, floor_mean * sward, SALT_FOREST_FLOOR)) {
 			place_decoration(forest_fern(x, z) ? FERN : GRASS, ground_y + 1);
@@ -788,11 +1306,11 @@ void clear_road_vegetation(WorldEditor &editor, int x, int y, int z)
 			!editor.check_for_block_absolute(x, y + 1, z, loose_plants) ||
 			(!surface && !under_wood))
 		return;
-	editor.set_block_absolute(AIR, x, y + 1, z, loose_plants, std::nullopt);
+	editor.clear_block_absolute(x, y + 1, z);
 	for (int yy = y + 2; yy <= y + 3; ++yy) {
 		if (!editor.check_for_block_absolute(x, yy, z, stacked))
 			break;
-		editor.set_block_absolute(AIR, x, yy, z, stacked, std::nullopt);
+		editor.clear_block_absolute(x, yy, z);
 	}
 }
 
@@ -1104,7 +1622,7 @@ void generate_ground_region(WorldEditor &editor, const Args &args, const XZBBox 
 					// Rust's geo-only mode deliberately bypasses elevation and uses the
 					// configured flat level.  Keep all downstream surface/water decisions
 					// on that same height rather than merely disabling the provider fetch.
-					const int ground_y = ground_at(x, z);
+					int ground_y = ground_at(x, z);
 					const auto [slope_f, gradient] =
 							terrain_enabled
 									? local_slope(editor, x, z,
@@ -1124,6 +1642,9 @@ void generate_ground_region(WorldEditor &editor, const Args &args, const XZBBox 
 							editor.ground && editor.ground->has_land_cover();
 					const std::uint8_t cover_here =
 							has_cover ? editor.ground->cover_class(relative) : 0;
+					const bool street_here = has_cover &&
+											 cover_here == land_cover::LC_BUILT_UP &&
+											 street_side(editor, x, z);
 					std::optional<ForestFloor> floor_here;
 					if (chunk_floor && has_cover) {
 						if (cover_here == land_cover::LC_TREE_COVER) {
@@ -1399,9 +1920,48 @@ void generate_ground_region(WorldEditor &editor, const Args &args, const XZBBox 
 								editor.set_block_if_absent_absolute(
 										surface, x, ground_y, z);
 							}
-							const bool surface_is_water =
-									editor.check_for_block_type_absolute(
-											x, ground_y, z, WATER);
+							bool surface_is_water = editor.check_for_block_type_absolute(
+									x, ground_y, z, WATER);
+							int street_shift = 0;
+							if (!surface_is_water &&
+									!building_footprints.contains(x, z)) {
+								static constexpr std::array<std::pair<int, int>, 4>
+										side_offsets{{{0, -1}, {0, 1}, {1, 0}, {-1, 0}}};
+								const bool mapped_sidewalk =
+										editor.on_mapped_path(x, z) &&
+										std::any_of(side_offsets.begin(),
+												side_offsets.end(),
+												[&](const auto &offset) {
+													for (int distance = 1; distance <= 8;
+															++distance)
+														if (editor.on_sunk_street(
+																	x + distance * offset.first,
+																	z + distance * offset.second))
+															return true;
+													return false;
+												});
+								const bool street_surface =
+										street_here || mapped_sidewalk;
+								street_shift = street_step(
+										editor, x, ground_y, z, street_surface, args);
+								ground_y += street_shift;
+								surface_is_water = editor.check_for_block_type_absolute(
+										x, ground_y, z, WATER);
+							}
+							const auto shifted_top =
+									editor.get_block_absolute(x, ground_y, z);
+							const bool sidewalk_paving =
+									shifted_top &&
+									(*shifted_top == LIGHT_GRAY_CONCRETE_POWDER ||
+											*shifted_top == ANDESITE ||
+											*shifted_top == SMOOTH_STONE);
+							if (street_here && !near_sunk_street(editor, x, z) &&
+									!survey_owned && snow.is_none() &&
+									!editor.near_crossing(x, z) && sidewalk_paving &&
+									kerb_slab(editor, x, ground_y, z) &&
+									!editor.block_exists_absolute(x, ground_y + 1, z))
+								editor.set_block_absolute(ANDESITE_SLAB, x, ground_y + 1,
+										z, std::nullopt, std::nullopt);
 							auto set_under_if_absent = [&](Block block) {
 								if (!editor.check_for_block_absolute(x, ground_y - 1, z))
 									editor.set_block_absolute(block, x, ground_y - 1, z,
@@ -1478,7 +2038,13 @@ void generate_ground_region(WorldEditor &editor, const Args &args, const XZBBox 
 											x, ground_y, z, WATER)) {
 								const auto surface_block =
 										editor.get_block_absolute(x, ground_y, z);
-								if (!snow.is_none()) {
+								if (!snow.is_none() &&
+										(!surface_block ||
+												(*surface_block != STONE_STAIRS &&
+														*surface_block !=
+																POLISHED_DEEPSLATE_SLAB &&
+														*surface_block !=
+																STONE_BLOCK_SLAB))) {
 									const bool natural_top =
 											natural_snow_surface == surface_block ||
 											(surface_block &&
@@ -1522,9 +2088,9 @@ void generate_ground_region(WorldEditor &editor, const Args &args, const XZBBox 
 								maybe_place_vegetation(editor, x, ground_y, z,
 										building_footprints, xzbbox.min_x(),
 										xzbbox.min_z(), tunnel_footprint, bridge_surface,
-										args.scale, slope, forest_fern_share, floored,
-										tree_spacing, schematic_trees,
-										cropland.has_value(),
+										street_shift, args.scale, slope,
+										forest_fern_share, floored, tree_spacing,
+										schematic_trees, cropland.has_value(),
 										cropland_plot ? &cropland_plot->first : nullptr,
 										garden_laid,
 										survey_owned ? &*survey_owned : nullptr);
