@@ -535,6 +535,15 @@ bool tagged_underground(const tags_t &tags)
 		   (depth && *depth < 0);
 }
 
+bool underground_by_level_only(const tags_t &tags)
+{
+	const auto tunnel = tag(tags, "tunnel");
+	const auto location = tag(tags, "location");
+	const auto layer = tag_number(tag(tags, "layer"));
+	return tagged_underground(tags) && (!tags.contains("tunnel") || tunnel == "no") &&
+		   location != "underground" && (!layer || *layer >= 0.0);
+}
+
 bool is_low(const tags_t &tags)
 {
 	const auto raw_height = tag(tags, "height");
@@ -662,6 +671,7 @@ std::vector<Platform> collect_platforms(
 			platform.colour = structure_kit::concrete_for_colour(colour->second);
 		platform.depth = depth_key(tags);
 		platform.underground = tagged_underground(tags);
+		platform.level_only = underground_by_level_only(tags);
 		platform.surface = tagged_surface(tags);
 		platforms.push_back(std::move(platform));
 	}
@@ -1405,10 +1415,6 @@ TrackBedIndex register_surface_platform_levels(WorldEditor &editor,
 		const auto &platform = platforms[i];
 		if (platform.cells.empty())
 			continue;
-		if (platform.underground) {
-			underground[i] = true;
-			continue;
-		}
 		const auto frame = cell_frame(platform.cells);
 		double lo = std::numeric_limits<double>::infinity(), hi = -lo;
 		double across_lo = std::numeric_limits<double>::infinity(),
@@ -1449,10 +1455,15 @@ TrackBedIndex register_surface_platform_levels(WorldEditor &editor,
 		}
 		const auto tunnel_count = std::count_if(adjacent[i].begin(), adjacent[i].end(),
 				[](const auto &entry) { return entry.second.tunnel; });
-		underground[i] = platform.underground ||
-						 (!platform.low && !platform.surface &&
-								 tunnel_count * 2 >
-										 static_cast<std::ptrdiff_t>(adjacent[i].size()));
+		if (platform.underground) {
+			underground[i] =
+					!platform.level_only || tunnel_count > 0 || adjacent[i].empty();
+		} else if (platform.low || platform.surface) {
+			underground[i] = false;
+		} else {
+			underground[i] =
+					tunnel_count * 2 > static_cast<std::ptrdiff_t>(adjacent[i].size());
+		}
 		std::erase_if(adjacent[i],
 				[&](const auto &entry) { return entry.second.tunnel != underground[i]; });
 	}
@@ -2435,7 +2446,8 @@ TunnelPinIndex underground_track_pins(const std::vector<ProcessedElement> &eleme
 		const auto tunnel_count = std::count_if(adjacent.begin(), adjacent.end(),
 				[](const auto &entry) { return entry.second.tunnel; });
 		const bool underground =
-				platform.underground ? true
+				platform.underground
+						? (!platform.level_only || tunnel_count > 0 || adjacent.empty())
 				: (platform.low || platform.surface)
 						? false
 						: tunnel_count * 2 > static_cast<std::ptrdiff_t>(adjacent.size());

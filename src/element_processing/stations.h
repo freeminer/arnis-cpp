@@ -248,6 +248,9 @@ struct Platform
 	std::optional<Block> colour;
 	std::optional<int> depth;
 	bool underground{};
+	// An underground tag caused only by a negative level (station floor), not
+	// by an actual tunnel/location/depth tag. Track adjacency resolves this.
+	bool level_only{};
 	bool surface{};
 };
 

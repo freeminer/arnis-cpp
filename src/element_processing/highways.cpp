@@ -193,9 +193,8 @@ std::vector<int> level_profile(
 			double best = std::numeric_limits<double>::infinity();
 			std::uint8_t best_j = 0;
 			for (std::size_t j = 0; j < span(i - 1); ++j) {
-				const double candidate =
-						cost[j] +
-						ROAD_STEP_COST * std::abs(y - previous_low - static_cast<int>(j));
+				const double step = std::abs(y - previous_low - static_cast<int>(j));
+				const double candidate = cost[j] + ROAD_STEP_COST * step * step;
 				if (candidate < best) {
 					best = candidate;
 					best_j = static_cast<std::uint8_t>(j);
@@ -813,8 +812,7 @@ std::span<const crate::block_definitions::Block> surface_palette_view(
 	if (highway == "raceway")
 		if (const auto palette = raceways::unsurfaced_palette(tags); !palette.empty())
 			return palette;
-	if (highway == "footway" || highway == "pedestrian" || highway == "service" ||
-			highway == "steps") {
+	if (highway == "footway" || highway == "pedestrian" || highway == "steps") {
 		static const std::vector<crate::block_definitions::Block> gray_concrete{
 				crate::block_definitions::GRAY_CONCRETE};
 		return gray_concrete;
@@ -1861,6 +1859,9 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 		parking_row_protection = road_protected_surfaces();
 		append_protected(*parking_row_protection,
 				{crate::block_definitions::SMOOTH_STONE,
+						crate::block_definitions::ANDESITE,
+						crate::block_definitions::STONE_BRICKS,
+						crate::block_definitions::LIGHT_GRAY_CONCRETE_POWDER,
 						crate::block_definitions::GRAY_CONCRETE,
 						crate::block_definitions::POLISHED_ANDESITE});
 	}
@@ -2821,10 +2822,10 @@ void generate_highways(crate::world_editor::WorldEditor &editor,
 		highway_connectivity.meet_at_edge_of(
 				crate::cartesian::XZBBox::rect_from_min_max(min_x, min_z, max_x, max_z));
 	}
-	const auto geo = editor.geographic_bounds();
-	const auto regional_markings = crate::road_markings::RoadMarkingIndex::build(
-			all_elements, args.scale,
-			crate::decals::detect_region((geo[0] + geo[1]) * .5, (geo[2] + geo[3]) * .5));
+	const auto [anchor_lat, anchor_lon] = editor.geo_anchor();
+	const auto regional_markings =
+			crate::road_markings::RoadMarkingIndex::build(all_elements, args.scale,
+					crate::decals::detect_region(anchor_lat, anchor_lon));
 	if (editor.car_network && element.is_way())
 		editor.car_network->place_way(editor, element.as_way().id);
 	generate_highways_internal(editor, element, args, highway_connectivity, nullptr,

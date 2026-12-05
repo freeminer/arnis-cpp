@@ -136,7 +136,12 @@ Faith faith(const tags_t &tags)
 			return Faith::Christian;
 		return Faith::Other;
 	}
-	const auto building = tag(tags, "building");
+	// An indoor worship use can be mapped on a building:part when the whole
+	// outline has no building tag. Keep the whole-building value authoritative
+	// when both are present, matching Rust's faith() fallback.
+	auto building = tag(tags, "building");
+	if (!has_tag(tags, "building"))
+		building = tag(tags, "building:part");
 	if (building == "mosque")
 		return Faith::Muslim;
 	if (building == "synagogue")

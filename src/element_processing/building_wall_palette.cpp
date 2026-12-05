@@ -875,13 +875,15 @@ Block pick_district_wall(WallPool pool, BuildingCategory category, biome::Climat
 
 std::optional<Block> rust_regional_wall_block(BuildingCategory category, ArchEra era,
 		biome::Climate climate, building_style::MaterialRegion region, int height,
-		double scale, bool attached, bool historic_fortification, std::uint64_t district,
-		ChaCha8Rng &rng)
+		double scale, bool attached, bool historic_fortification, bool civic_religious,
+		std::uint64_t district, ChaCha8Rng &rng)
 {
 	std::optional<WallTypology> typology;
 	if (category == BuildingCategory::Historic) {
 		if (!historic_fortification)
 			typology = WallTypology::Civic;
+	} else if (category == BuildingCategory::Religious && civic_religious) {
+		typology = WallTypology::Civic;
 	} else {
 		typology = wall_typology(category, era, height, scale, region, attached);
 	}
@@ -890,7 +892,18 @@ std::optional<Block> rust_regional_wall_block(BuildingCategory category, ArchEra
 	const auto pool = regional_wall_pool(region, *typology);
 	if (pool.empty())
 		return std::nullopt;
-	return pick_district_wall(pool, category, climate, district, rng);
+	const Block selected = pick_district_wall(pool, category, climate, district, rng);
+	if (category == BuildingCategory::Religious && civic_religious &&
+			(selected == OAK_PLANKS || selected == SPRUCE_PLANKS ||
+					selected == BIRCH_PLANKS || selected == DARK_OAK_PLANKS ||
+					selected == CHERRY_PLANKS || selected == MANGROVE_PLANKS ||
+					selected == CRIMSON_PLANKS || selected == OAK_LOG ||
+					selected == SPRUCE_LOG || selected == BIRCH_LOG ||
+					selected == DARK_OAK_LOG || selected == CHERRY_LOG ||
+					selected == JUNGLE_LOG || selected == ACACIA_LOG ||
+					selected == MANGROVE_LOG))
+		return std::nullopt;
+	return selected;
 }
 
 } // namespace arnis::buildings

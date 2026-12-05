@@ -1492,6 +1492,13 @@ struct WorldToModify
 		std::size_t regions = 0, chunks = 0, sections = 0, non_air = 0;
 	};
 	std::unordered_map<std::uint64_t, RegionToModify> regions;
+	// Explicitly cleared cells must survive halo merges: an adjacent tile may
+	// otherwise fill the same cell after its owning tile moved or removed it.
+	std::unordered_map<std::uint64_t, std::vector<std::array<int, 3>>> cleared;
+	void mark_cleared(int x, int y, int z)
+	{
+		cleared[RegionToModify::key(x >> 9, z >> 9)].push_back({x, y, z});
+	}
 	RegionToModify &get_or_create_region(int x, int z)
 	{
 		return regions[RegionToModify::key(x, z)];
@@ -2655,6 +2662,27 @@ struct WorldToModify
 	}
 	void merge(WorldToModify &&other, int min_x, int min_z, int max_x, int max_z)
 	{
+		std::vector<std::uint64_t> touched;
+		touched.reserve(other.regions.size() + other.cleared.size());
+		for (const auto &region : other.regions)
+			touched.push_back(region.first);
+		for (auto &[region, cells] : other.cleared) {
+			std::vector<std::array<int, 3>> owned;
+			owned.reserve(cells.size());
+			for (const auto &cell : cells) {
+				const auto [x, y, z] = cell;
+				if (x < min_x || x > max_x || z < min_z || z > max_z)
+					continue;
+				const auto current = other.get_block(x, y, z);
+				if (!current || current->id() == block_definitions::AIR.id())
+					owned.push_back(cell);
+			}
+			if (!owned.empty()) {
+				auto &destination = cleared[region];
+				destination.insert(destination.end(), owned.begin(), owned.end());
+				touched.push_back(region);
+			}
+		}
 		for (auto &rk : other.regions) {
 			int rx = key_x(rk.first), rz = key_z(rk.first);
 			// Do not left-shift signed negative coordinates: unlike Rust's integer
@@ -2729,6 +2757,18 @@ struct WorldToModify
 				}
 				auto &destination_chunk = destination_region.get_or_create_chunk(lx, lz);
 				merge_chunk_data(destination_chunk, ck.second, false);
+			}
+		}
+		std::sort(touched.begin(), touched.end());
+		touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
+		for (const auto region : touched) {
+			const auto it = cleared.find(region);
+			if (it == cleared.end())
+				continue;
+			for (const auto &[x, y, z] : it->second) {
+				const auto current = get_block(x, y, z);
+				if (current && current->id() != block_definitions::AIR.id())
+					set_block(x, y, z, block_definitions::AIR);
 			}
 		}
 	}

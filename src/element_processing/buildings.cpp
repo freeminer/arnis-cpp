@@ -191,8 +191,8 @@ Block rust_category_wall_block(
 		BuildingCategory category, ArchEra era, biome::Climate climate, ChaCha8Rng &rng);
 std::optional<Block> rust_regional_wall_block(BuildingCategory category, ArchEra era,
 		biome::Climate climate, building_style::MaterialRegion region, int height,
-		double scale, bool attached, bool historic_fortification, std::uint64_t district,
-		ChaCha8Rng &rng);
+		double scale, bool attached, bool historic_fortification, bool civic_religious,
+		std::uint64_t district, ChaCha8Rng &rng);
 
 std::optional<double> parse_roof_direction_degrees(const std::string &value)
 {
@@ -846,6 +846,84 @@ std::optional<std::string_view> whole_building_tag(
 	return std::nullopt;
 }
 
+bool is_towerish(const ProcessedWay &element)
+{
+	const auto kind = element.tags.contains("building")
+							  ? element.tags.get("building")
+							  : element.tags.get("building:part");
+	static constexpr std::array<std::string_view, 5> types = {
+			"tower", "clock_tower", "bell_tower", "campanile", "minaret"};
+	return element.tags.get("man_made") == "tower" ||
+		   std::find(types.begin(), types.end(), kind) != types.end();
+}
+
+bool is_religious_type(std::string_view type)
+{
+	return type == "religious" || type == "church" || type == "cathedral" ||
+		   type == "chapel" || type == "mosque" || type == "synagogue" ||
+		   type == "temple";
+}
+
+bool is_fortification_type(
+		std::string_view type, std::optional<std::string_view> historic)
+{
+	static constexpr std::array<std::string_view, 4> buildings = {
+			"castle", "ruins", "fort", "bunker"};
+	static constexpr std::array<std::string_view, 11> historic_types = {"castle", "fort",
+			"fortress", "fortification", "citywalls", "city_wall", "city_gate", "tower",
+			"ruins", "bunker", "archaeological_site"};
+	return std::find(buildings.begin(), buildings.end(), type) != buildings.end() ||
+		   (historic && std::find(historic_types.begin(), historic_types.end(),
+								*historic) != historic_types.end());
+}
+
+bool is_palace(const ProcessedWay &element)
+{
+	return fortifications::is_palace_type(element.tags.get("castle_type"));
+}
+
+bool masonry_civic(building_style::MaterialRegion region)
+{
+	using R = building_style::MaterialRegion;
+	switch (region) {
+	case R::NorthAmerica:
+	case R::NorthAmericaSunbelt:
+	case R::Canada:
+	case R::BritishIsles:
+	case R::BrickNorth:
+	case R::France:
+	case R::Central:
+	case R::CentralEast:
+	case R::Nordic:
+	case R::Mediterranean:
+	case R::EastEurope:
+	case R::MiddleEast:
+	case R::LatinAmerica:
+	case R::SouthernCone:
+	case R::Australasia:
+		return true;
+	default:
+		return false;
+	}
+}
+
+bool of_a_castle(const ProcessedWay &element)
+{
+	const auto tower_type = element.tags.get("tower:type");
+	const bool defensive = fortifications::is_defensive_tower_type(tower_type);
+	if (is_palace(element) && !defensive)
+		return false;
+	const auto historic = whole_building_tag(element, "historic");
+	const auto outline_building = osm_parser::building_tag(element.tags, "building");
+	return (historic && *historic == "castle") || defensive ||
+		   element.tags.get(fortifications::CASTLE_GROUNDS_TAG) == "fort" ||
+		   (is_towerish(element) &&
+				   ((outline_building && (*outline_building == "castle" ||
+												 *outline_building == "fort")) ||
+						   (historic && (*historic == "castle" || *historic == "fort" ||
+												*historic == "fortress"))));
+}
+
 building_style::BuildingRegion building_region_at(const WorldEditor &editor)
 {
 	const auto [latitude, longitude] = editor.geo_anchor();
@@ -867,9 +945,7 @@ BuildingCategory building_category(const ProcessedWay &element, bool tall, int h
 								 const std::initializer_list<std::string_view> &values) {
 		return std::find(values.begin(), values.end(), value) != values.end();
 	};
-	const bool towerish =
-			element.tags.get("man_made") == "tower" ||
-			is_type(kind, {"tower", "clock_tower", "bell_tower", "campanile", "minaret"});
+	const bool towerish = is_towerish(element);
 	if (towerish) {
 		const auto amenity = whole_building_tag(element, "amenity");
 		const auto worship_type = [](std::string_view value) {
@@ -904,6 +980,31 @@ BuildingCategory building_category(const ProcessedWay &element, bool tall, int h
 		if (element.tags.get("man_made") == "tower" || kind == "tower" ||
 				kind == "clock_tower" || kind == "transformer_tower")
 			return BuildingCategory::Tower;
+	}
+	const auto whole_historic = whole_building_tag(element, "historic");
+	const auto whole_amenity = whole_building_tag(element, "amenity");
+	const auto outline_type = outline.value_or(kind);
+	if (is_religious_type(kind) || is_religious_type(outline_type) ||
+			(whole_amenity && *whole_amenity == "place_of_worship"))
+		return BuildingCategory::Religious;
+	if (is_fortification_type(kind, whole_historic) ||
+			is_fortification_type(
+					outline_type, osm_parser::building_tag(element.tags, "historic")) ||
+			element.tags.contains(fortifications::CASTLE_GROUNDS_TAG))
+		return BuildingCategory::Historic;
+	const auto mapped_category = category_for_building_type(element);
+	const bool keeps_look_tall = mapped_category == BuildingCategory::Religious ||
+								 mapped_category == BuildingCategory::Historic ||
+								 mapped_category == BuildingCategory::Industrial ||
+								 mapped_category == BuildingCategory::Warehouse ||
+								 mapped_category == BuildingCategory::Farm ||
+								 mapped_category == BuildingCategory::Garage ||
+								 mapped_category == BuildingCategory::Shed ||
+								 mapped_category == BuildingCategory::Greenhouse;
+	if (keeps_look_tall) {
+		if (whole_historic && *whole_historic != "no")
+			return BuildingCategory::Historic;
+		return mapped_category;
 	}
 	if (tall) {
 		const std::uint64_t clean_seed = osm_parser::seed_without_hint(seed);
@@ -1487,6 +1588,51 @@ enum class WindowArchetype
 	PairedPunched
 };
 
+// Religious facades use tall lancets rather than windows aligned to building storeys.
+enum class LancetsKind
+{
+	Tiers,
+	Belfry
+};
+
+struct Lancets
+{
+	LancetsKind kind;
+	int tier_rows{};
+
+	static std::optional<Lancets> for_wall(BuildingCategory category,
+			WindowArchetype archetype, int wall_rows, bool tower)
+	{
+		if (category != BuildingCategory::Religious ||
+				archetype != WindowArchetype::Spaced || wall_rows < 7)
+			return std::nullopt;
+		if (tower && wall_rows >= 14)
+			return Lancets{LancetsKind::Belfry, 0};
+		const int tiers = std::max(1, static_cast<int>(std::lround(wall_rows / 10.0)));
+		return Lancets{LancetsKind::Tiers, std::max(1, wall_rows / tiers)};
+	}
+
+	bool glazed(int row, int wall_rows) const
+	{
+		if (kind == LancetsKind::Belfry)
+			return (row >= wall_rows - 7 && row <= wall_rows - 2) ||
+				   (row < wall_rows - 9 && (row % 10 == 5 || row % 10 == 6));
+		const int count = std::max(1, wall_rows / std::max(1, tier_rows));
+		const int tier = std::min((row - 1) / std::max(1, tier_rows), count - 1);
+		const int top = tier == count - 1 ? wall_rows : (tier + 1) * tier_rows;
+		return row >= tier * tier_rows + 3 && row <= top - 2;
+	}
+};
+
+bool is_towerish(const ProcessedWay &element, std::string_view building_type)
+{
+	if (element.tags.get("man_made") == "tower")
+		return true;
+	static constexpr std::array<std::string_view, 5> types{
+			{"tower", "clock_tower", "bell_tower", "campanile", "minaret"}};
+	return std::find(types.begin(), types.end(), building_type) != types.end();
+}
+
 bool is_masonry_window_wall(Block block);
 
 struct BayRhythm
@@ -1912,6 +2058,40 @@ Block trim_block_for_wall(Block wall, std::uint64_t seed)
 	if (wall == DARK_OAK_PLANKS)
 		return SPRUCE_PLANKS;
 	return POLISHED_DIORITE;
+}
+
+bool is_light_stone(Block wall);
+
+std::optional<Block> white_stone_trim(const ProcessedWay &element, Block wall)
+{
+	if (wall != QUARTZ_BLOCK && wall != CALCITE && wall != POLISHED_DIORITE &&
+			wall != QUARTZ_BRICKS)
+		return std::nullopt;
+	const auto material =
+			element.tags.get("building:material").empty()
+					? (element.tags.get("building:facade:material").empty()
+									  ? element.tags.get("facade:material")
+									  : element.tags.get("building:facade:material"))
+					: element.tags.get("building:material");
+	const std::string normalized = normalized_material(material);
+	const bool stone = normalized == "stone" || normalized == "limestone" ||
+					   normalized == "sandstone" || normalized == "marble" ||
+					   normalized == "granite" || normalized == "naturalstone";
+	if (!stone && !of_a_castle(element))
+		return std::nullopt;
+	return wall == QUARTZ_BLOCK ? CALCITE : QUARTZ_BLOCK;
+}
+
+std::optional<Block> window_head_for(
+		bool dressed, std::optional<Block> reveal, Block trim, bool tall, bool hytale)
+{
+	if (tall || hytale)
+		return std::nullopt;
+	if (reveal)
+		return reveal;
+	if (dressed)
+		return is_light_stone(trim) ? IRON_TRAPDOOR : SPRUCE_TRAPDOOR;
+	return std::nullopt;
 }
 
 Block balcony_trim_slab(Block trim)
@@ -8987,12 +9167,12 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 		}
 	}
 	const BuildingCondition condition = building_condition_from_tags(element.tags);
-	const bool explicit_wall = element.tags.contains("building:material") ||
-							   element.tags.contains("building:facade:material") ||
-							   element.tags.contains("facade:material") ||
-							   element.tags.contains("building:colour") ||
-							   element.tags.contains("colour") ||
-							   element.tags.get("historic") == "castle";
+	const bool explicit_wall =
+			of_a_castle(element) || element.tags.contains("building:material") ||
+			element.tags.contains("building:facade:material") ||
+			element.tags.contains("facade:material") ||
+			element.tags.contains("building:colour") || element.tags.contains("colour") ||
+			element.tags.get("historic") == "castle";
 	// Rust resolves the building palette from the shared group-seeded stream.
 	auto rng = element_rng(visual_seed);
 
@@ -9000,9 +9180,6 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 	BuildingCategory category = BuildingCategory::Default;
 	const auto resolve_tagged_wall = [&]() -> std::optional<Block> {
 		auto it_hist = element.tags.find("historic");
-		if (it_hist != element.tags.end() && it_hist->second == "castle")
-			return get_castle_wall_block(rng);
-
 		auto it_material = element.tags.find("building:material");
 		if (it_material == element.tags.end())
 			it_material = element.tags.find("building:facade:material");
@@ -9020,8 +9197,14 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 		auto it_color = element.tags.find("building:colour");
 		if (it_color == element.tags.end())
 			it_color = element.tags.find("colour");
-		if (it_color != element.tags.end())
+		const bool mapped_material = it_material != element.tags.end() ||
+									 element.tags.contains("building:cladding");
+		if (it_color != element.tags.end() && (!of_a_castle(element) || !mapped_material))
 			if (const auto rgb = color_text_to_rgb_tuple(it_color->second)) {
+				if (of_a_castle(element))
+					if (const auto block =
+									facade_tone_for_colour(*rgb, FACADE_STONEWORK, rng))
+						return block;
 				if (const auto family = tower_facade_family(category, element.tags))
 					if (const auto block = facade_tone_for_colour(*rgb, *family, rng))
 						return block;
@@ -9394,15 +9577,17 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 	const bool palace =
 			!castle_type.empty() && fortifications::is_palace_type(castle_type);
 	const bool historic_fortification =
+			of_a_castle(element) ||
 			(!palace || defensive_tower) &&
-			(historic_tag == "castle" || historic_tag == "fort" ||
-					historic_tag == "fortress" || historic_tag == "fortification" ||
-					historic_tag == "citywalls" || historic_tag == "city_wall" ||
-					historic_tag == "city_gate" || historic_tag == "tower" ||
-					historic_tag == "ruins" || historic_tag == "bunker" ||
-					historic_tag == "archaeological_site" || building_type == "castle" ||
-					building_type == "ruins" || building_type == "fort" ||
-					building_type == "bunker");
+					(historic_tag == "castle" || historic_tag == "fort" ||
+							historic_tag == "fortress" ||
+							historic_tag == "fortification" ||
+							historic_tag == "citywalls" || historic_tag == "city_wall" ||
+							historic_tag == "city_gate" || historic_tag == "tower" ||
+							historic_tag == "ruins" || historic_tag == "bunker" ||
+							historic_tag == "archaeological_site" ||
+							building_type == "castle" || building_type == "ruins" ||
+							building_type == "fort" || building_type == "bunker");
 	const auto pick_untagged_wall = [&]() {
 		// Glass-family presets use the wall block itself as the curtain glazing
 		// (their style disables the separate window pattern). Keep them on the
@@ -9413,12 +9598,14 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 			return rust_category_wall_block(category, era, climate, rng);
 		if (auto regional = rust_regional_wall_block(category, era, climate, wall_region,
 					style_building_height, scale_factor, wall_attached,
-					historic_fortification, wall_district, rng))
+					historic_fortification,
+					category == BuildingCategory::Religious && masonry_civic(wall_region),
+					wall_district, rng))
 			return *regional;
 		return rust_category_wall_block(category, era, climate, rng);
 	};
 	if (category == BuildingCategory::GlassySkyscraper) {
-		if (element.tags.get("historic") == "castle")
+		if (of_a_castle(element))
 			wall_block = get_castle_wall_block(rng);
 		else if (condition != BuildingCondition::Construction)
 			wall_block = pick_untagged_wall();
@@ -9552,13 +9739,11 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 					static_cast<int>(storeys), wall_attached);
 	const auto window_reveal = window_reveal_for(category, dressed_window_fabric,
 			window_building_region, wall_region, group_seed);
-	std::optional<Block> window_head;
-	if (!is_tall_building && !args.hytale)
-		window_head = window_reveal;
-	if (!is_tall_building && !args.hytale && !window_head && dressed_window_fabric) {
-		const Block trim = trim_block_for_wall(wall_block, group_seed);
-		window_head = is_light_stone(trim) ? IRON_TRAPDOOR : SPRUCE_TRAPDOOR;
-	}
+	const Block window_trim =
+			white_stone_trim(element, wall_block)
+					.value_or(trim_block_for_wall(wall_block, group_seed));
+	const std::optional<Block> window_head = window_head_for(dressed_window_fabric,
+			window_reveal, window_trim, is_tall_building, args.hytale);
 	static const std::array<Block, 4> shutter_options{
 			OAK_TRAPDOOR_OPEN_NORTH, DARK_OAK_TRAPDOOR, SPRUCE_TRAPDOOR, BIRCH_TRAPDOOR};
 	auto residential_detail_rng = element_rng(element.id);
@@ -9708,7 +9893,9 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 	std::optional<int> tower_capital_from;
 	Block tower_stone = wall_block;
 	std::optional<Block> tower_groove;
-	const Block tower_trim_block = trim_block_for_wall(wall_block, group_seed);
+	const Block tower_trim_block =
+			white_stone_trim(element, wall_block)
+					.value_or(trim_block_for_wall(wall_block, group_seed));
 	const bool tower_zone_candidate =
 			min_level_offset == 0 && condition == BuildingCondition::Normal &&
 			has_windows && !horizontal_windows &&
@@ -10224,6 +10411,11 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 		window_block = masonry_window_glass(wall_block, group_seed);
 		use_accent_lines = false;
 	}
+	if (dressed_window_fabric && !masonry_window_tower) {
+		accent_block = window_trim;
+	} else if (const auto pale_stone = white_stone_trim(element, wall_block)) {
+		accent_block = *pale_stone;
+	}
 	std::tie(wall_block, window_block) =
 			glass_palette(element, category, wall_block, window_block);
 	// Rust applies Mapillary's colour after the procedural choices, keeping this
@@ -10583,6 +10775,8 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 	const bool masonry_tower_lobby =
 			has_lobby_base && (window_archetype == WindowArchetype::PairedPunched ||
 									  window_archetype == WindowArchetype::DecoPiers);
+	const auto lancets = Lancets::for_wall(category, window_archetype, building_height,
+			is_towerish(element, building_type));
 	for (std::size_t node_index = 0; node_index < element.nodes.size(); ++node_index) {
 		const auto &node = element.nodes[node_index];
 		int x = node.x;
@@ -10725,6 +10919,10 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 											 ? wall_block
 									 : floor_row == 0 ? accent_block
 													  : window_block;
+						else if (lancets && bay_slot.is_window())
+							chosen = lancets->glazed(h - start_y_offset, building_height)
+											 ? window_block
+											 : wall_block;
 						else if (category == BuildingCategory::Tower) {
 							const bool slit = above_floor &&
 											  (floor_row == 1 || floor_row == 2) &&
@@ -11872,9 +12070,10 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 					framed = head || jamb;
 				}
 				if (framed)
-					editor->set_block_absolute(
-							trim_block_for_wall(wall_block, group_seed), column.x,
-							h + abs_terrain_offset, column.z, std::nullopt,
+					editor->set_block_absolute(white_stone_trim(element, wall_block)
+													   .value_or(trim_block_for_wall(
+															   wall_block, group_seed)),
+							column.x, h + abs_terrain_offset, column.z, std::nullopt,
 							std::vector<Block>{window_block, GLASS});
 			}
 		}
@@ -13456,7 +13655,9 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 			: (tower_crown_screen_rows || tower_crown_setback_tiers)
 					? tower_crown_full_height
 					: building_height;
-	const Block inset_trim_block = trim_block_for_wall(wall_block, group_seed);
+	const Block inset_trim_block =
+			white_stone_trim(element, wall_block)
+					.value_or(trim_block_for_wall(wall_block, group_seed));
 	auto roof_cover_rng = element_rng(group_seed ^ 0xF00FC010BA5EF00DULL);
 	const auto mapped_cover =
 			rust_tagged_roof_block(element, false, std::nullopt, roof_cover_rng);
@@ -15128,7 +15329,6 @@ void generate_building_from_relation(WorldEditor &editor,
 		const BuildingFootprintBitmap *building_footprints,
 		const std::unordered_map<std::uint64_t, std::vector<std::uint64_t>>
 				*group_members,
-		const std::unordered_set<std::uint64_t> *housing_relation_parts,
 		const railways::RailPassages *rail_passages, const PartyTops *party_tops,
 		const std::unordered_map<std::uint64_t, std::uint64_t> *relation_part_groups)
 {
@@ -15176,9 +15376,7 @@ void generate_building_from_relation(WorldEditor &editor,
 	}
 
 	for (auto &merged_way : outer_ways) {
-		const bool housing =
-				housing_relation_parts && housing_relation_parts->contains(relation.id);
-		auto style_seed = osm_parser::seed_with_residential_mark(merged_way.id, housing);
+		auto style_seed = merged_way.id;
 		if (relation_part_groups)
 			if (const auto part_group = relation_part_groups->find(relation.id);
 					part_group != relation_part_groups->end())

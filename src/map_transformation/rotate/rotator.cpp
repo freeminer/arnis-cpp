@@ -6,13 +6,17 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cctype>
+#include <exception>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <variant>
 #include <cstdint>
 #include <utility>
@@ -29,6 +33,53 @@ void Rotator::operate(
 
 namespace
 {
+
+template <typename Function>
+void parallel_rows(std::size_t row_count, Function &&function)
+{
+	if (row_count == 0)
+		return;
+	const auto workers = std::min<std::size_t>(
+			row_count, std::max(1u, std::thread::hardware_concurrency() * 9 / 10));
+	if (workers < 2) {
+		for (std::size_t row = 0; row < row_count; ++row)
+			function(row);
+		return;
+	}
+
+	std::atomic_size_t next{0};
+	std::exception_ptr failure;
+	std::mutex failure_mutex;
+	auto worker = [&] {
+		try {
+			for (;;) {
+				const auto row = next.fetch_add(1, std::memory_order_relaxed);
+				if (row >= row_count)
+					return;
+				function(row);
+			}
+		} catch (...) {
+			std::lock_guard lock(failure_mutex);
+			if (!failure)
+				failure = std::current_exception();
+			next.store(row_count, std::memory_order_relaxed);
+		}
+	};
+	std::vector<std::thread> threads;
+	threads.reserve(workers - 1);
+	for (std::size_t i = 1; i < workers; ++i) {
+		try {
+			threads.emplace_back(worker);
+		} catch (...) {
+			break;
+		}
+	}
+	worker();
+	for (auto &thread : threads)
+		thread.join();
+	if (failure)
+		std::rethrow_exception(failure);
+}
 
 std::pair<double, double> rotate_point(
 		double x, double z, double cx, double cz, double sin_r, double cos_r)
@@ -310,9 +361,11 @@ void rotate_world_with_ground(double angle_degrees,
 	const int original_height = original_bbox.max_z() - original_bbox.min_z() + 1;
 	std::vector<std::vector<std::uint8_t>> cover, water;
 	std::vector<std::uint64_t> inland_water_bits;
+	std::vector<std::vector<std::size_t>> inland_water_rows;
 	if (had_land_cover) {
 		cover.assign(grid_height, std::vector<std::uint8_t>(grid_width));
 		water.assign(grid_height, std::vector<std::uint8_t>(grid_width));
+		inland_water_rows.resize(grid_height);
 		if (grid_height != 0 &&
 				grid_width <= std::numeric_limits<std::size_t>::max() / grid_height) {
 			const auto cells = grid_width * grid_height;
@@ -325,7 +378,7 @@ void rotate_world_with_ground(double angle_degrees,
 	std::vector<std::array<std::uint8_t, 5>> survey;
 	if (had_survey)
 		survey.resize(grid_width * grid_height);
-	for (std::size_t zi = 0; zi < grid_height; ++zi) {
+	parallel_rows(grid_height, [&](std::size_t zi) {
 		for (std::size_t xi = 0; xi < grid_width; ++xi) {
 			const int wx = bbox.min_x() +
 						   rust_numeric::round_i32(
@@ -347,21 +400,25 @@ void rotate_world_with_ground(double angle_degrees,
 			if (had_land_cover) {
 				cover[zi][xi] = ground.cover_class(source);
 				water[zi][xi] = ground.water_distance(source);
-				if (ground.inland_water_mapped(source)) {
-					const auto index = zi * grid_width + xi;
-					if (index / 64 < inland_water_bits.size())
-						inland_water_bits[index / 64] |= std::uint64_t{1} << (index % 64);
-				}
+				if (ground.inland_water_mapped(source))
+					inland_water_rows[zi].push_back(xi);
 			}
+			const auto index = zi * grid_width + xi;
 			if (had_canopy) {
-				canopy[zi * grid_width + xi] =
+				canopy[index] =
 						ground.canopy_height_m(source).value_or(canopy::CANOPY_NODATA);
 			}
 			if (had_survey)
-				survey[zi * grid_width + xi] =
-						source_inside ? ground.survey_raw(source).value_or(
-												std::array<std::uint8_t, 5>{})
-									  : std::array<std::uint8_t, 5>{};
+				survey[index] = source_inside ? ground.survey_raw(source).value_or(
+														std::array<std::uint8_t, 5>{})
+											  : std::array<std::uint8_t, 5>{};
+		}
+	});
+	for (std::size_t zi = 0; zi < inland_water_rows.size(); ++zi) {
+		for (const auto xi : inland_water_rows[zi]) {
+			const auto index = zi * grid_width + xi;
+			if (index / 64 < inland_water_bits.size())
+				inland_water_bits[index / 64] |= std::uint64_t{1} << (index % 64);
 		}
 	}
 	// Integer coordinate resampling introduces stair-steps. Smooth the rotated

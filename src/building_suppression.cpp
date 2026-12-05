@@ -536,8 +536,6 @@ PreparedBuildingData prepare_building_data(const std::vector<ProcessedElement> &
 			if (member.type == "relation") {
 				has_relation_part = true;
 				out.relation_part_groups[member.id] = group_seed;
-				if (housing)
-					out.housing_relation_parts.insert(member.id);
 				continue;
 			}
 			out.part_groups[member.id] = group_seed;
@@ -791,8 +789,6 @@ PreparedBuildingData prepare_building_data(const std::vector<ProcessedElement> &
 				out.part_groups.try_emplace(*part.way, outline.seed);
 			} else if (!part.listed_part) {
 				out.relation_part_groups.try_emplace(part.id, outline.seed);
-				if (osm_parser::residential_group_from_seed(outline.seed))
-					out.housing_relation_parts.insert(part.id);
 			}
 		}
 	}

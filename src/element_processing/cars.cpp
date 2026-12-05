@@ -4,6 +4,7 @@
 #include "../datapack/mod.h"
 #include "highways.h"
 #include "road_markings.h"
+#include "road_width.h"
 #include "traffic_lights.h"
 #include "train_bodies.h"
 #include "../vehicle_models.h"
@@ -267,6 +268,7 @@ struct Piece
 	const ProcessedWay *way{};
 	std::vector<const ProcessedNode *> nodes;
 	int half{};
+	int lanes{};
 	int oneway{};
 };
 
@@ -675,6 +677,14 @@ CarNetwork CarNetwork::build(const std::vector<ProcessedElement> &elements, doub
 	const auto junctions = Junctions::build(junction_roads, scale);
 	const auto is_junction = [&](std::uint64_t id) { return junctions.is_junction(id); };
 	const double car_size = std::clamp(scale, 0.4, 3.0);
+	std::unordered_map<std::uint64_t, int> lanes_reach;
+	for (const auto &road : roads) {
+		const auto highway = road.way->tags.get("highway");
+		const int lanes = std::min(
+				road_width::road_halves(highway, road.way->tags, scale).lanes, road.half);
+		for (const auto &node : road.way->nodes)
+			lanes_reach[node.id] = std::max(lanes_reach[node.id], lanes);
+	}
 
 	std::vector<Piece> pieces;
 	for (const auto &road : roads) {
@@ -684,7 +694,11 @@ CarNetwork CarNetwork::build(const std::vector<ProcessedElement> &elements, doub
 			const bool crossing =
 					crossings && crossings->contains({road.way->id, nodes[k].id});
 			if (k + 1 == nodes.size() || is_junction(nodes[k].id) || crossing) {
-				Piece piece{road.way, {}, road.half, road.oneway};
+				const auto highway = road.way->tags.get("highway");
+				const int lane_half = std::min(
+						road_width::road_halves(highway, road.way->tags, scale).lanes,
+						road.half);
+				Piece piece{road.way, {}, road.half, lane_half, road.oneway};
 				piece.nodes.reserve(k - start + 1);
 				for (std::size_t i = start; i <= k; ++i)
 					piece.nodes.push_back(&nodes[i]);
@@ -699,7 +713,7 @@ CarNetwork CarNetwork::build(const std::vector<ProcessedElement> &elements, doub
 		const auto &piece = pieces[p];
 		const bool two_way = piece.oneway == 0;
 		const auto [along, against] =
-				lanes_each_way(*piece.way, piece.half, piece.oneway);
+				lanes_each_way(*piece.way, piece.lanes, piece.oneway);
 		const std::size_t first = lanes.size();
 		for (const auto [count, backward] :
 				{std::pair{along, false}, std::pair{against, true}}) {
@@ -708,7 +722,7 @@ CarNetwork CarNetwork::build(const std::vector<ProcessedElement> &elements, doub
 				std::reverse(nodes.begin(), nodes.end());
 			for (std::size_t k = 0; k < count; ++k)
 				lanes.push_back({p, nodes, std::nullopt, two_way, backward,
-						lane_offset(piece.half, count, k, two_way), count});
+						lane_offset(piece.lanes, count, k, two_way), count});
 		}
 		if (two_way) {
 			for (std::size_t k = 0; k < along; ++k)
@@ -743,7 +757,7 @@ CarNetwork CarNetwork::build(const std::vector<ProcessedElement> &elements, doub
 		};
 		const Path path = make_path(
 				::arnis::highways::cars::fitted_lane_line(lane.nodes, lane.offset,
-						lane_floor(piece.half, lane.offset, lane.count, lane.two_way),
+						lane_floor(piece.lanes, lane.offset, lane.count, lane.two_way),
 						drives_on_left, built));
 		if (lane.nodes.empty()) {
 			segments.emplace_back();
@@ -759,7 +773,10 @@ CarNetwork CarNetwork::build(const std::vector<ProcessedElement> &elements, doub
 		const auto arm_count = junctions.arms(last_id);
 		const bool turns_back = lane.reverse.has_value() && arm_count <= 1 && !edge;
 		const auto trim = [&](std::uint64_t id) {
-			return is_junction(id) ? junctions.widest(id) + 1.0 : 0.0;
+			if (!is_junction(id))
+				return 0.0;
+			const auto reach = lanes_reach.find(id);
+			return (reach == lanes_reach.end() ? 1 : reach->second) + 1.0;
 		};
 		const auto crossing_at = [&](std::uint64_t id)
 				-> const element_processing::level_crossings::Break * {
@@ -867,7 +884,11 @@ CarNetwork CarNetwork::build(const std::vector<ProcessedElement> &elements, doub
 				[](const Mark &a, const Mark &b) { return a.distance < b.distance; });
 		std::vector<Mark> merged;
 		for (const auto &mark : marks) {
-			if (!merged.empty() && mark.distance - merged.back().distance < 0.5) {
+			const bool different_stop_groups = !merged.empty() && merged.back().stop &&
+											   mark.stop &&
+											   merged.back().stop != mark.stop;
+			if (!merged.empty() && mark.distance - merged.back().distance < 0.5 &&
+					!different_stop_groups) {
 				if (!merged.back().stop)
 					merged.back().stop = mark.stop;
 				if (!merged.back().holds)

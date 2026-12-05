@@ -767,7 +767,9 @@ int street_step(
 							[](const StreetSide &side) { return !side.sunk; }),
 				sides.end());
 	const auto above = editor.get_block_absolute(x, y + 1, z);
-	const bool bare = !above || *above == AIR || *above == SNOW_LAYER;
+	// Match Rust's junction reconciliation exactly: an explicitly stored AIR
+	// cell is not the same as an unwritten/empty position for merge ordering.
+	const bool bare = !above || *above == SNOW_LAYER;
 	if (any_sunk && sides.size() >= 3 && bare && !on_road) {
 		const auto side = *std::min_element(
 				sides.begin(), sides.end(), [](const StreetSide &a, const StreetSide &b) {
@@ -819,8 +821,7 @@ int street_step(
 					front == ccw(facing) ? StairShape::InnerLeft : StairShape::InnerRight;
 			const int top = level;
 			const auto above = editor.get_block_absolute(x, top + 1, z);
-			if (!above || *above == AIR || *above == SNOW_LAYER ||
-					is_ground_cover(editor, *above)) {
+			if (!above || *above == SNOW_LAYER || is_ground_cover(editor, *above)) {
 				if (above && is_ground_cover(editor, *above))
 					editor.set_block_absolute(
 							AIR, x, top + 1, z, std::nullopt, std::vector<Block>{});
@@ -869,10 +870,14 @@ int street_step(
 					if (editor.on_wall_footprint(x + distance * dx, z + distance * dz))
 						break;
 					const auto street = street_at(distance * dx, distance * dz);
-					if (!street || street->second != want_sunk ||
-							!sidewalk_on(dx, dz, distance, street->first))
+					if (!street)
 						continue;
-					if (distance < nearest_distance) {
+					// Rust finds the nearest street first, then tests whether it belongs
+					// to this sidewalk. Do not skip a nearer level road to bind this
+					// sidewalk to a farther sunk street (or vice versa).
+					if (street->second == want_sunk &&
+							sidewalk_on(dx, dz, distance, street->first) &&
+							distance < nearest_distance) {
 						nearest_distance = distance;
 						nearest = street;
 					}
@@ -941,10 +946,9 @@ int street_step(
 	const int top = level;
 	const auto cover_block = editor.get_block_absolute(x, top + 1, z);
 	const bool cover = cover_block && is_ground_cover(editor, *cover_block);
-	const bool open =
-			cover || !cover_block || *cover_block == AIR || *cover_block == SNOW_LAYER;
+	const bool open = cover || !cover_block || *cover_block == SNOW_LAYER;
 	const auto surface = editor.get_block_absolute(x, top, z);
-	if (surface && *surface != AIR && open) {
+	if (surface && open) {
 		if (cover) {
 			editor.set_block_absolute(
 					AIR, x, top + 1, z, std::nullopt, std::vector<Block>{});
@@ -1420,8 +1424,7 @@ std::optional<Block> mapped_forest_floor(const WorldEditor &editor, int x, int z
 			climate == biome::Climate::Boreal
 					? std::optional<ForestFloor>(ForestFloor::Conifer)
 					: forest_floor_kind(*editor.ground, point, climate, [&] {
-						  const auto bounds = editor.geographic_bounds();
-						  const double world_latitude = (bounds[0] + bounds[1]) * 0.5;
+						  const double world_latitude = editor.geo_anchor().first;
 						  return editor.ground->latitude_at(point, world_latitude);
 					  });
 	if (!kind)
@@ -1493,7 +1496,7 @@ void generate_ground_region(WorldEditor &editor, const Args &args, const XZBBox 
 	const int tree_spacing = std::max(1, editor.get_tree_slot_spacing());
 	const bool schematic_trees = editor.has_schematic_tree_pack();
 	const auto geographic_bounds = editor.geographic_bounds();
-	const double center_latitude = (geographic_bounds[0] + geographic_bounds[1]) * .5;
+	const double center_latitude = editor.geo_anchor().first;
 	const bool geographic_bounds_valid =
 			std::isfinite(geographic_bounds[0]) && std::isfinite(geographic_bounds[1]) &&
 			std::isfinite(geographic_bounds[2]) && std::isfinite(geographic_bounds[3]) &&

@@ -164,7 +164,6 @@ void generate_building_from_relation(WorldEditor &editor,
 		const BuildingFootprintBitmap *building_footprints = nullptr,
 		const std::unordered_map<std::uint64_t, std::vector<std::uint64_t>>
 				*group_members = nullptr,
-		const std::unordered_set<std::uint64_t> *housing_relation_parts = nullptr,
 		const railways::RailPassages *rail_passages = nullptr,
 		const PartyTops *party_tops = nullptr,
 		const std::unordered_map<std::uint64_t, std::uint64_t> *relation_part_groups =

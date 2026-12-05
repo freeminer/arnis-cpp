@@ -456,6 +456,39 @@ std::vector<OpenCrossingGate> open_crossing_gates(int node_x, int node_z,
 	return gates;
 }
 
+bool crossing_post_stands(
+		const WorldEditor &editor, const CoordinateBitmap &wall_footprints, int x, int z)
+{
+	if (wall_footprints.contains(x, z))
+		return false;
+	for (int dx = -1; dx <= 1; ++dx)
+		for (int dz = -1; dz <= 1; ++dz)
+			if (editor.is_lc_water(x + dx, z + dz) ||
+					editor.is_mapped_water(x + dx, z + dz))
+				return false;
+	return true;
+}
+
+bool crossing_has_standable_post(const WorldEditor &editor,
+		const OpenCrossingInfo &crossing, const RoadMaskBitmap &road_mask,
+		const CoordinateBitmap &wall_footprints, const CoordinateBitmap &carriageway,
+		bool drives_on_left)
+{
+	for (const auto &gate : open_crossing_gates(
+				 crossing.x, crossing.z, crossing, road_mask, drives_on_left)) {
+		for (const int offset : {gate.curb, gate.curb - 1}) {
+			const int x =
+					static_cast<int>(std::floor(gate.base_x + gate.side_x * offset));
+			const int z =
+					static_cast<int>(std::floor(gate.base_z + gate.side_z * offset));
+			if (crossing_post_stands(editor, wall_footprints, x, z) &&
+					!carriageway.contains(x, z))
+				return true;
+		}
+	}
+	return false;
+}
+
 std::vector<element_processing::level_crossings::CrossingSchedule>
 build_crossing_schedules(std::unordered_map<std::uint64_t, OpenCrossingInfo> &crossings,
 		const trains::TrainRouteNetwork &train_network, const RoadMaskBitmap &road_mask,
@@ -2121,7 +2154,6 @@ void generate_building_from_relation(WorldEditor &editor,
 		const BuildingFootprintBitmap *building_footprints,
 		const std::unordered_map<std::uint64_t, std::vector<std::uint64_t>>
 				*group_members,
-		const std::unordered_set<std::uint64_t> *housing_relation_parts,
 		const railways::RailPassages *rail_passages,
 		const buildings::PartyTops *party_tops,
 		const std::unordered_map<std::uint64_t, std::uint64_t> *relation_part_groups);
@@ -2770,16 +2802,13 @@ bool generate_world(WorldEditor &editor,
 	// Tag house-shaped footprints in trailer parks before deriving building
 	// groups, suppression sets and shared footprint masks.
 	mobile_homes::prepare(ordered_source_elements, args.scale);
-	const auto geographic_bounds = editor.geographic_bounds();
-	const auto pavement_region = building_style::building_region_at(
-			(geographic_bounds[0] + geographic_bounds[1]) * 0.5,
-			(geographic_bounds[2] + geographic_bounds[3]) * 0.5);
+	const auto [anchor_lat, anchor_lon] = editor.geo_anchor();
+	const auto pavement_region =
+			building_style::building_region_at(anchor_lat, anchor_lon);
 	surfaces::set_concrete_pavements(
 			pavement_region != building_style::BuildingRegion::Europe &&
 			editor.get_generation_format() != static_cast<int>(WorldFormat::HytaleWorld));
-	const auto cemetery_region =
-			decals::detect_region((geographic_bounds[0] + geographic_bounds[2]) * 0.5,
-					(geographic_bounds[1] + geographic_bounds[3]) * 0.5);
+	const auto cemetery_region = decals::detect_region(anchor_lat, anchor_lon);
 	cemetery::prepare(ordered_source_elements, cemetery_region);
 	if (!elements_prepared)
 		sort_elements_by_priority(ordered_source_elements);
@@ -3728,10 +3757,9 @@ bool generate_world(WorldEditor &editor,
 	building_passages.union_with(rail_passages.cells);
 	// Rust also builds the junction/crossing index before it reorders ground
 	// fills; only then does element dispatch begin.
-	const auto geo_bounds = editor.geographic_bounds();
+	const auto [sign_anchor_lat, sign_anchor_lon] = editor.geo_anchor();
 	auto marking_index = road_markings::RoadMarkingIndex::build(elements, args.scale,
-			decals::detect_region((geo_bounds[0] + geo_bounds[1]) * .5,
-					(geo_bounds[2] + geo_bounds[3]) * .5));
+			decals::detect_region(sign_anchor_lat, sign_anchor_lon));
 	// Make crossing footprints available before parallel tile workers enter
 	// ground generation; otherwise a neighboring tile could decide its kerb
 	// before the crossing way has finished rendering in another worker.
@@ -3868,19 +3896,22 @@ bool generate_world(WorldEditor &editor,
 							  open_crossings, *editor.train_network, road_mask,
 							  marking_index.drives_on_left,
 							  [&editor, &wall_footprints](int x, int z) {
-								  if (wall_footprints.contains(x, z))
-									  return false;
-								  for (int dx = -1; dx <= 1; ++dx)
-									  for (int dz = -1; dz <= 1; ++dz)
-										  if (editor.is_mapped_water(x + dx, z + dz))
-											  return false;
-								  return true;
+								  return crossing_post_stands(
+										  editor, wall_footprints, x, z);
 							  },
 							  [&carriageway_owner](int x, int z) {
 								  return carriageway_owner->contains(x, z);
 							  })
 					: std::vector<
 							  element_processing::level_crossings::CrossingSchedule>{};
+	std::unordered_set<std::size_t> crossing_clusters_with_posts;
+	for (const auto &[id, crossing] : open_crossings) {
+		(void)id;
+		if (!crossing.roads.empty() && !crossing.rails.empty() &&
+				crossing_has_standable_post(editor, crossing, road_mask, wall_footprints,
+						*carriageway_owner, marking_index.drives_on_left))
+			crossing_clusters_with_posts.insert(crossing.number);
+	}
 	if (extras.cars && editor.train_network)
 		add_footpath_crossings(
 				crossing_schedules, elements, *editor.train_network, args.scale);
@@ -4838,14 +4869,15 @@ bool generate_world(WorldEditor &editor,
 						(natural == "tree") || attractions::claims(node.tags) ||
 						man_made::is_summit_cross(node.tags);
 				if (!claimed_before)
-					structures::fountain::place_node(editor, node.tags, node.x, node.z,
-							args.scale, road_mask, wall_footprints);
+					amenities::generate_amenities(editor, element, args, flood_fill_cache,
+							road_mask, bridge_surface, wall_footprints);
 				return;
 			}
 			const auto crossing = open_crossings.find(node.id);
 			const bool crossing_has_sign =
 					crossing != open_crossings.end() && !crossing->second.roads.empty() &&
 					!crossing->second.rails.empty() &&
+					crossing_clusters_with_posts.contains(crossing->second.number) &&
 					(crossing->second.barrier.value_or(
 							 crossing->second.service_heavy.value_or(
 									 crossing->second.heavy_track)) ||
@@ -4874,10 +4906,6 @@ bool generate_world(WorldEditor &editor,
 			} else if (node.tags.get("amenity") == std::optional<std::string>("fuel")) {
 				fuel_stations::generate_station(editor, element, flood_fill_cache,
 						building_footprints, road_mask, args.scale, args.timeout);
-			} else if (node.tags.get("amenity") ==
-					   std::optional<std::string>("fountain")) {
-				structures::fountain::place_node(editor, node.tags, node.x, node.z,
-						args.scale, road_mask, wall_footprints);
 			} else if (node.tags.contains("amenity")) {
 				amenities::generate_amenities(editor, element, args, flood_fill_cache,
 						road_mask, bridge_surface, wall_footprints);
@@ -4941,8 +4969,8 @@ bool generate_world(WorldEditor &editor,
 								flood_fill_cache, clip_bbox, building_passages,
 								interior_use_index ? &*interior_use_index : nullptr,
 								&road_mask, &building_footprints, &building_group_members,
-								&building_data.housing_relation_parts, &rail_passages,
-								&party_tops, &building_data.relation_part_groups);
+								&rail_passages, &party_tops,
+								&building_data.relation_part_groups);
 					}
 					break;
 				case element_processing::RelationArea::Water: {
@@ -5701,9 +5729,7 @@ bool generate_world(WorldEditor &editor,
 		}
 	}
 	if (java_world && extras.any() && !java_world_path.empty()) {
-		const auto red_amber_region =
-				decals::detect_region((geo_bounds[0] + geo_bounds[1]) * .5,
-						(geo_bounds[2] + geo_bounds[3]) * .5);
+		const auto red_amber_region = decals::detect_region(anchor_lat, anchor_lon);
 		const bool red_amber = red_amber_region == decals::SignRegion::Germanic ||
 							   red_amber_region == decals::SignRegion::UkIreland;
 		std::string area = std::string(celestial_body_display_name(args.body));
@@ -5723,9 +5749,7 @@ bool generate_world(WorldEditor &editor,
 				}
 			}
 			if (area.empty()) {
-				const double latitude = (geo_bounds[0] + geo_bounds[1]) * .5;
-				const double longitude = (geo_bounds[2] + geo_bounds[3]) * .5;
-				area = retrieve_data::fetch_area_name(latitude, longitude)
+				area = retrieve_data::fetch_area_name(anchor_lat, anchor_lon)
 							   .value_or(settlement.value_or("this area"));
 			}
 		}

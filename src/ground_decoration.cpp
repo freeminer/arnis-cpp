@@ -749,22 +749,20 @@ void decorate_region(WorldEditor &editor, const Args &args, const ::XZBBox &bbox
 	const int chunk_max_x = div_euclid(max_x + max_spread, 16);
 	const int chunk_min_z = div_euclid(min_z - max_spread, 16);
 	const int chunk_max_z = div_euclid(max_z + max_spread, 16);
-	const auto geographic_bounds = editor.geographic_bounds();
-	const bool has_geographic_bounds =
-			std::all_of(geographic_bounds.begin(), geographic_bounds.end(),
-					[](double v) { return std::isfinite(v); }) &&
-			geographic_bounds[1] > geographic_bounds[0] &&
-			geographic_bounds[3] > geographic_bounds[2];
-	// Rust falls back to the 45N, 0E reference center when Args has no bbox.
-	// An unset C++ editor bbox is all zeroes; don't treat that as a measured
-	// equatorial area, which would switch tree-cover patches to jungle.
-	const double absolute_latitude =
-			has_geographic_bounds
-					? std::abs((geographic_bounds[0] + geographic_bounds[1]) * .5)
-					: 45.0;
-	const double center_longitude =
-			has_geographic_bounds ? (geographic_bounds[2] + geographic_bounds[3]) * .5
-								  : 0.0;
+	// Rust uses Ground::anchor(), then the explicitly requested geographic bbox,
+	// and only falls back to its reference centre when neither is available.
+	// Per-chunk geographic_bounds are for provider/projection work and must not
+	// make neighbouring tiles pick different plant habitats or cactus regions.
+	double anchor_latitude = 45.0;
+	double center_longitude = 0.0;
+	if (editor.geographic_anchor_override) {
+		anchor_latitude = editor.geographic_anchor_override->first;
+		center_longitude = editor.geographic_anchor_override->second;
+	} else if (args.bbox) {
+		anchor_latitude = (args.bbox->min().lat() + args.bbox->max().lat()) * .5;
+		center_longitude = (args.bbox->min().lng() + args.bbox->max().lng()) * .5;
+	}
+	const double absolute_latitude = std::abs(anchor_latitude);
 	const int snow_y = editor.ground->snow_threshold_y();
 	const int alpine_from_y =
 			snow_y == std::numeric_limits<int>::max() ||
