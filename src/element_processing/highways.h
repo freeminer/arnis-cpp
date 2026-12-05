@@ -62,7 +62,8 @@ CoordinateBitmap collect_road_surface_coords(
 		WaterDetail water_detail, const CoordinateBitmap *building_footprints = nullptr,
 		const CoordinateBitmap *wall_footprints = nullptr,
 		const CoordinateBitmap *mapped_paths = nullptr,
-		CoordinateBitmap *cut_cells = nullptr);
+		CoordinateBitmap *cut_cells = nullptr,
+		const std::function<bool(const ProcessedElement &)> *element_filter = nullptr);
 CoordinateBitmap collect_lowered_street_coords(
 		const std::vector<ProcessedElement> &elements, const ::XZBBox &xzbbox,
 		const CoordinateBitmap &wall_footprints, const world_editor::WorldEditor &editor,

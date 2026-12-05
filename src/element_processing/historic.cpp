@@ -920,7 +920,12 @@ void generate_pyramid(WorldEditor &editor, const ProcessedWay &element, const Ar
 	PyramidKind kind = PyramidKind::Plain;
 	int tiers = 0;
 	std::optional<double> known_slope;
-	const auto wikidata = element.tags.get("wikidata");
+	auto wikidata = element.tags.get("wikidata");
+	while (!wikidata.empty() &&
+			std::isspace(static_cast<unsigned char>(wikidata.front())))
+		wikidata.erase(wikidata.begin());
+	while (!wikidata.empty() && std::isspace(static_cast<unsigned char>(wikidata.back())))
+		wikidata.pop_back();
 	if (wikidata == "Q37200") {
 		kind = PyramidKind::Khufu;
 		known_slope = 14.0 / 11.0;

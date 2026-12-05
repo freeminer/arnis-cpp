@@ -456,15 +456,14 @@ std::vector<OpenCrossingGate> open_crossing_gates(int node_x, int node_z,
 	return gates;
 }
 
-bool crossing_post_stands(
+bool post_stands(
 		const WorldEditor &editor, const CoordinateBitmap &wall_footprints, int x, int z)
 {
 	if (wall_footprints.contains(x, z))
 		return false;
 	for (int dx = -1; dx <= 1; ++dx)
 		for (int dz = -1; dz <= 1; ++dz)
-			if (editor.is_lc_water(x + dx, z + dz) ||
-					editor.is_mapped_water(x + dx, z + dz))
+			if (editor.water_at(x + dx, z + dz))
 				return false;
 	return true;
 }
@@ -481,8 +480,7 @@ bool crossing_has_standable_post(const WorldEditor &editor,
 					static_cast<int>(std::floor(gate.base_x + gate.side_x * offset));
 			const int z =
 					static_cast<int>(std::floor(gate.base_z + gate.side_z * offset));
-			if (crossing_post_stands(editor, wall_footprints, x, z) &&
-					!carriageway.contains(x, z))
+			if (post_stands(editor, wall_footprints, x, z) && !carriageway.contains(x, z))
 				return true;
 		}
 	}
@@ -3769,14 +3767,7 @@ bool generate_world(WorldEditor &editor,
 	if (extras.traffic_lights || java_world) {
 		highways::SignalIndex::Ground signal_ground{
 				[&editor, &wall_footprints](int x, int z) {
-					if (wall_footprints.contains(x, z))
-						return false;
-					for (int dx = -1; dx <= 1; ++dx)
-						for (int dz = -1; dz <= 1; ++dz)
-							if (editor.is_lc_water(x + dx, z + dz) ||
-									editor.is_mapped_water(x + dx, z + dz))
-								return false;
-					return true;
+					return post_stands(editor, wall_footprints, x, z);
 				},
 				[&carriageway_owner](
 						int x, int z) { return carriageway_owner->contains(x, z); }};
@@ -3896,8 +3887,7 @@ bool generate_world(WorldEditor &editor,
 							  open_crossings, *editor.train_network, road_mask,
 							  marking_index.drives_on_left,
 							  [&editor, &wall_footprints](int x, int z) {
-								  return crossing_post_stands(
-										  editor, wall_footprints, x, z);
+								  return post_stands(editor, wall_footprints, x, z);
 							  },
 							  [&carriageway_owner](int x, int z) {
 								  return carriageway_owner->contains(x, z);
