@@ -43,6 +43,7 @@ use crate::coordinate_system::geographic::LLBBox;
 use crate::ground::Ground;
 use crate::luanti_block_map::LuantiGame;
 use crate::progress::emit_gui_progress_update;
+use crate::world_editor::common::WorldColumnBitVec;
 use colored::Colorize;
 use fastnbt::{IntArray, Value};
 use fnv::{FnvHashMap, FnvHashSet};
@@ -224,6 +225,13 @@ pub(crate) struct WorldMetadata {
     pub projection: String,
     /// World scale in blocks per meter
     pub scale: f64,
+    /// Clockwise degrees the world is turned about its centre against the map; left out unturned.
+    #[serde(skip_serializing_if = "is_unturned")]
+    pub rotation: f64,
+}
+
+fn is_unturned(rotation: &f64) -> bool {
+    rotation.abs() < f64::EPSILON
 }
 
 /// What the coarse ground marks record, for the ground pass to read.
@@ -333,8 +341,12 @@ pub struct WorldEditor<'a> {
     standing_trunks: Option<Arc<StandingTrunks>>,
     /// Where `man_made=crane` stands, shared via Arc with the tile editors.
     mapped_cranes: Option<Arc<Vec<(i32, i32)>>>,
+    /// What is mapped in playgrounds, shared via Arc with the tile editors.
+    playground_clutter: Option<Arc<crate::structures::playground::Clutter>>,
     /// Lift lines and terminals, kept free of trees.
     clear_corridors: Option<Arc<crate::floodfill_cache::CoordinateBitmap>>,
+    /// Ski runs, shared with the tile editors.
+    pistes: Option<Arc<crate::element_processing::pistes::PisteIndex>>,
     /// Mapped water the measured trees keep clear of (see `tree_keep_clear`).
     tree_keep_clear: Option<Arc<crate::floodfill_cache::CoordinateBitmap>>,
     /// The bed of track laid at grade, ballast on either side of the rails.
@@ -357,6 +369,9 @@ pub struct WorldEditor<'a> {
     /// Uses the cheap coordinate hasher (not SipHash): `get_ground_level` sits on a hot
     /// path (called per-block during placement), and the merge thread extends it per tile.
     road_surface_overrides: CoordMap<i32>,
+    /// Cells the winter style's snow falls through: lift carriers, which travel the rope.
+    /// Only the owner's cells, as with the road overrides, so a tile's halo adds none.
+    transparent_to_snow: WorldColumnBitVec,
     /// Bridge pier columns and their material, extended to the bed by the water carve.
     support_columns: FnvHashMap<(i32, i32), Block>,
     /// Hedge columns, whose leaves the road cleanup must not take for stray bushes.
@@ -387,10 +402,16 @@ pub struct WorldEditor<'a> {
     /// even though each tile has its own (haloed) xzbbox.
     ground_origin_x: i32,
     ground_origin_z: i32,
+    /// The whole area's block extent, where a tile editor's own bbox is only its tile.
+    geo_extent: Option<[i32; 4]>,
+    /// The map projection when it is Web Mercator, for turning blocks back into lat/lon.
+    mercator: Option<crate::projection::WebMercatorProjection>,
     /// Projection mode used for this generation ("local" or "web_mercator").
     projection: String,
     /// World scale in blocks per meter.
     scale: f64,
+    /// Clockwise degrees the world is turned against the map.
+    rotation: f64,
     bedrock_level_name: Option<String>,
     bedrock_spawn_point: Option<(i32, i32)>,
     bedrock_extend_height: bool,
@@ -448,6 +469,10 @@ pub struct WorldEditor<'a> {
     /// Door nodes on an outline whose walls stepped in under the eave: the
     /// building set their door on the stepped wall, so none stands in the strip.
     stepped_doors: FnvHashSet<(i32, i32)>,
+    /// Door nodes on buildings a landmark replaces, which set no door.
+    replaced_doors: Option<Arc<FnvHashSet<u64>>>,
+    /// Set while a building a landmark replaces leaves its ground marks and builds nothing.
+    ground_marks_only: bool,
     /// Set for a One World run: merge into the world's existing regions.
     merge_into_existing: Option<crate::world_utils::WorldLayout>,
     /// A piece of a job builds past its own area and writes only inside these block bounds.
@@ -485,7 +510,9 @@ impl<'a> WorldEditor<'a> {
             mapped_trunks: None,
             standing_trunks: None,
             mapped_cranes: None,
+            playground_clutter: None,
             clear_corridors: None,
+            pistes: None,
             tree_keep_clear: None,
             rail_bed: None,
             stations: None,
@@ -494,6 +521,7 @@ impl<'a> WorldEditor<'a> {
             water_field: None,
             format: WorldFormat::JavaAnvil,
             road_surface_overrides: CoordMap::default(),
+            transparent_to_snow: WorldColumnBitVec::default(),
             support_columns: FnvHashMap::default(),
             hedge_columns: FnvHashSet::default(),
             barrier_columns: FnvHashSet::default(),
@@ -507,8 +535,11 @@ impl<'a> WorldEditor<'a> {
             flushed_regions: FnvHashSet::default(),
             ground_origin_x: xzbbox.min_x(),
             ground_origin_z: xzbbox.min_z(),
+            geo_extent: None,
+            mercator: None,
             projection: "local".to_string(),
             scale: 1.0,
+            rotation: 0.0,
             bedrock_level_name: None,
             bedrock_spawn_point: None,
             bedrock_extend_height: false,
@@ -539,6 +570,8 @@ impl<'a> WorldEditor<'a> {
             frame_cells: FnvHashSet::default(),
             tree_slots: FnvHashSet::default(),
             stepped_doors: FnvHashSet::default(),
+            replaced_doors: None,
+            ground_marks_only: false,
             merge_into_existing: None,
             write_bounds: None,
             metadata_extent: None,
@@ -580,7 +613,9 @@ impl<'a> WorldEditor<'a> {
             mapped_trunks: None,
             standing_trunks: None,
             mapped_cranes: None,
+            playground_clutter: None,
             clear_corridors: None,
+            pistes: None,
             tree_keep_clear: None,
             rail_bed: None,
             stations: None,
@@ -589,6 +624,7 @@ impl<'a> WorldEditor<'a> {
             water_field: None,
             format,
             road_surface_overrides: CoordMap::default(),
+            transparent_to_snow: WorldColumnBitVec::default(),
             support_columns: FnvHashMap::default(),
             hedge_columns: FnvHashSet::default(),
             barrier_columns: FnvHashSet::default(),
@@ -602,8 +638,11 @@ impl<'a> WorldEditor<'a> {
             flushed_regions: FnvHashSet::default(),
             ground_origin_x: xzbbox.min_x(),
             ground_origin_z: xzbbox.min_z(),
+            geo_extent: None,
+            mercator: None,
             projection: "local".to_string(),
             scale: 1.0,
+            rotation: 0.0,
             bedrock_level_name,
             bedrock_spawn_point,
             bedrock_extend_height,
@@ -634,6 +673,8 @@ impl<'a> WorldEditor<'a> {
             frame_cells: FnvHashSet::default(),
             tree_slots: FnvHashSet::default(),
             stepped_doors: FnvHashSet::default(),
+            replaced_doors: None,
+            ground_marks_only: false,
             merge_into_existing: None,
             write_bounds: None,
             metadata_extent: None,
@@ -675,7 +716,9 @@ impl<'a> WorldEditor<'a> {
             mapped_trunks: None,
             standing_trunks: None,
             mapped_cranes: None,
+            playground_clutter: None,
             clear_corridors: None,
+            pistes: None,
             tree_keep_clear: None,
             rail_bed: None,
             stations: None,
@@ -684,6 +727,7 @@ impl<'a> WorldEditor<'a> {
             water_field: None,
             format: WorldFormat::LuantiWorld,
             road_surface_overrides: CoordMap::default(),
+            transparent_to_snow: WorldColumnBitVec::default(),
             support_columns: FnvHashMap::default(),
             hedge_columns: FnvHashSet::default(),
             barrier_columns: FnvHashSet::default(),
@@ -697,8 +741,11 @@ impl<'a> WorldEditor<'a> {
             flushed_regions: FnvHashSet::default(),
             ground_origin_x: xzbbox.min_x(),
             ground_origin_z: xzbbox.min_z(),
+            geo_extent: None,
+            mercator: None,
             projection: "local".to_string(),
             scale: 1.0,
+            rotation: 0.0,
             bedrock_level_name: None,
             bedrock_spawn_point: None,
             bedrock_extend_height: false,
@@ -729,6 +776,8 @@ impl<'a> WorldEditor<'a> {
             frame_cells: FnvHashSet::default(),
             tree_slots: FnvHashSet::default(),
             stepped_doors: FnvHashSet::default(),
+            replaced_doors: None,
+            ground_marks_only: false,
             merge_into_existing: None,
             write_bounds: None,
             metadata_extent: None,
@@ -792,6 +841,10 @@ impl<'a> WorldEditor<'a> {
     pub fn set_projection_info(&mut self, projection: &str, scale: f64) {
         self.projection = projection.to_string();
         self.scale = scale;
+    }
+
+    pub fn set_rotation(&mut self, rotation: f64) {
+        self.rotation = rotation;
     }
 
     /// World scale in blocks per meter.
@@ -1010,6 +1063,16 @@ impl<'a> WorldEditor<'a> {
         self.mapped_cranes.as_deref().map_or(&[], Vec::as_slice)
     }
 
+    /// Sets what is mapped in playgrounds (shared across the main and tile editors).
+    pub fn set_playground_clutter(&mut self, clutter: Arc<crate::structures::playground::Clutter>) {
+        self.playground_clutter = Some(clutter);
+    }
+
+    /// What is mapped in playgrounds, where known.
+    pub fn playground_clutter(&self) -> Option<&crate::structures::playground::Clutter> {
+        self.playground_clutter.as_deref()
+    }
+
     /// Sets the petrol station index (shared across the main and tile editors).
     pub fn set_fuel_index(
         &mut self,
@@ -1118,6 +1181,27 @@ impl<'a> WorldEditor<'a> {
                 .stations
                 .as_ref()
                 .is_some_and(|s| s.keeps_trees_off(x, z))
+    }
+
+    /// Sets the ski runs (shared across the main and tile editors).
+    pub fn set_pistes(&mut self, pistes: Arc<crate::element_processing::pistes::PisteIndex>) {
+        self.pistes = (!pistes.is_empty()).then_some(pistes);
+    }
+
+    /// True where a ski run or its cleared edge keeps generated trees off.
+    #[inline]
+    pub fn in_piste_aisle(&self, x: i32, z: i32) -> bool {
+        self.pistes.as_ref().is_some_and(|p| p.in_aisle(x, z))
+    }
+
+    /// The snow a ski run lays at (x, z), if one runs there.
+    #[inline]
+    pub fn piste_ground(
+        &self,
+        x: i32,
+        z: i32,
+    ) -> Option<crate::element_processing::pistes::PisteGround> {
+        self.pistes.as_ref()?.ground(x, z)
     }
 
     /// Sets the stations (shared across the main and tile editors).
@@ -1564,6 +1648,25 @@ impl<'a> WorldEditor<'a> {
     /// Whether the door node at (x, z) has its door on a stepped wall.
     pub fn door_stepped_in(&self, x: i32, z: i32) -> bool {
         self.stepped_doors.contains(&(x, z))
+    }
+
+    pub fn set_replaced_doors(&mut self, doors: Arc<FnvHashSet<u64>>) {
+        self.replaced_doors = Some(doors);
+    }
+
+    /// Whether door node `id` lies on a building a landmark replaces.
+    pub fn door_replaced(&self, id: u64) -> bool {
+        self.replaced_doors
+            .as_ref()
+            .is_some_and(|d| d.contains(&id))
+    }
+
+    pub fn set_ground_marks_only(&mut self, on: bool) {
+        self.ground_marks_only = on;
+    }
+
+    pub fn ground_marks_only(&self) -> bool {
+        self.ground_marks_only
     }
 
     /// Strict bounds of a tile editor (inclusive), used by placements that must run in
@@ -2123,6 +2226,42 @@ impl<'a> WorldEditor<'a> {
             .merge(other, auth_min_x, auth_min_z, auth_max_x, auth_max_z);
     }
 
+    pub fn set_geo_extent(&mut self, area: &XZBBox) {
+        self.geo_extent = Some([area.min_x(), area.min_z(), area.max_x(), area.max_z()]);
+    }
+
+    pub fn set_mercator(&mut self, mercator: Option<crate::projection::WebMercatorProjection>) {
+        self.mercator = mercator;
+    }
+
+    /// Latitude/longitude under a block: turned back onto the map in a turned world, then
+    /// through the Mercator inverse, or laid on the area's bbox in the local projection.
+    pub fn geo_at(&self, x: i32, z: i32) -> (f64, f64) {
+        let ((fx, fz), [x0, z0, x1, z1]) = self
+            .ground
+            .as_ref()
+            .and_then(|g| g.unturned(x, z))
+            .unwrap_or_else(|| {
+                let b = self.xzbbox;
+                (
+                    (f64::from(x), f64::from(z)),
+                    self.geo_extent
+                        .unwrap_or([b.min_x(), b.min_z(), b.max_x(), b.max_z()]),
+                )
+            });
+        if let Some(p) = self.mercator {
+            return (p.lat_for_z(fz + 0.5), p.lon_for_x(fx + 0.5));
+        }
+        let share = |v: f64, lo: i32, hi: i32| {
+            ((v - f64::from(lo) + 0.5) / f64::from(hi - lo + 1)).clamp(0.0, 1.0)
+        };
+        let (lo, hi) = (self.llbbox.min(), self.llbbox.max());
+        (
+            hi.lat() - share(fz, z0, z1) * (hi.lat() - lo.lat()),
+            lo.lng() + share(fx, x0, x1) * (hi.lng() - lo.lng()),
+        )
+    }
+
     /// Calculate the absolute Y position from a ground-relative offset
     #[inline(always)]
     pub fn get_absolute_y(&self, x: i32, y_offset: i32, z: i32) -> i32 {
@@ -2495,6 +2634,29 @@ impl<'a> WorldEditor<'a> {
                 self.road_surface_overrides.remove(&(x, z));
             }
         }
+    }
+
+    /// Lets the winter style's snow fall through the cell. A tile marks only the cells it
+    /// owns: its halo's blocks land only where the owner left air.
+    pub(crate) fn mark_transparent_to_snow(&mut self, x: i32, y: i32, z: i32) {
+        if self.owns(x, z) {
+            self.transparent_to_snow.set((x, y, z), true);
+        }
+    }
+
+    /// Take this editor's snow-transparent cells (tile editors hand theirs to the main editor).
+    pub(crate) fn take_transparent_to_snow(&mut self) -> WorldColumnBitVec {
+        std::mem::take(&mut self.transparent_to_snow)
+    }
+
+    /// Merge a tile's snow-transparent cells, which are all in the tile's own bounds.
+    pub(crate) fn merge_transparent_to_snow(&mut self, cells: WorldColumnBitVec) {
+        self.transparent_to_snow.merge(cells);
+    }
+
+    /// Drops one region's snow-transparent cells once it is styled and written.
+    pub(crate) fn release_transparent_to_snow(&mut self, rx: i32, rz: i32) {
+        self.transparent_to_snow.clear_region(rx, rz);
     }
 
     /// Get the water-appropriate Y level at a world coordinate.
@@ -3337,33 +3499,54 @@ impl<'a> WorldEditor<'a> {
         override_whitelist: Option<&[Block]>,
         override_blacklist: Option<&[Block]>,
     ) {
+        self.try_set_block_with_properties_absolute(
+            block_with_props,
+            x,
+            absolute_y,
+            z,
+            override_whitelist,
+            override_blacklist,
+        );
+    }
+
+    /// [`Self::set_block_with_properties_absolute`], returning whether the block was written.
+    #[inline]
+    pub fn try_set_block_with_properties_absolute(
+        &mut self,
+        block_with_props: BlockWithProperties,
+        x: i32,
+        absolute_y: i32,
+        z: i32,
+        override_whitelist: Option<&[Block]>,
+        override_blacklist: Option<&[Block]>,
+    ) -> bool {
         // Check if coordinates are within bounds
         if !self.xzbbox.contains(&XZPoint::new(x, z)) {
-            return;
+            return false;
         }
         // Drop writes to regions already flushed to disk (stream-to-disk eviction).
         if self.is_region_flushed(x, z) {
-            return;
+            return false;
         }
         // A building's relief goes only into empty cells, and never into the street.
         if self.relief_guard
             && override_whitelist.is_some_and(|w| w.contains(&AIR))
             && self.in_street_clearance(x, absolute_y, z)
         {
-            return;
+            return false;
         }
         // A tile's halo repeats what the owning tile draws there, and the merge lets
         // it in wherever the owner left air: on its water, under its trunks. The owner
         // draws its own undergrowth, so the halo keeps none.
         if !self.owns(x, z) && crate::ground_decoration::is_undergrowth(block_with_props.block) {
-            return;
+            return false;
         }
 
         // None/None is the dominant pattern; skip the redundant get_block() read.
         if override_whitelist.is_none() && override_blacklist.is_none() {
-            self.world
+            return self
+                .world
                 .set_with_props_if_absent(x, absolute_y, z, block_with_props);
-            return;
         }
 
         // An empty cell is always written; an occupied one per the whitelist or blacklist.
@@ -3381,7 +3564,7 @@ impl<'a> WorldEditor<'a> {
             }
         };
         self.world
-            .set_block_with_properties_if(x, absolute_y, z, block_with_props, replace);
+            .set_block_with_properties_if(x, absolute_y, z, block_with_props, replace)
     }
 
     /// Fill a rectangular volume with a block using absolute Y coordinates.
@@ -3784,6 +3967,7 @@ impl<'a> WorldEditor<'a> {
         .with_size_options(self.size_options)
         .with_mob_spawning(self.mob_spawning)
         .with_addon(self.bedrock_addon.take())
+        .with_rotation(self.rotation)
         .write_world(&self.world, self.xzbbox, &self.llbbox)
     }
 
@@ -3808,6 +3992,7 @@ impl<'a> WorldEditor<'a> {
 
             projection: self.projection.clone(),
             scale: self.scale,
+            rotation: self.rotation,
         };
 
         let contents = serde_json::to_string(&metadata)
@@ -4444,6 +4629,23 @@ mod eviction_guard_tests {
         }
         assert!(editor.place_wall_sign(10, 5, 10, 2, &["x"]));
     }
+
+    #[test]
+    fn geo_at_inverts_the_mercator_map() {
+        use crate::coordinate_system::transformation::CoordTransformer;
+        use crate::projection::WebMercatorProjection;
+        // A tall area, where Mercator latitude is far from linear.
+        let llbbox = LLBBox::new(50.0, 9.9, 60.0, 10.0).unwrap();
+        let proj = WebMercatorProjection::new(55.0, 9.95, 0.01);
+        let (_, xzbbox) = CoordTransformer::with_projection(&llbbox, 0.01, proj).unwrap();
+        let mut editor = WorldEditor::new(std::env::temp_dir(), &xzbbox, llbbox);
+        editor.set_mercator(Some(proj));
+        for lat in [50.5, 53.0, 57.0, 59.5] {
+            let z = proj.z_for_lat(lat).floor() as i32;
+            let (got, _) = editor.geo_at(0, z);
+            assert!((got - lat).abs() < 0.01, "{lat}: {got}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4495,5 +4697,36 @@ mod road_override_merge_tests {
         editor.release_road_surface_overrides(0, 0);
         assert_eq!(editor.get_ground_level(100, 5), 0);
         assert_eq!(editor.get_ground_level(700, 5), 20);
+    }
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+
+    fn metadata(rotation: f64) -> String {
+        serde_json::to_string(&WorldMetadata {
+            min_mc_x: 0,
+            max_mc_x: 99,
+            min_mc_z: 0,
+            max_mc_z: 49,
+            min_geo_lat: 48.0,
+            max_geo_lat: 48.001,
+            min_geo_lon: 11.0,
+            max_geo_lon: 11.002,
+            projection: "local".to_string(),
+            scale: 1.0,
+            rotation,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn the_turn_is_recorded_only_for_a_turned_world() {
+        // An unturned world writes what it always wrote.
+        assert!(!metadata(0.0).contains("rotation"));
+        let turned: serde_json::Value = serde_json::from_str(&metadata(-28.9)).unwrap();
+        assert_eq!(turned["rotation"], serde_json::json!(-28.9));
+        assert_eq!(turned["maxMcX"], serde_json::json!(99));
     }
 }

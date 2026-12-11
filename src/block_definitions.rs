@@ -34,6 +34,15 @@ impl StairFacing {
             StairFacing::West => "west",
         }
     }
+
+    pub fn opposite(self) -> Self {
+        match self {
+            StairFacing::North => StairFacing::South,
+            StairFacing::East => StairFacing::West,
+            StairFacing::South => StairFacing::North,
+            StairFacing::West => StairFacing::East,
+        }
+    }
 }
 
 impl StairShape {
@@ -616,6 +625,22 @@ impl Block {
             527 => "barrier",
             528 => "lime_wool",
             529 => "lime_concrete_powder",
+            // New York landmark models.
+            530 => "pale_oak_fence",
+            531 => "smooth_sandstone_slab",
+            532 => "waxed_exposed_copper_door",
+            533 => "waxed_exposed_copper_grate",
+            534 => "waxed_weathered_cut_copper_slab",
+            535 => "crimson_door",
+            536 => "orange_stained_glass_pane",
+            537 => "yellow_stained_glass_pane",
+            538 => "red_stained_glass_pane",
+            539 => "black_stained_glass_pane",
+            540 => "green_stained_glass_pane",
+            541 => "candle",
+            542 => "red_candle",
+            543 => "campfire",
+            544 => "pale_oak_planks",
             _ => return None,
         })
         // Block ids are u16 handles; keep the name and property tables in sync
@@ -1598,6 +1623,21 @@ pub const STRIPPED_WARPED_HYPHAE: Block = Block::new(526);
 pub const BARRIER: Block = Block::new(527);
 pub const LIME_WOOL: Block = Block::new(528);
 pub const LIME_CONCRETE_POWDER: Block = Block::new(529);
+pub const PALE_OAK_FENCE: Block = Block::new(530);
+pub const SMOOTH_SANDSTONE_SLAB: Block = Block::new(531);
+pub const WAXED_EXPOSED_COPPER_DOOR: Block = Block::new(532);
+pub const WAXED_EXPOSED_COPPER_GRATE: Block = Block::new(533);
+pub const WAXED_WEATHERED_CUT_COPPER_SLAB: Block = Block::new(534);
+pub const CRIMSON_DOOR: Block = Block::new(535);
+pub const ORANGE_STAINED_GLASS_PANE: Block = Block::new(536);
+pub const YELLOW_STAINED_GLASS_PANE: Block = Block::new(537);
+pub const RED_STAINED_GLASS_PANE: Block = Block::new(538);
+pub const BLACK_STAINED_GLASS_PANE: Block = Block::new(539);
+pub const GREEN_STAINED_GLASS_PANE: Block = Block::new(540);
+pub const CANDLE: Block = Block::new(541);
+pub const RED_CANDLE: Block = Block::new(542);
+pub const CAMPFIRE: Block = Block::new(543);
+pub const PALE_OAK_PLANKS: Block = Block::new(544);
 pub const ORANGE_CONCRETE: Block = Block::new(145);
 pub const REDSTONE_LAMP: Block = Block::new(218);
 // Reuses the retired open-trapdoor slot.
@@ -1878,6 +1918,7 @@ pub fn get_stair_block_for_material(material: Block) -> Block {
         MANGROVE_PLANKS => MANGROVE_STAIRS,
         CHERRY_PLANKS => CHERRY_STAIRS,
         BIRCH_PLANKS => SMOOTH_SANDSTONE_STAIRS,
+        PALE_OAK_PLANKS => SMOOTH_QUARTZ_STAIRS,
         OAK_PLANKS => OAK_STAIRS,
         SPRUCE_PLANKS => SPRUCE_STAIRS,
         DARK_OAK_PLANKS => DARK_OAK_STAIRS,
@@ -1928,6 +1969,7 @@ pub fn get_slab_block_for_material(material: Block) -> Block {
         MANGROVE_PLANKS => MANGROVE_SLAB,
         CHERRY_PLANKS => CHERRY_SLAB,
         BIRCH_PLANKS => CUT_SANDSTONE_SLAB,
+        PALE_OAK_PLANKS => SMOOTH_QUARTZ_SLAB,
         SANDSTONE | SMOOTH_SANDSTONE => STONE_BLOCK_SLAB,
         _ => STONE_BRICK_SLAB,
     }
@@ -2216,6 +2258,8 @@ pub fn get_roof_block_for_material(material: &str, rng: &mut impl rand::Rng) -> 
         | "corrugated"
         | "cgi"
         | "tin"
+        | "ironsheet"
+        | "ironsheets"
         | "sheetmetal"
         | "metalsheet"
         | "metalplates" => &[

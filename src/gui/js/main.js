@@ -18,7 +18,7 @@ import {
   initRunControls, initCellMenu, notePiece, clearPieces, dropStalePieces, resetPieces, showRunControls,
   initJobPlan, schedulePlan, planPieces, planPending, isPiecesJob, selectWithRing,
   setPlanMask, hasPlanMask, refreshStretch,
-  initDataPanel, initProjects, resumeJob, placeForRun, groundLevelFor,
+  initDataPanel, refreshDataPlan, initProjects, resumeJob, placeForRun, groundLevelFor, turnBlocks, turnChoice,
 } from './meld-features.js';
 import { sizeRequest, formatSizeRange, ringsKm2 } from './world-size.js';
 
@@ -157,6 +157,7 @@ window.addEventListener("DOMContentLoaded", async () => {
   initCavesFillCoupling();
   initDisastersCoupling();
   initMobSpawningLockout();
+  initPoliceChaseGate();
   initAdvancedRows();
   refreshHeightLimitRow();
   refreshLidarRows();
@@ -699,7 +700,7 @@ const EARTH_ONLY_SETTINGS = [
   'tile-theme-select',
   'custom-tile-url'
 ];
-const EARTH_ONLY_SEGMENTED = ['max-tree-size-group', 'field-preset-group', 'signage-group'];
+const EARTH_ONLY_SEGMENTED = ['max-tree-size-group', 'field-preset-group', 'signage-group', 'christmas-group'];
 
 // A tile URL template Leaflet can actually fill in. Deliberately permissive
 // about the host - the entire point is to reach something we do not know about -
@@ -732,8 +733,29 @@ function getFacadeMode() {
 function getEffectiveFacadeMode() {
   const mode = getFacadeMode();
   // One World builds Mapillary facades as blocks.
-  if (mode !== 'blocks' && (selectedWorldFormat !== 'java' || isOneWorldEnabled())) return 'blocks';
+  if (mode !== 'blocks' && !panelsAvailable()) return 'blocks';
   return mode;
+}
+
+// Facade panels are Java item displays drawn by item_model, which 1.21.4 brought.
+function panelsAvailable() {
+  return selectedWorldFormat === 'java' && !isOneWorldEnabled() && getMcVersion() === '1.21.4';
+}
+
+// The oldest version a new Java world opens in; a One World keeps the one it was made for.
+function mcVersionReason(format) {
+  return why([(format || selectedWorldFormat) === 'java', 'reason_java'], [!isOneWorldEnabled(), 'reason_not_one_world']);
+}
+
+function refreshMcVersionRow(format) {
+  const reason = mcVersionReason(format);
+  setSettingsRowAvailable('mc-version-select', !reason, reason);
+}
+
+function getMcVersion() {
+  const select = document.getElementById('mc-version-select');
+  if (!select || mcVersionReason()) return '1.21.4';
+  return ['1.21.1', '1.20.1'].includes(select.value) ? select.value : '1.21.4';
 }
 
 // One control decides where facades come from, so the two old switches are
@@ -754,7 +776,7 @@ function getEffectiveFacadeSource() {
   const source = getFacadeSource();
   if (selectedCelestialBody !== 'earth') return 'off';
   // The presets are off in One World too.
-  if (source === 'preset' && (selectedWorldFormat !== 'java' || isOneWorldEnabled())) return 'off';
+  if (source === 'preset' && !panelsAvailable()) return 'off';
   return source;
 }
 
@@ -788,7 +810,7 @@ function refreshFacadeSourceRows() {
     setRowReason(sourceRow, earth ? null : 'reason_earth');
   }
   group.querySelectorAll('.segment').forEach((btn) => {
-    btn.disabled = !earth || ((!java || isOneWorldEnabled()) && btn.dataset.facadeSource === 'preset');
+    btn.disabled = !earth || (!panelsAvailable() && btn.dataset.facadeSource === 'preset');
     btn.classList.toggle('active', btn.dataset.facadeSource === source);
   });
 
@@ -817,7 +839,8 @@ function refreshFacadeSourceRows() {
   grey('mapillary-token', mapillary, mapillary);
   grey('facade-mode-group', mapillary, mapillary && token, 'reason_token');
   // Panel resolution, so it means nothing where no panels are hung.
-  grey('facade-detail-group', source !== 'off', source !== 'off' && java, 'reason_java');
+  const detailWhy = why([java, 'reason_java'], [getMcVersion() === '1.21.4', 'reason_mc_version']);
+  grey('facade-detail-group', source !== 'off', source !== 'off' && !detailWhy, detailWhy);
   grey('precompute-facades-button', mapillary, mapillary && token, 'reason_token');
 }
 
@@ -828,13 +851,12 @@ function refreshFacadeRows() {
   const group = document.getElementById('facade-mode-group');
   if (!group) return;
 
-  const java = selectedWorldFormat === 'java';
   const effective = getEffectiveFacadeMode();
   // The source rows enable the whole group first; photo panels stay off where they cannot hang.
   refreshFacadeSourceRows();
   group.querySelectorAll('.segment').forEach((btn) => {
     const panels = btn.dataset.facadeMode !== 'blocks';
-    if (panels && (!java || isOneWorldEnabled())) btn.disabled = true;
+    if (panels && !panelsAvailable()) btn.disabled = true;
     btn.classList.toggle('active', btn.dataset.facadeMode === effective);
   });
   refreshPrecomputeButton();
@@ -905,6 +927,7 @@ function setCelestialBody(body) {
   refreshFacadeRows();
   refreshLidarRows();
   refreshOneWorldState();
+  refreshTurnRows();
 
   // A default, not a lock. Slider units are clock minutes: 0 midnight, 720 noon.
   const timeSlider = document.getElementById('world-time-slider');
@@ -1524,7 +1547,7 @@ function initSettings() {
   refreshHeightDisplay();
 
   // Segmented controls whose click only moves the active segment
-  document.querySelectorAll('#gamemode-group, #world-type-group, #mob-spawning-group, #signage-group, .segmented-control[id^="meld-"]').forEach((group) => {
+  document.querySelectorAll('#gamemode-group, #world-type-group, #mob-spawning-group, #signage-group, #christmas-group, .segmented-control[id^="meld-"]').forEach((group) => {
     group.querySelectorAll(".segment").forEach((btn) => {
       btn.addEventListener("click", () => {
         group.querySelectorAll(".segment").forEach((b) => b.classList.remove("active"));
@@ -1674,11 +1697,10 @@ function initSettings() {
     prefetch: () => startGeneration(true, true),
     area: () => (selectedBBox && selectedBBox !== "0.000000 0.000000 0.000000 0.000000" ? selectedBBox : ""),
     plan: () => {
-      const mode = document.getElementById("generation-mode-select").value;
       return {
         worldScale: parseFloat(document.getElementById("scale-value-slider").value),
-        terrainEnabled: mode === "geo-terrain" || mode === "terrain-only",
-        skipOsmObjects: mode === "terrain-only",
+        // The mode as the run takes it, which Align's measured turn is kept under.
+        generationMode: document.getElementById("generation-mode-select").value,
         canopyHeightEnabled: document.getElementById("canopy-height-toggle").checked,
         lidarEnabled: liveLaser("lidar-toggle"),
         gardenDetailEnabled: liveLaser("garden-detail-toggle"),
@@ -1688,6 +1710,9 @@ function initSettings() {
         lidarMaxMb: lidarLimitMb(),
         overtureEnabled: document.getElementById("overture-toggle").checked,
         awsOnlyElevation: document.getElementById("aws-only-elevation-toggle").checked,
+        // A turned run reads the turned area; drawn shapes and One World turn their own.
+        rotationAngle: isOneWorldEnabled() || selectedShapes ? 0 : currentTurn().angle,
+        alignToStreets: !isOneWorldEnabled() && !selectedShapes && currentTurn().align,
         // A plan's flags: the next run's pending retry and skipped cells stay.
         flags: meldFlags({ oneWorld: false, java: true, caves: false, extendHeight: false, lods: false, plan: true }),
       };
@@ -1700,6 +1725,8 @@ function initSettings() {
   // A reloaded map comes back on Earth; restore whatever was picked.
   const bodyMapFrame = getMapFrame();
   if (bodyMapFrame) bodyMapFrame.addEventListener('load', pushBodyToMap);
+  // A reloaded map has lost the turned area too.
+  if (bodyMapFrame) bodyMapFrame.addEventListener('load', () => { turnShown = ''; refreshTurnPreview(); });
 
   // Laser data: the master switch greys its features, the limit is a segmented control.
   document.getElementById("lidar-toggle")?.addEventListener("change", refreshLidarRows);
@@ -1763,6 +1790,7 @@ function initSettings() {
         angle: val
       }, '*');
     }
+    refreshTurnPreview();
   }
   rotationInput.addEventListener("input", () => {
     updateRotation(parseFloat(rotationInput.value));
@@ -1775,9 +1803,9 @@ function initSettings() {
   // Align to Streets measures the turn from the buildings during generation; the angle waits at 0.
   const alignStreets = document.getElementById("align-streets-toggle");
   function refreshAlignStreets() {
-    if (alignStreets.disabled) return;          // One World holds both rows
+    if (alignStreets.disabled) return;          // greyed, it turns nothing
     if (alignStreets.checked && parseFloat(rotationInput.value) !== 0) updateRotation(0);
-    rotationInput.disabled = alignStreets.checked;
+    refreshTurnRows();
   }
   alignStreets.addEventListener("change", refreshAlignStreets);
   window.refreshAlignStreets = refreshAlignStreets;
@@ -1914,6 +1942,12 @@ function initSettings() {
   });
   refreshFacadeRows();
 
+  // Older versions have no facade panels and fewer extras, so those rows follow the version.
+  document.getElementById('mc-version-select')?.addEventListener('change', () => {
+    refreshFacadeRows();
+    refreshGameplayRows();
+  });
+
   function applyCustomTileUrl() {
     const raw = customTileInput.value.trim();
 
@@ -1966,6 +2000,8 @@ function initSettings() {
       if (available) return;
       const row = discordToggle.closest('.settings-row');
       if (row) row.style.display = 'none';
+      // The tile it shared a row with takes the whole row.
+      document.getElementById('telemetry-toggle')?.closest('.settings-row')?.classList.add('is-wide');
     }).catch(() => {});
   }
 
@@ -2293,20 +2329,26 @@ function refreshGameplayRows(format) {
   const mode = document.getElementById('generation-mode-select');
   const blueprint = !!mode && mode.value === 'blueprint';
   const packWhy = [[current === 'java', 'reason_java'], [!isOneWorldEnabled(), 'reason_not_one_world']];
+  // Built on what 1.20.2 brought to data packs; a Bedrock world has no Minecraft Version.
+  const newerWhy = [current !== 'java' || getMcVersion() !== '1.20.1', 'reason_mc_version_old'];
   const gate = (id, ...more) => {
     const reason = why(...packWhy, ...more);
     setSettingsRowAvailable(id, !reason, reason);
   };
-  gate('pause-menu-toggle');
-  gate('zombie-outbreak-toggle');
-  gate('disasters-toggle');
-  gate('discoveries-toggle', [earth, 'reason_earth']);
+  gate('zombie-outbreak-toggle', newerWhy);
+  gate('disasters-toggle', newerWhy);
+  // The discoveries and the pause menu's travel to them; off Earth only the credits remain.
+  gate('discoveries-toggle');
   gate('traffic-lights-toggle', [earth, 'reason_earth'], [!blueprint, 'reason_blueprint']);
   const carsWhy = why([current === 'java' || current === 'bedrock', 'reason_java_bedrock'],
-    [vehicles, 'reason_not_one_world'], [earth, 'reason_earth']);
+    [vehicles, 'reason_not_one_world'], [earth, 'reason_earth'], newerWhy);
   setSettingsRowAvailable('moving-cars-toggle', !carsWhy, carsWhy);
-  gate('pedestrians-toggle', [earth, 'reason_earth']);
-  const gravityWhy = why([!earth, 'reason_moon_mars'], ...packWhy);
+  // Its police cars are item models from 1.21.4, and chase you in the moving cars.
+  const policeWhy = carsWhy || why([current !== 'java' || getMcVersion() === '1.21.4', 'reason_mc_version'],
+    [gameplayToggle('moving-cars-toggle'), 'reason_moving_vehicles']);
+  setSettingsRowAvailable('police-chase-toggle', !policeWhy, policeWhy);
+  gate('pedestrians-toggle', [earth, 'reason_earth'], newerWhy);
+  const gravityWhy = why([!earth, 'reason_moon_mars'], ...packWhy, newerWhy);
   setSettingsRowAvailable('body-gravity-toggle', !gravityWhy, gravityWhy);
   // Last, as it reads whether the outbreak and the disasters are still available.
   refreshMobSpawningRow(current);
@@ -2337,6 +2379,11 @@ function getMobSpawning() {
   if (!mobSpawningAvailable()) return 'off';
   const btn = document.querySelector('#mob-spawning-group .segment.active');
   return btn ? btn.dataset.mobSpawning : 'off';
+}
+
+function initPoliceChaseGate() {
+  const cars = document.getElementById('moving-cars-toggle');
+  if (cars) cars.addEventListener('change', () => refreshGameplayRows());
 }
 
 function initMobSpawningLockout() {
@@ -3327,6 +3374,7 @@ function displayBboxInfoText(bboxText, shapes) {
     }
     window.arnisPreview3D?.onBboxCleared();
     refreshPrecomputeButton();
+    refreshTurnPreview();
     return;
   }
 
@@ -3356,6 +3404,7 @@ function displayBboxInfoText(bboxText, shapes) {
   // Hide any rendered mini 3D preview if the selection actually changed
   window.arnisPreview3D?.onBboxChanged(selectedBBox);
   refreshPrecomputeButton();
+  refreshTurnPreview();
 }
 
 let worldPath = "";
@@ -3867,7 +3916,11 @@ const ROW_REASONS = {
   reason_token: ['Enter a Mapillary Token.', 'mapillary-token'],
   reason_outbreak: ['Turn off Zombie Outbreak.', 'zombie-outbreak-toggle'],
   reason_disasters: ['Turn off Disasters.', 'disasters-toggle'],
+  reason_moving_vehicles: ['Turn on Moving Vehicles.', 'moving-cars-toggle'],
   reason_scale_laser: ['Set World Scale to 0.75 or more.', 'scale-value-slider'],
+  reason_mc_version: ['Set Minecraft Version to 1.21.4 and newer.', 'mc-version-select'],
+  reason_mc_version_old: ['Set Minecraft Version to 1.21.1 or newer.', 'mc-version-select'],
+  reason_climate_origin: ['Set Climate to Origin.', 'meld-climate-mode-group'],
 };
 
 // The key of the first check that fails, as [ok, key] pairs; null when all pass.
@@ -4038,6 +4091,7 @@ function refreshAdvancedRows() {
     'meld-tree-pack-dir-input', 'meld-overpass-input', 'meld-offline-toggle', 'meld-ram-budget-input', 'meld-threads-input']) row(id, true);
   for (const id of ['meld-road-detail-group', 'meld-props-group', 'meld-river-bed-group', 'meld-water-detail-group',
     'meld-climate-mode-group', 'meld-osm-source-group']) group(id, true);
+  refreshTurnRows();
   // Auto's page follows One World and Parallel cells, which these same changes move.
   refreshLayout();
 }
@@ -4124,6 +4178,7 @@ function pinControl(id, value) {
 // Settings the backend builds into Java worlds only.
 function refreshJavaOnlyRows(format) {
   const java = (format || selectedWorldFormat) === 'java';
+  refreshMcVersionRow(format);
   refreshLodRows(format);
   setSettingsRowAvailable('bake-lighting-toggle', java, 'reason_java');
   const signWhy = why([java, 'reason_java'], [selectedCelestialBody === 'earth', 'reason_earth']);
@@ -4165,8 +4220,7 @@ function applyOneWorldPins(info) {
   oneWorldPinned = true;
   const rotationInput = document.getElementById('rotation-angle-input');
   if (rotationInput && parseFloat(rotationInput.value) !== 0 && window.updateRotation) window.updateRotation(0);
-  setSettingsRowAvailable('rotation-angle-input', false, 'reason_not_one_world');
-  setSettingsRowAvailable('align-streets-toggle', false, 'reason_not_one_world');
+  refreshTurnRows();
   setSettingsRowAvailable('lowered-streets-toggle', false, 'reason_not_one_world');
   postToMap({ type: 'setRotationLocked', locked: true });
   syncShapesRect();
@@ -4194,9 +4248,8 @@ function releaseOneWorldPins() {
   pinControl('height-multiplier-slider', null);
   pinControl('disable-height-limit-toggle', null);
   pinGroundLevel(null);
-  setSettingsRowAvailable('rotation-angle-input', true);
-  setSettingsRowAvailable('align-streets-toggle', true);
   setSettingsRowAvailable('lowered-streets-toggle', true);
+  refreshTurnRows();
   if (window.refreshAlignStreets) window.refreshAlignStreets();
   restoreNaturalRows();
   postToMap({ type: 'setRotationLocked', locked: false });
@@ -4406,6 +4459,109 @@ function postToMap(message) {
     mapFrame.contentWindow.postMessage(message, '*');
   }
 }
+
+// ---- Turned selection: what Align to Streets or a typed angle builds, shown on the map ----
+
+function currentTurnBlocks() {
+  const climate = document.querySelector('#meld-climate-mode-group .segment.active')?.dataset.v;
+  return turnBlocks({
+    oneWorld: oneWorldPinned,
+    earth: selectedCelestialBody === 'earth',
+    perPositionClimate: meldOn() && climate === 'per-position',
+  });
+}
+
+// What the next run turns by, as the rows show it.
+function currentTurn() {
+  return turnChoice({
+    blocks: currentTurnBlocks(),
+    alignChecked: document.getElementById('align-streets-toggle')?.checked,
+    typed: document.getElementById('rotation-angle-input')?.value,
+  });
+}
+
+// Greys the typed angle and Align to Streets where a setting rules a turn out; the angle waits while Align measures it.
+function refreshTurnRows() {
+  const blocks = currentTurnBlocks();
+  setSettingsRowAvailable('align-streets-toggle', !blocks.align, blocks.align);
+  setSettingsRowAvailable('rotation-angle-input', !blocks.rotation, blocks.rotation);
+  const input = document.getElementById('rotation-angle-input');
+  if (input && currentTurn().align) {
+    // Align measures the angle, so a typed one goes as it does when Align is ticked.
+    if (parseFloat(input.value) !== 0 && window.updateRotation) window.updateRotation(0);
+    input.disabled = true;
+  }
+  refreshTurnPreview();
+}
+
+let turnRequest = null;   // the request the map should show
+let turnShown = '';       // its key, once asked for
+let turnBusy = false;
+let turnPending = false;  // a request came due while another was out
+let turnTimer = null;
+
+// What the next run would turn, or null when it builds the selection as it is.
+function turnRequestNow() {
+  const { align: alignOn, angle } = currentTurn();
+  const b = (selectedBBox || '').trim().split(/[,\s]+/).map(Number);
+  const area = b.length === 4 && b.every(Number.isFinite) && b[0] !== b[2] && b[1] !== b[3];
+  if (!area || selectedShapes || isOneWorldEnabled() || (!alignOn && Math.abs(angle) < 0.001)) return null;
+  const mode = document.getElementById('generation-mode-select').value;
+  return {
+    bounds: [Math.min(b[0], b[2]), Math.min(b[1], b[3]), Math.max(b[0], b[2]), Math.max(b[1], b[3])],
+    args: {
+      bboxText: selectedBBox,
+      worldScale: parseFloat(document.getElementById('scale-value-slider').value) || 1,
+      generationMode: mode,
+      celestialBodyName: selectedCelestialBody,
+      rotationAngle: alignOn ? 0 : angle,
+      alignToStreets: alignOn,
+      offline: offlineModeOn(),
+      flags: meldFlags({ oneWorld: false, java: true, caves: false, extendHeight: false, lods: false, plan: true, forKey: true }),
+    },
+  };
+}
+
+// Debounced; one request at a time, the newest wins.
+function refreshTurnPreview() {
+  const request = turnRequestNow();
+  const key = request ? JSON.stringify(request.args) : '';
+  if (key === turnShown) return;
+  turnShown = key;
+  clearTimeout(turnTimer);
+  turnRequest = request;
+  // The outline of an earlier selection or setting goes until the new one is known.
+  postToMap({ type: 'turnPreview' });
+  if (request) turnTimer = setTimeout(runTurnPreview, request.args.alignToStreets ? 600 : 100);
+}
+
+async function runTurnPreview() {
+  if (!turnRequest) return;
+  if (turnBusy) {
+    turnPending = true;
+    return;
+  }
+  const request = turnRequest;
+  turnBusy = true;
+  let corners = null;
+  try {
+    const r = await invoke('gui_turn_preview', request.args);
+    if (r && Array.isArray(r.corners) && r.corners.length === 4) corners = r.corners;
+  } catch (error) {
+    console.warn('Turn preview failed:', error);
+  } finally {
+    turnBusy = false;
+  }
+  if (turnRequest === request && corners) postToMap({ type: 'turnPreview', corners });
+  // A plan on show was made before the turn was known.
+  if (turnRequest === request && request.args.alignToStreets) refreshDataPlan();
+  if (turnPending) {
+    turnPending = false;
+    runTurnPreview();
+  }
+}
+window.refreshTurnPreview = refreshTurnPreview;
+document.addEventListener('change', () => refreshTurnPreview());
 
 // ---- Live mode: the One World on a local Minecraft server, generated around the players ----
 
@@ -4768,6 +4924,7 @@ async function startLive() {
     groundLevel: world && world.exists ? null : settings.groundLevel,
     generationMode: settings.generationMode,
     winterEnabled: settings.winterEnabled,
+    christmas: settings.christmas,
     postApocalypticEnabled: settings.postApocalypticEnabled,
     interiorEnabled: settings.interiorEnabled,
     fillgroundEnabled: settings.fillgroundEnabled,
@@ -4911,6 +5068,7 @@ function initOneWorld() {
       refreshOneWorldState();
       refreshGameplayRows();
       refreshWorldTypeRow();
+      refreshMcVersionRow();
       refreshWorldRulesRows();
       refreshFacadeRows();
     });
@@ -5008,6 +5166,7 @@ function readGenerationSettings(oneWorld) {
     groundLevel: groundLevel,
     generationMode: document.getElementById("generation-mode-select").value,
     winterEnabled: checked("winter-toggle"),
+    christmas: segment("christmas-group", "christmas", "auto"),
     postApocalypticEnabled: checked("post-apocalyptic-toggle"),
     interiorEnabled: checked("interior-toggle"),
     fillgroundEnabled: checked("fillground-toggle"),
@@ -5032,6 +5191,7 @@ function readGenerationSettings(oneWorld) {
     gamemode: segment("gamemode-group", "gamemode", "creative"),
     worldTime: worldTime,
     worldType: segment("world-type-group", "worldType", "void"),
+    mcVersion: getMcVersion(),
     mobSpawning: getMobSpawning(),
     mapItem: checked("map-item-toggle"),
     signage: segment("signage-group", "signage", "basic"),
@@ -5185,8 +5345,9 @@ async function startGeneration(confirmed = false, prewarm = false) {
     const telemetryConsent = window.getTelemetryConsent ? window.getTelemetryConsent() : false;
 
     // Get rotation angle; with Align to Streets the backend measures it from the buildings
-    var alignToStreets = !oneWorld && document.getElementById("align-streets-toggle").checked;
-    var rotationAngle = (oneWorld || alignToStreets) ? 0 : (parseFloat(document.getElementById("rotation-angle-input").value) || 0);
+    var turn = currentTurn();
+    var alignToStreets = !oneWorld && turn.align;
+    var rotationAngle = oneWorld ? 0 : turn.angle;
 
     const flags = meldFlags({
       oneWorld: oneWorld,
@@ -5216,10 +5377,11 @@ async function startGeneration(confirmed = false, prewarm = false) {
         alignToStreets: alignToStreets,
         loweredStreets: !oneWorld && document.getElementById("lowered-streets-toggle").checked,
         celestialBodyName: selectedCelestialBody,
-        pauseMenu: gameplayToggle('pause-menu-toggle'),
+        pauseMenu: gameplayToggle('discoveries-toggle'),
         discoveries: gameplayToggle('discoveries-toggle'),
         trafficLights: gameplayToggle('traffic-lights-toggle'),
         movingVehicles: gameplayToggle('moving-cars-toggle'),
+        policeChase: gameplayToggle('police-chase-toggle'),
         pedestrians: gameplayToggle('pedestrians-toggle'),
         zombieOutbreak: gameplayToggle('zombie-outbreak-toggle'),
         disasters: gameplayToggle('disasters-toggle'),

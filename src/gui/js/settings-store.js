@@ -41,11 +41,13 @@ const SETTINGS = [
   { id: 'measured-roofs-toggle', kind: 'checkbox', store: OWN },
   { id: 'lidar-limit-group', kind: 'segmented', store: OWN, valueAttr: 'data-lidar-limit' },
   { id: 'post-apocalyptic-toggle', kind: 'checkbox', store: OWN },
+  { id: 'christmas-group', kind: 'segmented', store: OWN, valueAttr: 'data-christmas' },
 
   // World
   { id: 'gamemode-group', kind: 'segmented', store: OWN, valueAttr: 'data-gamemode' },
   { id: 'world-time-slider', kind: 'number', store: OWN },
   { id: 'world-type-group', kind: 'segmented', store: OWN, valueAttr: 'data-world-type' },
+  { id: 'mc-version-select', kind: 'select', store: OWN },
   { id: 'mob-spawning-group', kind: 'segmented', store: OWN, valueAttr: 'data-mob-spawning' },
   { id: 'map-item-toggle', kind: 'checkbox', store: OWN },
   { id: 'custom-world-name-toggle', kind: 'checkbox', store: OWN },
@@ -58,11 +60,11 @@ const SETTINGS = [
   { id: 'signage-group', kind: 'segmented', store: OWN, valueAttr: 'data-signage' },
 
   // Gameplay
-  { id: 'pause-menu-toggle', kind: 'checkbox', store: OWN },
   { id: 'discoveries-toggle', kind: 'checkbox', store: OWN },
   { id: 'traffic-lights-toggle', kind: 'checkbox', store: OWN },
   { id: 'moving-cars-toggle', kind: 'checkbox', store: OWN },
   { id: 'pedestrians-toggle', kind: 'checkbox', store: OWN },
+  { id: 'police-chase-toggle', kind: 'checkbox', store: OWN },
   { id: 'zombie-outbreak-toggle', kind: 'checkbox', store: OWN },
   { id: 'disasters-toggle', kind: 'checkbox', store: OWN },
   { id: 'body-gravity-toggle', kind: 'checkbox', store: OWN },

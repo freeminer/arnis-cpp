@@ -559,10 +559,13 @@ impl Ground {
         let requested_bbox = *bbox;
         let bbox = &plan.bbox;
         let (world_w, world_h, grid_w, grid_h) = plan.dims;
-        // Canopy needs neither of the other two, so it downloads behind both.
+        // Canopy needs neither of the other two, so it downloads beside both. The elevation
+        // waits for it only where its source counts treetops as ground.
         std::thread::scope(|scope| {
-            let canopy_job = canopy_height
-                .then(|| scope.spawn(|| canopy::fetch_canopy_data(bbox, grid_w, grid_h)));
+            let mut canopy_job = canopy::CanopyJob::new(
+                canopy_height
+                    .then(|| scope.spawn(|| canopy::fetch_canopy_data(bbox, grid_w, grid_h))),
+            );
             let mut land_cover = if body.is_earth() {
                 let lc = land_cover::fetch_land_cover_data(bbox, grid_w, grid_h, plan.m_per_cell);
                 if lc.is_some() {
@@ -620,6 +623,7 @@ impl Ground {
                 (world_w, world_h, grid_w, grid_h),
                 frame.affine,
                 peaks,
+                &mut canopy_job,
                 (frame.pad_blocks > 0).then_some(crate::elevation::Seam {
                     pad: plan.pad,
                     origin: plan.origin,
@@ -636,7 +640,7 @@ impl Ground {
                     } else {
                         i32::MAX
                     };
-                    let mut canopy = canopy_job.and_then(|h| h.join().ok()).flatten();
+                    let mut canopy = canopy_job.into_data();
                     // Providers sample equal latitude steps.
                     if frame.mercator.is_some() {
                         let (top, bottom) = (bbox.max().lat(), bbox.min().lat());
@@ -699,7 +703,7 @@ impl Ground {
                     // Land cover we already fetched is discarded since it has no
                     // elevation grid to align against.
                     // Still has to be collected before the scope can close.
-                    drop(canopy_job.and_then(|h| h.join().ok()));
+                    drop(canopy_job.into_data());
                     Self {
                         elevation_enabled: false,
                         extended_ceiling: false,
@@ -1599,6 +1603,19 @@ impl Ground {
         self.rotation_mask = Some(mask);
     }
 
+    /// In a turned world, a block turned back onto the map and the area's extent there.
+    pub fn unturned(&self, x: i32, z: i32) -> Option<((f64, f64), [i32; 4])> {
+        let m = self.rotation_mask.as_ref()?;
+        let (dx, dz) = (f64::from(x) - m.cx, f64::from(z) - m.cz);
+        Some((
+            (
+                dx * m.cos + dz * m.neg_sin + m.cx,
+                -dx * m.neg_sin + dz * m.cos + m.cz,
+            ),
+            [m.orig_min_x, m.orig_min_z, m.orig_max_x, m.orig_max_z],
+        ))
+    }
+
     /// Returns `true` if the coordinate is inside the rotated original bbox.
     /// When no rotation was applied, always returns `true`.
     #[inline(always)]
@@ -2186,12 +2203,13 @@ pub fn settle_build_height(
         crate::world_editor::min_y(),
         crate::world_editor::world_max_y(),
     );
-    crate::world_utils::install_tall_datapack(dir, min_y, max_y)
+    crate::world_utils::install_tall_datapack(dir, min_y, max_y, args.mc_version)
         .map_err(|e| format!("Failed to install tall-world datapack: {e}"))?;
     println!(
-        "Note: added the tall-world datapack for Y {min_y} to {max_y} (Minecraft 1.21.4+). The \
+        "Note: added the tall-world datapack for Y {min_y} to {max_y} (Minecraft {}+). The \
          first load asks about experimental features, and the world can't be uploaded to \
-         Realms.{instead}"
+         Realms.{instead}",
+        args.mc_version.name()
     );
     Ok(())
 }
