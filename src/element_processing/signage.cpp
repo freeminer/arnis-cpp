@@ -1,4 +1,5 @@
 #include "signage.h"
+#include "fm_pistes.h"
 #include "../block_definitions.h"
 #include "../fm_native_signs.h"
 #include "../decals/font.h"
@@ -1042,7 +1043,7 @@ std::string SignageContext::summary(bool verbose) const
 
 std::shared_ptr<const decals::DecalRegistry> build_registry(
 		const std::vector<ProcessedElement> &elements, SignageLevel level,
-		decals::SignRegion region, double scale, int first_map_id)
+		decals::SignRegion region, double scale, int first_map_id, bool winter)
 {
 	if (level == SignageLevel::None)
 		return {};
@@ -1050,6 +1051,8 @@ std::shared_ptr<const decals::DecalRegistry> build_registry(
 			build_intersection_index(elements, scale));
 	std::set<decals::DecalKey> keys;
 	for (const auto &element : elements) {
+		for (auto &key : element_processing::pistes::decal_keys(element, region, winter))
+			keys.insert(std::move(key));
 		if (element.is_way()) {
 			const auto &way = element.as_way();
 			// Match Rust's key pre-pass: collect any tagged building way here.
@@ -1164,11 +1167,11 @@ std::shared_ptr<const decals::DecalRegistry> build_registry(
 std::shared_ptr<const SignageContext> build_context(
 		const std::vector<ProcessedElement> &elements, SignageLevel level,
 		decals::SignRegion region, double scale, const RoadMaskBitmap &carriageway,
-		int first_map_id)
+		int first_map_id, bool winter)
 {
 	if (level == SignageLevel::None)
 		return {};
-	auto registry = build_registry(elements, level, region, scale, first_map_id);
+	auto registry = build_registry(elements, level, region, scale, first_map_id, winter);
 	if (!registry)
 		return {};
 	auto context = std::make_shared<SignageContext>();

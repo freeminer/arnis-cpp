@@ -1,5 +1,9 @@
 #include "align.h"
 #include "../args.h"
+#include "../mode_filter.h"
+#include "../osm_parser.h"
+#include "../osm_tiles.h"
+#include "../projection/projection_spec.h"
 #include "../progress.h"
 
 #include <algorithm>
@@ -10,6 +14,9 @@
 #include <numbers>
 #include <sstream>
 #include <string_view>
+#include <mutex>
+#include <unordered_map>
+#include <memory>
 
 namespace arnis::map_transformation::align
 {
@@ -24,6 +31,12 @@ constexpr double MIN_TURN_DEG = 2.0;
 constexpr std::int64_t MIN_PIECE = 4;
 constexpr double MIN_LENGTH = 400.0;
 constexpr double MIN_GAIN = 0.15;
+constexpr double VOTE_SPAN_M = 2500.0;
+constexpr const char *FEW = "too few buildings in the tile archive";
+
+using Measured = std::pair<std::string, std::optional<Decision>>;
+std::mutex measured_mutex;
+std::optional<Measured> last_measured;
 
 struct Directions
 {
@@ -149,6 +162,113 @@ bool is_road(const tags_t &tags)
 	return it != tags.end() &&
 		   std::find(types.begin(), types.end(), it->second) != types.end();
 }
+
+Decision decide(const Args &args, const std::optional<Alignment> &alignment)
+{
+	const auto pct = [](double share) { return std::round(share * 100.0); };
+	if (args.climate_mode == climate::ClimateMode::PerPosition)
+		return {0.0, "Align to streets: not with the per-position climate, not turned",
+				"Not turned: per-position climate"};
+	if (!alignment)
+		return {0.0,
+				"Align to streets: too few buildings or streets to measure, not turned",
+				"Not turned: too few buildings"};
+	const auto &a = *alignment;
+	if (std::abs(a.turn) < MIN_TURN_DEG)
+		return {0.0,
+				"Align to streets: the buildings' main direction already follows the block grid, not turned",
+				"Not turned: already on the grid"};
+	if (a.rotation == 0.0) {
+		std::ostringstream message;
+		message << "Align to streets: turning " << std::fixed << std::setprecision(1)
+				<< a.turn << "° would put only " << static_cast<int>(pct(a.after))
+				<< "% of walls on the block grid instead of "
+				<< static_cast<int>(pct(a.before)) << "%, not turned";
+		return {0.0, message.str(), "Not turned: no clear direction"};
+	}
+	const char *what = a.source == Source::Buildings ? "walls" : "walls and streets";
+	std::ostringstream message;
+	message << "Align to streets: turned " << std::fixed << std::setprecision(1)
+			<< a.rotation << "°, " << static_cast<int>(pct(a.after)) << "% of " << what
+			<< " on the block grid (was " << static_cast<int>(pct(a.before)) << "%)";
+	std::ostringstream short_message;
+	short_message << "Aligned to streets: " << std::fixed << std::setprecision(1)
+				  << a.rotation << "°";
+	return {a.rotation, message.str(), short_message.str()};
+}
+
+std::string measure_key(const Args &args, const geographic::LLBBox &bbox)
+{
+	std::ostringstream out;
+	out << std::setprecision(17) << bbox.min().lat() << ',' << bbox.min().lng() << ','
+		<< bbox.max().lat() << ',' << bbox.max().lng() << ':'
+		<< static_cast<int>(args.projection) << ':' << args.scale << ':'
+		<< static_cast<int>(args.mode) << ':' << args.buildings << ':'
+		<< args.osm_tiles_url << ':' << static_cast<int>(args.climate_mode);
+	return out.str();
+}
+
+std::vector<ProcessedElement> raw_elements(const Args &args,
+		const coordinate_system::CoordTransformer &transformer,
+		const osm_parser::RawOsmDocument &data)
+{
+	std::unordered_map<std::uint64_t, std::pair<int, int>> nodes;
+	std::unordered_map<std::uint64_t, const osm_parser::RawWay *> ways;
+	nodes.reserve(data.nodes.size());
+	ways.reserve(data.ways.size());
+	for (const auto &node : data.nodes) {
+		if (!node.lat || !node.lon || !std::isfinite(*node.lat) ||
+				!std::isfinite(*node.lon) || *node.lat < -90.0 || *node.lat > 90.0 ||
+				*node.lon < -180.0 || *node.lon > 180.0)
+			continue;
+		const auto point =
+				transformer.transform_point(geographic::LLPoint(*node.lat, *node.lon));
+		nodes.emplace(node.id, std::pair{point.x, point.z});
+	}
+	for (const auto &way : data.ways)
+		ways.emplace(way.id, &way);
+
+	const auto make_way = [&](std::uint64_t id, const std::vector<std::uint64_t> &refs,
+								  const tags_t &tags) {
+		ProcessedWay way;
+		way.id = id;
+		way.tags = tags;
+		way.nodes.reserve(refs.size());
+		for (const auto ref : refs) {
+			const auto it = nodes.find(ref);
+			if (it != nodes.end())
+				way.nodes.push_back({ref, {}, it->second.first, it->second.second});
+		}
+		return way;
+	};
+
+	std::vector<ProcessedElement> elements;
+	elements.reserve(data.ways.size() + data.relations.size());
+	for (const auto &way : data.ways) {
+		if (!is_building(way.tags) && !is_road(way.tags))
+			continue;
+		elements.emplace_back(make_way(way.id, way.node_refs, way.tags));
+	}
+	for (const auto &relation : data.relations) {
+		if (!is_building(relation.tags))
+			continue;
+		ProcessedRelation processed{};
+		processed.id = relation.id;
+		processed.tags = relation.tags;
+		for (const auto &member : relation.members) {
+			if (member.type != "way" || member.role != "outer")
+				continue;
+			const auto way = ways.find(member.ref);
+			if (way != ways.end())
+				processed.members.emplace_back(
+						make_way(member.ref, way->second->node_refs, {}),
+						ProcessedMemberRole::Outer);
+		}
+		elements.emplace_back(std::move(processed));
+	}
+	mode_filter::retain_for_mode(elements, args.mode, args.buildings);
+	return elements;
+}
 } // namespace
 
 std::optional<Alignment> street_alignment(
@@ -195,7 +315,7 @@ std::optional<Alignment> street_alignment(
 void settle(Args &args, const std::vector<ProcessedElement> &elements,
 		const cartesian::XZBBox &area)
 {
-	if (!args.align_to_streets)
+	if (!args.align_to_streets || args.turn_measured)
 		return;
 	if (args.skip_osm()) {
 		no_map(args);
@@ -239,6 +359,97 @@ void settle(Args &args, const std::vector<ProcessedElement> &elements,
 	}
 	std::cout << full << '\n';
 	progress::emit_gui_progress_update(progress::MESSAGE_ONLY, short_message);
+}
+
+bool measures_before_fetch(const Args &args)
+{
+	return args.align_to_streets && !args.shapes && !args.one_world_enabled() &&
+		   !args.file && !args.skip_osm() && !args.no_tile_archive &&
+		   !args.osm_tiles_url.empty();
+}
+
+geographic::LLBBox vote_window(const geographic::LLBBox &bbox)
+{
+	const auto &lo = bbox.min();
+	const auto &hi = bbox.max();
+	const double lat = (lo.lat() + hi.lat()) * 0.5;
+	const double lng = (lo.lng() + hi.lng()) * 0.5;
+	const double half_lat =
+			std::min(VOTE_SPAN_M * 0.5 / 111'195.0, (hi.lat() - lo.lat()) * 0.5);
+	const double metres_per_lng =
+			111'195.0 * std::max(1e-6, std::cos(lat * (std::numbers::pi / 180.0)));
+	const double half_lng =
+			std::min(VOTE_SPAN_M * 0.5 / metres_per_lng, (hi.lng() - lo.lng()) * 0.5);
+	return geographic::LLBBox(
+			lat - half_lat, lng - half_lng, lat + half_lat, lng + half_lng);
+}
+
+std::optional<Decision> measure_selection(
+		const Args &args, const geographic::LLBBox &bbox, std::string *error)
+{
+	const auto key = measure_key(args, bbox);
+	{
+		std::lock_guard lock(measured_mutex);
+		if (last_measured && last_measured->first == key) {
+			if (!last_measured->second && error)
+				*error = FEW;
+			return last_measured->second;
+		}
+	}
+	if (args.offline) {
+		if (error)
+			*error = "offline mode does not permit an alignment archive fetch";
+		return std::nullopt;
+	}
+	const auto window = vote_window(bbox);
+	std::string fetch_error;
+	const auto data = osm_tiles::fetch_data_from_tiles_quietly(
+			window, args.osm_tiles_url, args.scale, &fetch_error);
+	if (!data) {
+		if (error)
+			*error = fetch_error.empty() ? "tile archive is unavailable" : fetch_error;
+		return std::nullopt;
+	}
+	std::optional<Decision> decision;
+	try {
+		const auto [transformer, rect] =
+				projection::ProjectionSpec::from_args(args).transformer(window);
+		const auto area = cartesian::XZBBox::rect_from_min_max(
+				rect.min().x, rect.min().z, rect.max().x, rect.max().z);
+		const auto elements = raw_elements(args, transformer, *data);
+		if (const auto alignment = street_alignment(elements, area))
+			decision = decide(args, alignment);
+	} catch (const std::exception &e) {
+		if (error)
+			*error = e.what();
+		return std::nullopt;
+	}
+	{
+		std::lock_guard lock(measured_mutex);
+		last_measured = Measured{key, decision};
+	}
+	if (!decision && error)
+		*error = FEW;
+	else if (error)
+		error->clear();
+	return decision;
+}
+
+void settle_selection(Args &args, const geographic::LLBBox &bbox)
+{
+	if (!measures_before_fetch(args))
+		return;
+	std::string error;
+	const auto decision = measure_selection(args, bbox, &error);
+	if (!decision) {
+		std::cout << "Align to streets: not measured ahead of the download (" << error
+				  << "); the downloaded map decides\n";
+		return;
+	}
+	args.turn_measured = true;
+	args.rotation = decision->rotation;
+	std::cout << decision->full << '\n';
+	progress::emit_gui_progress_update(progress::MESSAGE_ONLY, decision->short_message);
 }
 
 void no_map(const Args &args)

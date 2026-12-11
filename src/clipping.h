@@ -21,6 +21,10 @@ void mark_cut_ends(std::vector<ProcessedNode> &nodes,
 // acquire an artificial flood-fillable ring.
 std::vector<ProcessedNode> clip_way_to_bbox(
 		const std::vector<ProcessedNode> &, const XZBBox &);
+// Clip a route as a line even when its endpoints close a loop. Unlike polygon
+// clipping this never invents a closing chord along the bbox edge.
+std::vector<ProcessedNode> clip_line_to_bbox(
+		const std::vector<ProcessedNode> &, const XZBBox &);
 std::vector<ProcessedNode> clip_way_to_bbox_owned(
 		std::vector<ProcessedNode>, const XZBBox &);
 std::optional<std::vector<ProcessedNode>> clip_water_ring_to_bbox(

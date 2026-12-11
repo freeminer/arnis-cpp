@@ -35,9 +35,24 @@ struct SourceRow
 
 struct SourcePixels
 {
+	struct SurfaceLattice
+	{
+		std::size_t step{1}, cols{}, rows{};
+		std::vector<std::uint8_t> values;
+		bool at(std::size_t x, std::size_t z) const;
+	};
+
 	std::vector<SourceRow> rows;
+	std::optional<SurfaceLattice> surface;
 	std::size_t height() const { return rows.size(); }
 	const SourceRow &row(std::size_t index) const { return rows[index]; }
+	static std::pair<std::size_t, std::size_t> lattice_dims(
+			std::size_t width, std::size_t height, std::size_t step);
+	void mark_surface_model(std::size_t width, std::size_t step,
+			const std::vector<std::uint8_t> &values, float surface_metres);
+	bool knows_surface_model() const { return surface.has_value(); }
+	bool any_surface_model() const;
+	double surface_share(std::size_t x, std::size_t z) const;
 };
 
 struct ElevationData

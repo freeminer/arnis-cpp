@@ -57,6 +57,20 @@ std::pair<double, double> CoordTransformer::transform_point_f64(
 		   rz = len_lat_ == 0 ? 0 : 1 - (p.lat() - min_lat_) / len_lat_;
 	return {rx * sx_, rz * sz_};
 }
+::arnis::geographic::LLPoint CoordTransformer::untransform_point_f64(
+		double x, double z) const
+{
+	if (mercator_) {
+		const double lng = origin_lng_ + x / (R * cos_ref_ * scale_) * 180.0 / PI;
+		const double mercator_y = (z_offset_ - z) / (R * cos_ref_ * scale_);
+		const double lat =
+				(2.0 * std::atan(std::exp(mercator_y)) - PI / 2.0) * 180.0 / PI;
+		return {lat, lng};
+	}
+	const double lng = min_lng_ + (sx_ == 0.0 ? 0.0 : x / sx_) * len_lng_;
+	const double lat = min_lat_ + (sz_ == 0.0 ? 0.0 : 1.0 - z / sz_) * len_lat_;
+	return {lat, lng};
+}
 ::arnis::cartesian::XZPoint CoordTransformer::transform_point(
 		::arnis::geographic::LLPoint p) const
 {

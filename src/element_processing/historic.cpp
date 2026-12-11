@@ -943,10 +943,14 @@ void generate_pyramid(WorldEditor &editor, const ProcessedWay &element, const Ar
 			element.tags.get("building") == "ruins" || element.tags.get("ruins") == "yes";
 	const auto tag_metres = [&element](const char *key) -> std::optional<double> {
 		auto text = element.tags.get(key);
-		while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back())))
+		while (!text.empty() && text.back() == 'm')
 			text.pop_back();
-		if (!text.empty() && (text.back() == 'm' || text.back() == 'M'))
+		while (!text.empty() &&
+				std::isspace(static_cast<unsigned char>(text.back())))
 			text.pop_back();
+		while (!text.empty() &&
+				std::isspace(static_cast<unsigned char>(text.front())))
+			text.erase(text.begin());
 		if (const auto value = strict_parse::f64(text);
 				value && std::isfinite(*value) && *value > 0.0)
 			return value;

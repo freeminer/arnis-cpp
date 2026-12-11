@@ -353,6 +353,106 @@ void blank_plate(Canvas &canvas, std::uint8_t color)
 			6, 6, int(TILE) - 12, int(TILE) - 12, 22, 3, darker(color));
 }
 
+namespace
+{
+std::uint8_t piste_colour(PisteColour colour)
+{
+	using namespace colors;
+	switch (colour) {
+	case PisteColour::Green:
+		return SIGN_GREEN;
+	case PisteColour::Blue:
+		return BLUE;
+	case PisteColour::Red:
+		return BRIGHT_RED;
+	case PisteColour::Black:
+		return NEAR_BLACK;
+	case PisteColour::Orange:
+		return ORANGE;
+	case PisteColour::Yellow:
+		return YELLOW;
+	}
+	return NEAR_BLACK;
+}
+
+void piste_symbol(Canvas &canvas, PisteSymbol symbol, int cx, int cy)
+{
+	using namespace colors;
+	const auto diamond = [&](int x, int radius) {
+		canvas.polygon(
+				{{float(x), float(cy - radius)}, {float(x + radius), float(cy)},
+						{float(x), float(cy + radius)}, {float(x - radius), float(cy)}},
+				NEAR_BLACK);
+	};
+	switch (symbol) {
+	case PisteSymbol::GreenCircle:
+		canvas.disc(cx, cy, 36, SIGN_GREEN);
+		break;
+	case PisteSymbol::BlueSquare:
+		canvas.fill_rect(cx - 30, cy - 30, 60, 60, BLUE);
+		break;
+	case PisteSymbol::BlackDiamond:
+		diamond(cx, 40);
+		break;
+	case PisteSymbol::DoubleBlackDiamond:
+		diamond(cx - 18, 24);
+		diamond(cx + 18, 24);
+		break;
+	case PisteSymbol::OrangeOval:
+		canvas.rounded_rect(cx - 40, cy - 26, 80, 52, 26, ORANGE);
+		break;
+	}
+}
+} // namespace
+
+void piste_board(Canvas &canvas, PisteMark mark, const std::string &number,
+		const std::string &name)
+{
+	using namespace colors;
+	const int w = int(canvas.width), h = int(canvas.height);
+	const bool symbol = mark.kind == PisteMark::Kind::Symbol;
+	const auto plate = symbol ? WHITE : piste_colour(mark.colour);
+	const auto fg = symbol || mark.colour == PisteColour::Yellow ||
+									mark.colour == PisteColour::Orange
+							? NEAR_BLACK
+							: WHITE;
+	const auto border = symbol ? NEAR_BLACK : WHITE;
+	canvas.rounded_rect(4, 4, w - 8, h - 8, 10, plate);
+	canvas.stroke_rounded_rect(4, 4, w - 8, h - 8, 10, 4, border);
+	const bool badge = !number.empty() || symbol;
+	const int text_x0 = badge ? h : 14;
+	if (symbol) {
+		piste_symbol(canvas, mark.symbol, h / 2, h / 2);
+		if (!number.empty()) {
+			const auto ink = mark.symbol == PisteSymbol::OrangeOval ? NEAR_BLACK : WHITE;
+			if (auto layout = font::fit_text(number, 40, 30, FontSize::S28, false))
+				layout->draw_centered(canvas, h / 2, h / 2, ink);
+		}
+	} else if (!number.empty()) {
+		if (auto layout = font::fit_text(number, h - 28, h - 28, FontSize::S64, false))
+			layout->draw_centered(canvas, h / 2, h / 2, fg);
+		canvas.fill_rect(h - 2, 18, 4, h - 36, fg);
+	}
+	if (!name.empty()) {
+		const int x0 = text_x0 + 8, x1 = w - 16;
+		if (auto layout = fit_or_abbreviate(name, x1 - x0, h - 28, FontSize::S44, true))
+			layout->draw_centered(canvas, (x0 + x1) / 2, h / 2, fg);
+	}
+}
+
+void piste_marker(Canvas &canvas, PisteColour colour, const std::string &number)
+{
+	using namespace colors;
+	const int center = int(TILE) / 2;
+	const auto fg = colour == PisteColour::Yellow || colour == PisteColour::Orange
+							? NEAR_BLACK
+							: WHITE;
+	canvas.disc(center, center, 60, WHITE);
+	canvas.disc(center, center, 54, piste_colour(colour));
+	if (auto layout = font::fit_text(number, 84, 70, FontSize::S64, false))
+		layout->draw_centered(canvas, center, center, fg);
+}
+
 void traffic_sign(Canvas &canvas, TrafficSign sign)
 {
 	using namespace colors;

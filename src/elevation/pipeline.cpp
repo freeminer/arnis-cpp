@@ -8,6 +8,7 @@
 #include "../world_editor/floor_state.h"
 #include "selector.h"
 #include "detail.h"
+#include "surface_model.h"
 
 #include <algorithm>
 #include <cmath>
@@ -235,7 +236,8 @@ ProcessedElevationData process_elevation_data(const geographic::LLBBox &bbox,
 		std::optional<HeightBand> taller_band, bool force_extended_height,
 		std::optional<std::size_t> seam_pad,
 		const std::function<std::vector<TallModel>()> &late_overture,
-		std::optional<std::pair<std::int64_t, std::int64_t>> one_world_origin)
+		std::optional<std::pair<std::int64_t, std::int64_t>> one_world_origin,
+		const std::function<const canopy::CanopyData *()> &canopy_data)
 {
 	const auto grid_height = raw.heights.size();
 	const auto grid_width = grid_height ? raw.heights.front().size() : 0;
@@ -263,6 +265,14 @@ ProcessedElevationData process_elevation_data(const geographic::LLBBox &bbox,
 	}
 	fill_nan_values(raw.heights);
 	report(progress, 14.0, "Processing elevation...");
+	// Like Rust, remove buildings and canopy only where the provider identifies a
+	// radar surface model, and before land-cover smoothing. One World seams stay
+	// untouched so adjacent areas cannot lower their shared edge differently.
+	if (raw.source_pixels && raw.source_pixels->any_surface_model() &&
+			(!seam_pad || *seam_pad == 0))
+		take_out_surface(raw.heights, bbox, terrain_hints.buildings,
+				canopy_data ? canopy_data() : nullptr, land_cover, *raw.source_pixels,
+				meters_per_cell);
 
 	if (land_cover) {
 		const double sigma_cells =
@@ -469,7 +479,8 @@ ProcessedElevationData fetch_elevation_data(Selector &selector,
 		std::optional<HeightBand> taller_band, bool force_extended_height,
 		std::optional<std::size_t> seam_pad,
 		const std::function<std::vector<TallModel>()> &late_overture,
-		std::optional<std::pair<std::int64_t, std::int64_t>> one_world_origin)
+		std::optional<std::pair<std::int64_t, std::int64_t>> one_world_origin,
+		const std::function<const canopy::CanopyData *()> &canopy_data)
 {
 	report(progress, 10.0, "Downloading elevation data...");
 	const auto &minimum = bbox.min();
@@ -487,7 +498,7 @@ ProcessedElevationData fetch_elevation_data(Selector &selector,
 			ground_level, min_ground_level, disable_height_limit, extended_max_y,
 			repair_earth, land_cover, affine, progress, std::move(terrain_hints),
 			auto_height, taller_band, force_extended_height, seam_pad, late_overture,
-			one_world_origin);
+			one_world_origin, canopy_data);
 	return out;
 }
 

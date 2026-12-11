@@ -1044,6 +1044,121 @@ TerrainHints terrain_hints_in(const osm_parser::RawOsmDocument &data, double sca
 		hints.tall_structures = tall_structures_in(data, scale);
 		hints.stations = station_hints_in(data);
 	}
+	if (include_graded) {
+		const auto above_ground = [](const tags_t &tags) {
+			const auto building = tags.find("building");
+			const auto part = tags.find("building:part");
+			const auto kind = building != tags.end() ? building->second
+							  : part != tags.end()	 ? part->second
+													 : std::string{};
+			if (kind.empty() || kind == "no" || kind == "roof" || kind == "bridge" ||
+					kind == "construction")
+				return false;
+			if (const auto location = tags.find("location");
+					location != tags.end() && location->second == "underground")
+				return false;
+			if (const auto layer = tags.find("layer"); layer != tags.end()) {
+				try {
+					if (std::stoi(layer->second) < 0)
+						return false;
+				} catch (...) {
+				}
+			}
+			return true;
+		};
+		const auto height_of = [](const tags_t &tags) {
+			if (const auto mapped =
+							buildings::mapped_walls_m(tags, buildings::HeightHint{});
+					mapped && std::isfinite(mapped->first) && mapped->first > 0.0)
+				return mapped->first;
+			return SURFACE_MODEL_UNMAPPED_HEIGHT_M;
+		};
+		struct WayCandidate
+		{
+			const osm_parser::RawWay *way;
+			double height;
+		};
+		struct RelationCandidate
+		{
+			const osm_parser::RawRelation *relation;
+			double height;
+		};
+		std::vector<WayCandidate> ways;
+		std::vector<RelationCandidate> relations;
+		std::unordered_map<std::uint64_t, const osm_parser::RawWay *> ways_by_id;
+		ways_by_id.reserve(data.ways.size());
+		for (const auto &way : data.ways)
+			ways_by_id.emplace(way.id, &way);
+		std::unordered_set<std::uint64_t> relation_member_ways;
+		std::vector<std::uint64_t> node_ids;
+		for (const auto &relation : data.relations) {
+			const auto type = relation.tags.find("type");
+			if (type == relation.tags.end() || type->second != "multipolygon" ||
+					!above_ground(relation.tags))
+				continue;
+			bool has_outer = false;
+			for (const auto &member : relation.members)
+				if (member.type == "way" &&
+						(member.role.empty() || member.role == "outer" ||
+								member.role == "inner")) {
+					relation_member_ways.insert(member.ref);
+					has_outer |= member.role.empty() || member.role == "outer";
+					if (const auto way = ways_by_id.find(member.ref);
+							way != ways_by_id.end())
+						node_ids.insert(node_ids.end(), way->second->node_refs.begin(),
+								way->second->node_refs.end());
+				}
+			if (has_outer)
+				relations.push_back({&relation, height_of(relation.tags)});
+		}
+		for (const auto &way : data.ways) {
+			if (relation_member_ways.contains(way.id) || !above_ground(way.tags))
+				continue;
+			ways.push_back({&way, height_of(way.tags)});
+			node_ids.insert(node_ids.end(), way.node_refs.begin(), way.node_refs.end());
+		}
+		if (!ways.empty() || !relations.empty()) {
+			std::sort(node_ids.begin(), node_ids.end());
+			node_ids.erase(std::unique(node_ids.begin(), node_ids.end()), node_ids.end());
+			std::unordered_map<std::uint64_t, std::pair<double, double>> coordinates;
+			coordinates.reserve(node_ids.size());
+			for (const auto &node : data.nodes) {
+				if (!node.lat || !node.lon ||
+						!std::binary_search(node_ids.begin(), node_ids.end(), node.id))
+					continue;
+				coordinates.emplace(node.id, std::pair{*node.lat, *node.lon});
+			}
+			for (const auto &candidate : ways) {
+				std::vector<std::pair<double, double>> ring;
+				ring.reserve(candidate.way->node_refs.size());
+				for (const auto id : candidate.way->node_refs)
+					if (const auto it = coordinates.find(id); it != coordinates.end())
+						ring.push_back(it->second);
+				if (ring.size() >= 3)
+					hints.buildings.push({std::move(ring)}, candidate.height);
+			}
+			for (const auto &candidate : relations) {
+				std::vector<std::vector<std::uint64_t>> outer_ids, inner_ids;
+				for (const auto &member : candidate.relation->members) {
+					if (member.type != "way")
+						continue;
+					const auto way = ways_by_id.find(member.ref);
+					if (way == ways_by_id.end())
+						continue;
+					if (member.role == "inner")
+						inner_ids.push_back(way->second->node_refs);
+					else if (member.role.empty() || member.role == "outer")
+						outer_ids.push_back(way->second->node_refs);
+				}
+				auto rings = stitch_geo_rings(std::move(outer_ids), coordinates);
+				auto inner = stitch_geo_rings(std::move(inner_ids), coordinates);
+				rings.insert(rings.end(), std::make_move_iterator(inner.begin()),
+						std::make_move_iterator(inner.end()));
+				if (!rings.empty())
+					hints.buildings.push(rings, candidate.height);
+			}
+		}
+	}
 	hints.overture_follows = overture_follows;
 	return hints;
 }

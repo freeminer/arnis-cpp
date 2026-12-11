@@ -5,6 +5,7 @@
 #include "survey/place.h"
 #include "element_processing/bush.h"
 #include "element_processing/swimming_pools.h"
+#include "element_processing/fm_pistes.h"
 #include "element_processing/field_texture.h"
 #include "element_processing/surfaces.h"
 #include "land_cover/land_cover.h"
@@ -1646,6 +1647,7 @@ void generate_ground_region(WorldEditor &editor, const Args &args, const XZBBox 
 							editor.ground && editor.ground->has_land_cover();
 					const std::uint8_t cover_here =
 							has_cover ? editor.ground->cover_class(relative) : 0;
+					const auto piste = editor.piste_ground(x, z);
 					const bool street_here = has_cover &&
 											 cover_here == land_cover::LC_BUILT_UP &&
 											 street_side(editor, x, z);
@@ -1673,7 +1675,7 @@ void generate_ground_region(WorldEditor &editor, const Args &args, const XZBBox 
 							!(has_cover &&
 									(cover_here == land_cover::LC_BARE ||
 											cover_here == land_cover::LC_SNOW_ICE));
-					if (steep_override || !has_existing_stone) {
+					if (steep_override || piste || !has_existing_stone) {
 						const bool blend_is_water =
 								has_cover &&
 								editor.ground->water_blend_is_water(relative);
@@ -1898,12 +1900,20 @@ void generate_ground_region(WorldEditor &editor, const Args &args, const XZBBox 
 									gardened = false;
 								}
 							}
+							if (piste) {
+								surface = SNOW_BLOCK;
+								climate_under = SNOW_BLOCK;
+								cropland_plot.reset();
+								gardened = false;
+							}
 							// Select snow before the protected/absent-only surface write, so
 							// mapped roads and structures are not overwritten by a later cap.
 							if ((snow.is_block() ||
 										(!snow.is_none() &&
 												terrain_surface::is_ice(surface))) &&
 									!blend_is_water && surface != WATER)
+								surface = SNOW_BLOCK;
+							if (piste)
 								surface = SNOW_BLOCK;
 							const bool garden_laid =
 									gardened && surface != SNOW_BLOCK &&
@@ -1924,10 +1934,18 @@ void generate_ground_region(WorldEditor &editor, const Args &args, const XZBBox 
 								editor.set_block_if_absent_absolute(
 										surface, x, ground_y, z);
 							}
+							if (piste) {
+								std::optional<double> rise;
+								if (terrain_enabled && editor.ground)
+									rise = editor.ground->level_exact(relative) -
+										   ground_y + .5;
+								element_processing::pistes::lay_snow(
+										editor, x, ground_y, z, rise, *piste);
+							}
 							bool surface_is_water = editor.check_for_block_type_absolute(
 									x, ground_y, z, WATER);
 							int street_shift = 0;
-							if (!surface_is_water &&
+							if (!surface_is_water && !piste &&
 									!building_footprints.contains(x, z)) {
 								static constexpr std::array<std::pair<int, int>, 4>
 										side_offsets{{{0, -1}, {0, 1}, {1, 0}, {-1, 0}}};
@@ -2036,8 +2054,8 @@ void generate_ground_region(WorldEditor &editor, const Args &args, const XZBBox 
 
 							// Rust places snow before vegetation; the layer occupies the open
 							// space above ground and therefore suppresses plants on that column.
-							if (!place_esa_water && !planetary && editor.ground &&
-									!blend_is_water &&
+							if (!place_esa_water && !planetary && !piste &&
+									editor.ground && !blend_is_water &&
 									!editor.check_for_block_type_absolute(
 											x, ground_y, z, WATER)) {
 								const auto surface_block =

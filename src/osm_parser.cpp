@@ -544,7 +544,8 @@ StyleHint building_style_hint(const tags_t &tags)
 						"romanesque", "neoromanesque", "romanesquerevival", "victorian",
 						"georgian", "federal", "italianate", "beauxarts",
 						"wilhelminianstyle", "queenanne", "brutalist", "constructivism",
-						"stalinistneoclassicism"}))
+						"stalinistneoclassicism", "stalinist", "stalinistempire",
+						"socialistclassicism", "socialistrealism"}))
 		return StyleHint::Masonry;
 	if (modern_arch)
 		return StyleHint::Contemporary;
@@ -643,9 +644,11 @@ ArchEra building_arch_era_dated(const tags_t &tags, std::optional<std::int32_t> 
 				"greekrevival", "baroque", "neobaroque", "rococo", "barocco",
 				"historicism", "eclectic", "renaissance", "neorenaissance", "romanesque",
 				"neoromanesque", "romanesquerevival", "victorian", "georgian", "federal",
-				"italianate", "beauxarts", "wilhelminianstyle", "queenanne"}))
+				"italianate", "beauxarts", "wilhelminianstyle", "queenanne",
+				"stalinistneoclassicism", "stalinist", "stalinistempire",
+				"socialistclassicism", "socialistrealism"}))
 		return ArchEra::HistoricOrnate;
-	if (matches({"brutalist", "constructivism", "stalinistneoclassicism"}))
+	if (matches({"brutalist", "constructivism"}))
 		return ArchEra::PostWarPanel;
 	if (matches({"modern", "contemporary", "modernism", "functionalism", "newobjectivity",
 				"postmodern", "bauhaus"}))

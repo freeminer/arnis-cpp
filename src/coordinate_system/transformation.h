@@ -25,6 +25,7 @@ public:
 	double scale_factor_x() const { return sx_; }
 	double scale_factor_z() const { return sz_; }
 	std::pair<double, double> transform_point_f64(::arnis::geographic::LLPoint p) const;
+	::arnis::geographic::LLPoint untransform_point_f64(double x, double z) const;
 	::arnis::cartesian::XZPoint transform_point(::arnis::geographic::LLPoint p) const;
 	::arnis::XZBBoxShape::Polygons transform_shapes(
 			const ::arnis::LLShapes &shapes) const;

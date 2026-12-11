@@ -25,6 +25,8 @@ std::pair<std::uint32_t, std::uint32_t> DecalKey::dims() const
 					return {1, 2};
 				if constexpr (std::is_same_v<Key, LocalMapKey>)
 					return {2, 2};
+				if constexpr (std::is_same_v<Key, PisteBoardKey>)
+					return {2, 1};
 				return {1, 1};
 			},
 			*this);

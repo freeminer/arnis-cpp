@@ -1289,20 +1289,61 @@ Block resolve_schem_block(const std::string &name)
 			"chiseled_bookshelf_north", "chiseled_bookshelf_south",
 			"chiseled_bookshelf_west", "deepslate_bricks", "green_stained_hardened_clay",
 			"jungle_fence_gate", "jungle_log", "mangrove_log", "mangrove_propagule",
-			"mangrove_roots", "moss_carpet", "muddy_mangrove_roots", "oak_planks",
-			"oak_stairs", "pale_oak_leaves", "pale_oak_log", "pale_oak_wood", "rail",
-			"redstone_lamp", "stripped_acacia_log", "stripped_acacia_wood",
-			"stripped_bamboo_block", "stripped_birch_log", "stripped_birch_wood",
-			"stripped_cherry_log", "stripped_cherry_wood", "stripped_dark_oak_log",
-			"stripped_dark_oak_wood", "stripped_jungle_log", "stripped_jungle_wood",
-			"stripped_mangrove_log", "stripped_mangrove_wood", "stripped_oak_log",
-			"stripped_oak_wood", "stripped_pale_oak_log", "stripped_pale_oak_wood",
-			"stripped_spruce_log", "stripped_spruce_wood", "vine", "warped_hyphae",
-			"warped_stem"};
+			"mangrove_roots", "moss_carpet", "muddy_mangrove_roots", "oak_stairs",
+			"pale_oak_leaves", "pale_oak_log", "pale_oak_wood", "rail", "redstone_lamp",
+			"stripped_acacia_log", "stripped_acacia_wood", "stripped_bamboo_block",
+			"stripped_birch_log", "stripped_birch_wood", "stripped_cherry_log",
+			"stripped_cherry_wood", "stripped_dark_oak_log", "stripped_dark_oak_wood",
+			"stripped_jungle_log", "stripped_jungle_wood", "stripped_mangrove_log",
+			"stripped_mangrove_wood", "stripped_oak_log", "stripped_oak_wood",
+			"stripped_pale_oak_log", "stripped_pale_oak_wood", "stripped_spruce_log",
+			"stripped_spruce_wood", "vine", "warped_hyphae", "warped_stem"};
 	if (rust_unmapped_aliases.contains(n))
 		return AIR;
 	if (n == "air" || n == "cave_air")
 		return AIR;
+	// Keep the supported palette entries in sync with Rust's
+	// `map_structure_block`; these are used by the bundled landmark schematics.
+	if (n == "bricks")
+		return BRICK;
+	if (n == "dark_oak_door")
+		return DARK_OAK_DOOR_LOWER;
+	if (n == "deepslate_tile_stairs")
+		return DEEPSLATE_TILE_STAIRS;
+	if (n == "dripstone_block")
+		return DRIPSTONE_BLOCK;
+	if (n == "fern")
+		return FERN;
+	if (n == "oxeye_daisy")
+		return OXEYE_DAISY;
+	if (n == "pale_oak_fence")
+		return PALE_OAK_FENCE;
+	if (n == "pale_oak_planks")
+		return PALE_OAK_PLANKS;
+	if (n == "polished_granite_stairs")
+		return POLISHED_GRANITE_STAIRS;
+	if (n == "blue_wool")
+		return BLUE_WOOL;
+	if (n == "red_wool")
+		return RED_WOOL;
+	if (n == "white_wool")
+		return WHITE_WOOL;
+	if (n == "white_terracotta")
+		return WHITE_TERRACOTTA;
+	if (n == "smooth_sandstone_slab")
+		return SMOOTH_SANDSTONE_SLAB;
+	if (n == "waxed_exposed_copper")
+		return WAXED_EXPOSED_COPPER;
+	if (n == "waxed_exposed_copper_door")
+		return WAXED_EXPOSED_COPPER_DOOR;
+	if (n == "waxed_exposed_copper_grate")
+		return WAXED_EXPOSED_COPPER_GRATE;
+	if (n == "waxed_oxidized_copper")
+		return WAXED_OXIDIZED_COPPER;
+	if (n == "waxed_oxidized_cut_copper_stairs")
+		return WAXED_OXIDIZED_CUT_COPPER_STAIRS;
+	if (n == "waxed_weathered_cut_copper_slab")
+		return WAXED_WEATHERED_CUT_COPPER_SLAB;
 	if (n == "stone")
 		return STONE;
 	if (n == "stone_bricks")
@@ -1697,8 +1738,10 @@ Block resolve_schem_block(const std::string &name)
 		return POLISHED_BLACKSTONE_PRESSURE_PLATE;
 	if (n == "red_nether_brick_slab")
 		return RED_NETHER_BRICK_SLAB;
-	if (n == "mangrove_slab" || n == "nether_brick_slab")
-		return RED_NETHER_BRICK_SLAB;
+	if (n == "mangrove_slab")
+		return MANGROVE_SLAB;
+	if (n == "nether_brick_slab")
+		return NETHER_BRICK_SLAB;
 	if (n == "smooth_red_sandstone_slab")
 		return SMOOTH_RED_SANDSTONE_SLAB;
 	if (n == "acacia_trapdoor")
@@ -1888,7 +1931,7 @@ Block resolve_schem_block(const std::string &name)
 	if (n == "smooth_red_sandstone")
 		return SMOOTH_RED_SANDSTONE;
 	if (n == "cut_sandstone")
-		return SMOOTH_SANDSTONE;
+		return CUT_SANDSTONE;
 	if (n == "sandstone_stairs")
 		return SMOOTH_SANDSTONE_STAIRS;
 	if (n == "snow_block")

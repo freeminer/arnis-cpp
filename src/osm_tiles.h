@@ -77,6 +77,9 @@ std::optional<osm_parser::RawOsmDocument> fetch_data_from_tiles(
 std::optional<osm_parser::RawOsmDocument> fetch_data_from_tiles_quietly(
 		const geographic::LLBBox &bbox, const std::string &base_url,
 		std::string *error = nullptr);
+std::optional<osm_parser::RawOsmDocument> fetch_data_from_tiles_quietly(
+		const geographic::LLBBox &bbox, const std::string &base_url, double scale,
+		std::string *error = nullptr);
 // Reject archive requests that exceed the scale-aware area or tile-count cap.
 bool check_size(
 		const geographic::LLBBox &bbox, double scale, std::string *error = nullptr);

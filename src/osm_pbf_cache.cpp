@@ -2,6 +2,7 @@
 
 #include "cache_root.h"
 #include "osm_pbf.h"
+#include "osm_pbf_cut.h"
 #include "world_utils.h"
 
 #include <nlohmann/json.hpp>
@@ -11,6 +12,7 @@
 #include <chrono>
 #include <cstdint>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -106,8 +108,8 @@ std::string cache_key(const std::filesystem::path &path)
 	const auto ticks =
 			ec ? std::int64_t{0}
 			   : static_cast<std::int64_t>(modified.time_since_epoch().count());
-	const auto source =
-			absolute.string() + "|" + std::to_string(size) + "|" + std::to_string(ticks);
+	const auto source = absolute.string() + "|" + std::to_string(size) + "|" +
+						std::to_string(ticks) + "|" + filter_fingerprint();
 	std::uint64_t hash = 14695981039346656037ULL;
 	for (const unsigned char c : source) {
 		hash ^= c;
@@ -116,6 +118,47 @@ std::string cache_key(const std::filesystem::path &path)
 	std::ostringstream out;
 	out << std::hex << hash;
 	return out.str();
+}
+
+std::string source_identity(const std::filesystem::path &path)
+{
+	std::error_code ec;
+	auto absolute = std::filesystem::weakly_canonical(path, ec);
+	if (ec)
+		absolute = std::filesystem::absolute(path, ec).lexically_normal();
+	return absolute.string();
+}
+
+void prune_old_bakes(const std::filesystem::path &root, const std::string &keep,
+		const std::string &extract)
+{
+	std::error_code ec;
+	for (std::filesystem::directory_iterator it(root, ec), end; !ec && it != end;
+			it.increment(ec)) {
+		if (!it->is_directory(ec) || it->path().filename() == keep)
+			continue;
+		const auto marker = it->path() / "source";
+		bool stale = false;
+		std::ifstream input(marker, std::ios::binary);
+		if (input) {
+			std::string recorded((std::istreambuf_iterator<char>(input)),
+					std::istreambuf_iterator<char>());
+			stale = recorded == extract;
+		} else {
+			// Old bake directories had no source marker. Leave recently touched
+			// directories alone in case another worker is currently writing one.
+			const auto modified = std::filesystem::last_write_time(it->path(), ec);
+			if (!ec) {
+				const auto age = decltype(modified)::clock::now() - modified;
+				stale = age >= std::chrono::minutes(10);
+			}
+			ec.clear();
+		}
+		if (stale) {
+			std::filesystem::remove_all(it->path(), ec);
+			ec.clear();
+		}
+	}
 }
 
 std::shared_ptr<std::mutex> bake_mutex(const std::filesystem::path &path)
@@ -251,8 +294,13 @@ osm_parser::RawOsmDocument cached_cut_extract(
 	compressed.resize(written);
 	std::error_code ec;
 	std::filesystem::create_directories(directory, ec);
-	if (!ec)
+	if (!ec) {
+		const auto extract = source_identity(pbf);
+		world_utils::replace_file_atomically(directory / "source",
+				std::vector<std::uint8_t>(extract.begin(), extract.end()));
 		world_utils::replace_file_atomically(exact_path, compressed);
+		prune_old_bakes(directory.parent_path(), directory.filename().string(), extract);
+	}
 	return document;
 }
 } // namespace arnis::osm_pbf

@@ -266,11 +266,17 @@ unsigned snow_depth(const Column &c, bool on_ground, bool thin)
 	return on_ground ? 1 + unsigned(drift * 3.99) : 1 + unsigned(drift > .6);
 }
 
-void snowy_ground(WorldEditor &editor, const Column &c, int y)
+void snowy_ground(WorldEditor &editor, const Column &c, int y, bool open = true)
 {
 	const auto block = editor.get_block_absolute(c.x, y, c.z);
 	if (!block)
 		return;
+	if (!open && (block->id() == GRASS_BLOCK.id() || block->id() == PODZOL.id() ||
+						 block->id() == FARMLAND.id() || block->id() == DIRT_PATH.id() ||
+						 block->id() == MUD.id())) {
+		put(editor, SNOW_BLOCK, c.x, y, c.z);
+		return;
+	}
 	if (block->id() == GRASS_BLOCK.id())
 		put(editor, SNOWY_GRASS_BLOCK, c.x, y, c.z);
 	else if (block->id() == PODZOL.id())
@@ -1054,44 +1060,43 @@ void snow_over(WorldEditor &editor, const Column &c, int min_y, int max_y,
 	const auto surface = top(editor, c, min_y, max_y);
 	if (!surface)
 		return;
-	const auto [y, block] = *surface;
-	const bool on_ground = y <= c.ground + 1;
-	const auto k = kind(editor, block);
-	if (k == Kind::Water) {
-		const int reach = 5 + int(noise(c.x, c.z, 16, SALT_ICE) * 10.0);
-		const auto d = editor.water_distance(c.x, c.z);
-		if (!editor.is_lc_water(c.x, c.z) || (d != 0 && d <= reach))
-			put(editor, named(editor, {"ice"}, ICE), c.x, y, c.z);
-		return;
-	}
-	if (k == Kind::Plant || k == Kind::TallPlant) {
-		int snow_y = y;
-		if (k == Kind::TallPlant) {
-			const auto below = editor.get_block_absolute(c.x, y - 1, c.z);
-			if (below && (below->id() == block.id() ||
-								 kind(editor, *below) == Kind::TallPlant)) {
-				put(editor, AIR, c.x, y, c.z);
-				--snow_y;
-			}
+	auto snow_on = [&](int y, const Block &block, bool open) {
+		const bool on_ground = y <= c.ground + 1;
+		const auto k = kind(editor, block);
+		if (k == Kind::Water) {
+			const int reach = 5 + int(noise(c.x, c.z, 16, SALT_ICE) * 10.0);
+			const auto d = editor.water_distance(c.x, c.z);
+			if (!editor.is_lc_water(c.x, c.z) || (d != 0 && d <= reach))
+				put(editor, named(editor, {"ice"}, ICE), c.x, y, c.z);
+			return;
 		}
-		put(editor, snow_layer_with_depth(snow_depth(c, on_ground, false)), c.x, snow_y,
-				c.z);
-		snowy_ground(editor, c, snow_y - 1);
-		return;
-	}
-	if (k != Kind::Leaves && k != Kind::Solid && k != Kind::Shaped)
-		return;
-	// Rust leaves the blueprint's outline marker visible in winter worlds;
-	// otherwise ordinary snow placement would obscure the construction guide.
-	if (on_ground && bare && block == *bare)
-		return;
-	if (y >= max_y)
-		return;
-	const bool road = on_ground && editor.surface_is_sealed(c.x, c.z);
-	if (road && noise(c.x, c.z, 3, SALT_PLOW) < .92)
-		return;
-	if (k == Kind::Shaped) {
-		if (!full_top(editor, block, c.x, y, c.z)) {
+		if (k == Kind::Plant || k == Kind::TallPlant) {
+			int snow_y = y;
+			if (k == Kind::TallPlant) {
+				const auto below = editor.get_block_absolute(c.x, y - 1, c.z);
+				if (below && (below->id() == block.id() ||
+									 kind(editor, *below) == Kind::TallPlant)) {
+					put(editor, AIR, c.x, y, c.z);
+					--snow_y;
+				}
+			}
+			put(editor, snow_layer_with_depth(snow_depth(c, on_ground, false)), c.x,
+					snow_y, c.z);
+			snowy_ground(editor, c, snow_y - 1);
+			return;
+		}
+		if (k != Kind::Leaves && k != Kind::Solid && k != Kind::Shaped)
+			return;
+		// Rust leaves the blueprint's outline marker visible in winter worlds;
+		// otherwise ordinary snow placement would obscure the construction guide.
+		if (on_ground && bare && block == *bare)
+			return;
+		if (y >= max_y)
+			return;
+		const bool road = on_ground && editor.surface_is_sealed(c.x, c.z);
+		if (road && noise(c.x, c.z, 3, SALT_PLOW) < .92)
+			return;
+		if (k == Kind::Shaped && !full_top(editor, block, c.x, y, c.z)) {
 			if (noise(c.x, c.z, 10, SALT_ROOF) < WHITE_ROOF_SHARE) {
 				const auto full_name = editor.block_name(block).value_or("");
 				const auto n = short_name(full_name);
@@ -1105,11 +1110,31 @@ void snow_over(WorldEditor &editor, const Column &c, int min_y, int max_y,
 			}
 			return;
 		}
+		const unsigned layers =
+				road || k == Kind::Leaves ? 1 : snow_depth(c, on_ground, false);
+		if (open)
+			put(editor, snow_layer_with_depth(layers), c.x, y + 1, c.z);
+		snowy_ground(editor, c, y, open);
+	};
+
+	int y = surface->first;
+	snow_on(y, surface->second, true);
+	while (editor.transparent_to_snow_at(c.x, y, c.z)) {
+		while (editor.transparent_to_snow_at(c.x, y, c.z))
+			--y;
+		bool open = false;
+		std::optional<Block> block;
+		while (y >= min_y) {
+			block = editor.get_block_absolute(c.x, y, c.z);
+			if (block && kind(editor, *block) != Kind::Air)
+				break;
+			open = true;
+			--y;
+		}
+		if (!block || y < min_y)
+			return;
+		snow_on(y, *block, open);
 	}
-	const unsigned layers =
-			road || k == Kind::Leaves ? 1 : snow_depth(c, on_ground, false);
-	put(editor, snow_layer_with_depth(layers), c.x, y + 1, c.z);
-	snowy_ground(editor, c, y);
 }
 
 void style_chunk(WorldEditor &editor, int bx, int bz, int min_x, int min_z, int max_x,

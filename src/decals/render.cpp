@@ -119,6 +119,10 @@ Canvas render(const DecalKey &key, const std::optional<PreviewRaster> &preview)
 							0, 0, canvas.width, canvas.height, 3, colors::NEAR_BLACK);
 				} else if constexpr (std::is_same_v<Key, LocalMapKey>)
 					local_map(canvas, value.x, value.z, preview);
+				else if constexpr (std::is_same_v<Key, PisteBoardKey>)
+					templates::piste_board(canvas, value.mark, value.number, value.name);
+				else if constexpr (std::is_same_v<Key, PisteMarkerKey>)
+					templates::piste_marker(canvas, value.colour, value.number);
 				else
 					templates::blank_plate(canvas, colors::LIGHT_GRAY);
 			},

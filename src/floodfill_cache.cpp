@@ -189,7 +189,7 @@ const std::unordered_set<std::string> &planted_landuse_values()
 	return values;
 }
 
-bool is_sealed_surface_way(const ProcessedWay &way)
+bool is_sealed_surface_way_impl(const ProcessedWay &way)
 {
 	if (golf::is_managed(way.tags))
 		return true;
@@ -240,6 +240,11 @@ bool is_planted_way(const ProcessedWay &way)
 }
 
 } // namespace
+
+bool is_sealed_surface_way(const ProcessedWay &way)
+{
+	return is_sealed_surface_way_impl(way);
+}
 
 namespace
 {

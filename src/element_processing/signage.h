@@ -89,11 +89,11 @@ std::optional<decals::DecalKey> furniture_pictogram(const tags_t &tags);
 std::shared_ptr<const decals::DecalRegistry> build_registry(
 		const std::vector<ProcessedElement> &elements, SignageLevel level,
 		decals::SignRegion region, double scale,
-		int first_map_id = decals::DecalRegistry::FIRST_ID);
+		int first_map_id = decals::DecalRegistry::FIRST_ID, bool winter = false);
 std::shared_ptr<const SignageContext> build_context(
 		const std::vector<ProcessedElement> &elements, SignageLevel level,
 		decals::SignRegion region, double scale, const RoadMaskBitmap &carriageway,
-		int first_map_id = decals::DecalRegistry::FIRST_ID);
+		int first_map_id = decals::DecalRegistry::FIRST_ID, bool winter = false);
 IntersectionIndex build_intersection_index(
 		const std::vector<ProcessedElement> &elements, double scale);
 std::unordered_map<std::uint64_t, NodeSignHeading> build_node_headings(

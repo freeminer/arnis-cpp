@@ -242,6 +242,7 @@ std::string overpass_query(const geographic::LLBBox &bbox)
 	out << "[out:json][timeout:360][bbox:" << bbox.min().lat() << ',' << bbox.min().lng()
 		<< ',' << bbox.max().lat() << ',' << bbox.max().lng() << "];\n(\n"
 		<< "nwr[\"building\"];nwr[\"building:part\"];relation[\"type\"=\"building\"];"
+		<< "relation[\"route\"=\"piste\"];relation[\"piste:type\"];"
 		<< "nwr[\"highway\"];nwr[\"landuse\"];nwr[\"natural\"];nwr[\"leisure\"];"
 		<< "nwr[\"water\"];nwr[\"waterway\"];nwr[\"amenity\"];nwr[\"tourism\"];"
 		<< "nwr[\"bridge\"];nwr[\"railway\"];nwr[\"roller_coaster\"];nwr[\"aerialway\"];"
@@ -250,7 +251,7 @@ std::string overpass_query(const geographic::LLBBox &bbox)
 		<< "nwr[\"attraction\"];nwr[\"barrier\"];nwr[\"entrance\"];nwr[\"door\"];"
 		<< "nwr[\"power\"];nwr[\"historic\"];nwr[\"emergency\"];nwr[\"advertising\"];"
 		<< "nwr[\"man_made\"];nwr[\"aeroway\"];nwr[\"3dmr\"];nwr[\"shop\"];nwr[\"office\"];"
-		<< "node[\"raceway\"];"
+		<< "nwr[\"xmas:feature\"];" << "node[\"raceway\"];"
 		<< "node[\"place\"~\"^(city|town|borough|suburb|village|quarter|neighbourhood|hamlet)$\"];"
 		<< "way[~\".\"~\".\"];\n)->.candidates;\n"
 		<< "(nwr.candidates[\"landuse\"=\"salt_pond\"];"

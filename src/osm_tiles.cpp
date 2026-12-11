@@ -795,6 +795,13 @@ std::optional<osm_parser::RawOsmDocument> fetch_data_from_tiles_quietly(
 	return fetch_data_from_tiles(bbox, base_url, 1.0, error);
 }
 
+std::optional<osm_parser::RawOsmDocument> fetch_data_from_tiles_quietly(
+		const geographic::LLBBox &bbox, const std::string &base_url, double scale,
+		std::string *error)
+{
+	return fetch_data_from_tiles(bbox, base_url, scale, error);
+}
+
 std::optional<osm_parser::RawOsmDocument> fetch_data_from_tiles(
 		const geographic::LLBBox &bbox, const std::string &base_url, std::string *error)
 {

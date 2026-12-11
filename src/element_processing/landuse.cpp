@@ -559,6 +559,11 @@ static void generate_landuse_area(WorldEditor &editor, ProcessedWay const &eleme
 		// ground pass may include its halo, but plants there belong to that tile.
 		if (editor.is_lc_water(x, z) || !editor.owns(x, z))
 			continue;
+		// Playground pads replace ground with sand; keep the surrounding mapped
+		// playground surface clear of vegetation as Rust's shared clutter index does.
+		if (editor.surface_is_sealed(x, z) && editor.playground_clutter &&
+				editor.playground_clutter->covers(x, z))
+			continue;
 		const bool roots = natural::piece_plants_at(args, x, z);
 
 		if (landuse_tag == "forest") {

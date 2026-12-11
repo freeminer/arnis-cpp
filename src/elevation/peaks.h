@@ -8,6 +8,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "surface_model.h"
 
 namespace arnis
 {
@@ -76,6 +77,7 @@ struct TerrainHints
 	bool bore_lift{};
 	std::vector<StationHint> stations;
 	bool overture_follows{};
+	SurfaceBuildings buildings;
 };
 
 struct PeakChannel;

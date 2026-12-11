@@ -683,43 +683,6 @@ void place(WorldEditor &editor, int x, int z, std::size_t area_cells)
 
 namespace playground
 {
-void scatter_playgrounds(
-		WorldEditor &editor, const std::vector<std::pair<int, int>> &cells)
-{
-	if (!editor.place_schematics())
-		return;
-	const std::size_t n = cells.size();
-	if (n < 120)
-		return;
-	const std::size_t target = std::clamp<std::size_t>(n / 500, 1, 4);
-	std::vector<std::pair<int, int>> placed;
-	for (std::uint32_t t = 0; placed.size() < target && t < target * 8; ++t) {
-		const auto h = coord_hash(static_cast<int>(t) + 1, static_cast<int>(n));
-		const auto &[ax, az] = cells[h % n];
-		if (editor.is_lc_water(ax, az))
-			continue;
-		const bool too_close =
-				std::any_of(placed.begin(), placed.end(), [ax, az](const auto &p) {
-					const auto dx = static_cast<long long>(p.first) - ax;
-					const auto dz = static_cast<long long>(p.second) - az;
-					return dx > -16 && dx < 16 && dz > -16 && dz < 16;
-				});
-		if (too_close)
-			continue;
-		const int selected = static_cast<int>((h >> 5) % 3) + 1;
-		const int y = editor.get_absolute_y(ax, 1, az);
-		const unsigned rotation = (h >> 7) & 3;
-		bool placed_schematic = place_named_schem(editor,
-				"playground" + std::to_string(selected), ax, y, az, rotation, &SAND);
-		for (int fallback = 1; !placed_schematic && fallback <= 3; ++fallback)
-			if (fallback != selected)
-				placed_schematic = place_named_schem(editor,
-						"playground" + std::to_string(fallback), ax, y, az, rotation, &SAND);
-		if (!placed_schematic)
-			continue;
-		placed.emplace_back(ax, az);
-	}
-}
 }
 
 namespace lighthouse

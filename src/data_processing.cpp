@@ -10,6 +10,9 @@
 #include "fm_ecoregion_cache.h"
 #include "fm_rail_passages.h"
 #include "element_processing/signage.h"
+#include "element_processing/fm_pistes.h"
+#include "element_processing/fm_christmas_filter.h"
+#include "element_processing/fm_christmas.h"
 #include "element_processing/advtrains.h"
 #include "overture.h"
 #include "deterministic_rng.h"
@@ -104,6 +107,7 @@
 #include "element_processing/rail_track.h"
 #include "element_processing/stations.h"
 #include "element_processing/buildings.h"
+#include "element_processing/building_eras.h"
 #include "element_processing/blueprint.h"
 #include "element_processing/waterfront.h"
 #include "element_processing/waterways.h"
@@ -2154,7 +2158,8 @@ void generate_building_from_relation(WorldEditor &editor,
 				*group_members,
 		const railways::RailPassages *rail_passages,
 		const buildings::PartyTops *party_tops,
-		const std::unordered_map<std::uint64_t, std::uint64_t> *relation_part_groups);
+		const std::unordered_map<std::uint64_t, std::uint64_t> *relation_part_groups,
+		const building_eras::EraIndex *era_index);
 std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *editor,
 		ProcessedWay element, const Args &args,
 		const std::optional<int> &relation_levels);
@@ -2169,7 +2174,8 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 		const interior_uses::InteriorUseIndex *interior_index,
 		const railways::RailPassages *rail_passages,
 		const buildings::NeighbourHeights *neighbour_heights,
-		const buildings::InsetPlan *inset_plan, const buildings::PartyTops *party_tops);
+		const buildings::InsetPlan *inset_plan, const buildings::PartyTops *party_tops,
+		const building_eras::EraIndex *era_index);
 }
 
 namespace highways
@@ -2446,7 +2452,14 @@ bool generate_world(WorldEditor &editor,
 	// prepared elements, footprints, or facade work independently of the parser.
 	static const std::vector<ProcessedElement> no_osm_elements;
 	const bool skip_osm = args.skip_osm();
-	const auto &parsed_generation_input = skip_osm ? no_osm_elements : input_elements;
+	const auto seasonal_input =
+			skip_osm ? std::optional<std::vector<ProcessedElement>>{}
+					 : element_processing::christmas_filter::without_seasonal_features(
+							   input_elements,
+							   element_processing::christmas_filter::active(args));
+	const auto &parsed_generation_input = skip_osm		   ? no_osm_elements
+										  : seasonal_input ? *seasonal_input
+														   : input_elements;
 	std::vector<ProcessedElement> reconciled_input;
 	const std::vector<ProcessedElement> *generation_input = &parsed_generation_input;
 	// Host-parsed OSM is reconciled once in osmium.cpp and arrives with prepared
@@ -3140,7 +3153,7 @@ bool generate_world(WorldEditor &editor,
 			const auto position =
 					editor.mg->ll_to_pos({landmark.latitude, landmark.longitude});
 			landmark_anchors.push_back({landmark.qid, static_cast<int>(position.X),
-					static_cast<int>(position.Y)});
+					static_cast<int>(position.Y), &landmark});
 			continue;
 		}
 		if (landmark_transformer) {
@@ -3159,7 +3172,7 @@ bool generate_world(WorldEditor &editor,
 					before_rotation.max().x, before_rotation.max().z);
 			const auto [x, z] = map_transformation::rotate::rotate_xz_point(
 					point_x, point_z, args.rotation, rotation_bbox);
-			landmark_anchors.push_back({landmark.qid, x, z});
+			landmark_anchors.push_back({landmark.qid, x, z, &landmark});
 			continue;
 		}
 		// If projection setup failed, retain a geometry-based fallback rather
@@ -3194,7 +3207,7 @@ bool generate_world(WorldEditor &editor,
 			}
 			const auto count = static_cast<std::int64_t>(points.size());
 			landmark_anchors.push_back({landmark.qid, static_cast<int>(sx / count),
-					static_cast<int>(sz / count)});
+					static_cast<int>(sz / count), &landmark});
 			break;
 		}
 	}
@@ -3509,6 +3522,12 @@ bool generate_world(WorldEditor &editor,
 					args.water_detail, &building_footprints, &wall_footprints,
 					mapped_paths.get(), &road_cut));
 	auto &road_mask = *road_mask_owner;
+	// Build ski-run coverage once from the complete extract, then share it with
+	// tile workers. Terrain and tree passes consume the same stable masks.
+	editor.set_pistes(element_processing::pistes::PisteIndex::build(elements, xzbbox,
+			args.scale, decals::detect_region(centre_lat, centre_lon), args.winter,
+			road_mask, building_footprints, *water_areas,
+			[&](int x, int z) { return editor.get_ground_level(x, z); }));
 	// Mirror Rust's whole-extract garden prepass: coarse area masks use the generation
 	// bounds, while paved street marks are clipped to the active write bounds.
 	auto garden_land = std::make_shared<GardenLand>(xzbbox);
@@ -3614,7 +3633,7 @@ bool generate_world(WorldEditor &editor,
 					highways::collect_carriageway_coords(elements, xzbbox, args.scale);
 			context = signage::build_context(elements, args.signage,
 					decals::detect_region(centre_lat, centre_lon), args.scale,
-					signage_carriageway, editor.first_decal_map_id);
+					signage_carriageway, editor.first_decal_map_id, args.winter);
 		}
 		editor.set_signage_context(context);
 		editor.set_decal_registry(context ? context->registry : nullptr);
@@ -4042,6 +4061,21 @@ bool generate_world(WorldEditor &editor,
 	// render duplicate building outlines.
 	auto outline_suppression = mode_filter::outline_suppression_for_mode(
 			building_data.outline_suppression, args.mode);
+	const auto replaced_door_ids = landmarks::replaced_doors(
+			elements, landmark_plan.suppressed, [&](const auto &key) {
+				if (outline_suppression.contains(key))
+					return false;
+				if (model_pipeline && std::find(model_pipeline->suppressed().begin(),
+											  model_pipeline->suppressed().end(),
+											  key) != model_pipeline->suppressed().end())
+					return false;
+				return !stadium_plan.suppressed.contains({key.first, key.second});
+			});
+	editor.set_replaced_doors(
+			replaced_door_ids.empty()
+					? nullptr
+					: std::make_shared<const std::unordered_set<std::uint64_t>>(
+							  replaced_door_ids));
 	const auto party_tops = buildings::PartyTops::build(
 			elements, building_footprints,
 			[&outline_suppression](std::string_view kind, std::uint64_t id) {
@@ -4049,6 +4083,9 @@ bool generate_world(WorldEditor &editor,
 			},
 			args.scale,
 			pavement_region == building_style::BuildingRegion::Europe ? 0.3 : 0.6);
+	std::optional<building_eras::EraIndex> building_era_index;
+	if (!args.one_world_run)
+		building_era_index.emplace(building_eras::EraIndex::build(elements, args.scale));
 	std::unordered_set<std::uint64_t> station_skipped_ways;
 	std::unordered_set<std::uint64_t> station_outline_suppressed;
 	std::unordered_set<std::uint64_t> station_taken_ways;
@@ -4111,6 +4148,12 @@ bool generate_world(WorldEditor &editor,
 			++it;
 		}
 	}
+	std::optional<structures::playground::Clutter::Rect> playground_own;
+	if (args.one_world_run)
+		playground_own = structures::playground::Clutter::Rect{
+				own_rect.min_x(), own_rect.min_z(), own_rect.max_x(), own_rect.max_z()};
+	editor.set_playground_clutter(structures::playground::Clutter::collect(
+			elements, flood_fill_cache, args.timeout, playground_own));
 	// A fill may be read by its way, by a relation containing it, and by every
 	// sibling part's shared building/facade context. Tile ownership can schedule
 	// one source element on multiple tiles, so compute expiry in task order and
@@ -4325,8 +4368,11 @@ bool generate_world(WorldEditor &editor,
 		editor.clear_strict_bounds();
 		world_style::apply_region(
 				editor, args, building_footprints, region.first, region.second);
-		if (world_style::is_active(args) && !deferred_write_regions.contains(region))
-			editor.release_road_surface_overrides(region.first, region.second);
+		if (world_style::is_active(args)) {
+			if (!deferred_write_regions.contains(region))
+				editor.release_road_surface_overrides(region.first, region.second);
+			editor.release_transparent_to_snow(region.first, region.second);
+		}
 	};
 	water_steps::Borders water_borders;
 	std::mutex water_borders_mutex;
@@ -4520,6 +4566,8 @@ bool generate_world(WorldEditor &editor,
 		stations::render_mapped_covers(editor, station_mapped_covers,
 				station_surface_groups, elements, road_mask, rail_mask, min_x, min_z,
 				max_x, max_z, args.scale);
+		if (editor.piste_index)
+			editor.piste_index->place(editor);
 		// Rust reserves underground halls and entrance voids before terrain and
 		// cave generation. Keep the LIGHT placeholders until the final hall pass
 		// below so carving, ores, and decoration cannot claim those cells.
@@ -4715,7 +4763,8 @@ bool generate_world(WorldEditor &editor,
 								&road_mask, &building_footprints, &building_group_members,
 								interior_use_index ? &*interior_use_index : nullptr,
 								&rail_passages, &building_neighbour_heights,
-								&attached_building_insets, &party_tops);
+								&attached_building_insets, &party_tops,
+								building_era_index ? &*building_era_index : nullptr);
 					}
 					if (editor.signage_enabled())
 						signage::generate_building_signage(editor, way, anchor);
@@ -4960,7 +5009,8 @@ bool generate_world(WorldEditor &editor,
 								interior_use_index ? &*interior_use_index : nullptr,
 								&road_mask, &building_footprints, &building_group_members,
 								&rail_passages, &party_tops,
-								&building_data.relation_part_groups);
+								&building_data.relation_part_groups,
+								building_era_index ? &*building_era_index : nullptr);
 					}
 					break;
 				case element_processing::RelationArea::Water: {
@@ -5343,6 +5393,8 @@ bool generate_world(WorldEditor &editor,
 		stations::render_mapped_covers(editor, station_mapped_covers,
 				station_surface_groups, elements, road_mask, rail_mask, xzbbox.min_x(),
 				xzbbox.min_z(), xzbbox.max_x(), xzbbox.max_z(), args.scale);
+		if (editor.piste_index)
+			editor.piste_index->place(editor);
 		if (editor.station_tunnel_pins)
 			station_voids = stations::render_underground_halls(
 					editor, *editor.station_tunnel_pins, args.post_apocalyptic);
@@ -5443,6 +5495,10 @@ bool generate_world(WorldEditor &editor,
 		bench.report("water_steps", elapsed);
 		bench.exclude(elapsed);
 	}
+	// Rust's ChristmasPlan decorations are emitted after the terrain/water pass,
+	// with whole-extract masks retained so placements avoid roads and tracks.
+	element_processing::christmas::place_mapped_features(
+			editor, elements, args, building_footprints, *carriageway_owner, rail_mask);
 	// Rust drops the generation-only indexes and masks before model placement.
 	// Keep the same lifetime boundary here: these can scale with the full area,
 	// but every consumer (including regional tree placement and tunnel carving)
@@ -5526,6 +5582,9 @@ bool generate_world(WorldEditor &editor,
 				editor, args, *style_building_footprints, styled_regions);
 	else
 		world_style::apply(editor, args, *style_building_footprints);
+	// Carrier visibility metadata is generation-only and is consumed by winter
+	// styling; discard any marks from regions styled by the final non-streaming pass.
+	editor.release_transparent_to_snow();
 	// Routes and footways sample the world after its final terrain/style pass, while
 	// the generated voxel data is still resident in the editor.
 	editor.probe_resident();

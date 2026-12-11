@@ -37,6 +37,21 @@ inline const char *StairFacing_as_str(StairFacing f) noexcept
 	return "";
 }
 
+inline StairFacing opposite(StairFacing f) noexcept
+{
+	switch (f) {
+	case StairFacing::North:
+		return StairFacing::South;
+	case StairFacing::East:
+		return StairFacing::West;
+	case StairFacing::South:
+		return StairFacing::North;
+	case StairFacing::West:
+		return StairFacing::East;
+	}
+	return StairFacing::North;
+}
+
 inline const char *StairShape_as_str(StairShape s) noexcept
 {
 	switch (s) {
@@ -666,7 +681,12 @@ extern Block DARK_OAK_BUTTON;
 extern Block DARK_OAK_FENCE_GATE;
 extern Block DARK_OAK_PRESSURE_PLATE;
 extern Block BLUE_STAINED_GLASS_PANE;
+extern Block GREEN_STAINED_GLASS_PANE;
 extern Block GRAY_STAINED_GLASS_PANE;
+extern Block RED_STAINED_GLASS_PANE;
+extern Block BLACK_STAINED_GLASS_PANE;
+extern Block ORANGE_STAINED_GLASS_PANE;
+extern Block YELLOW_STAINED_GLASS_PANE;
 extern Block GRAY_WALL_BANNER;
 extern Block IRON_TRAPDOOR;
 extern Block JUNGLE_FENCE;
@@ -677,6 +697,16 @@ extern Block MOSSY_STONE_BRICK_WALL;
 extern Block OAK_BUTTON;
 extern Block OAK_FENCE_GATE;
 extern Block PALE_OAK_TRAPDOOR;
+extern Block PALE_OAK_FENCE;
+extern Block PALE_OAK_PLANKS;
+extern Block SMOOTH_SANDSTONE_SLAB;
+extern Block WAXED_EXPOSED_COPPER_DOOR;
+extern Block WAXED_EXPOSED_COPPER_GRATE;
+extern Block WAXED_WEATHERED_CUT_COPPER_SLAB;
+extern Block CRIMSON_DOOR;
+extern Block CANDLE;
+extern Block RED_CANDLE;
+extern Block CAMPFIRE;
 extern Block POLISHED_ANDESITE_SLAB;
 extern Block POLISHED_BLACKSTONE_BUTTON;
 extern Block POLISHED_BLACKSTONE_PRESSURE_PLATE;

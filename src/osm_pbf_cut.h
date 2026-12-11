@@ -12,4 +12,8 @@ namespace arnis::osm_pbf
 // nodes. The bbox is expanded by pad_m before clipping, matching Rust's bake.
 osm_parser::RawOsmDocument cut_extract(
 		const std::filesystem::path &path, const geographic::LLBBox &bbox, double pad_m);
+
+// Changes whenever an OSM tag selection rule changes, so cached area cuts
+// cannot silently omit newly requested features.
+std::string filter_fingerprint();
 }

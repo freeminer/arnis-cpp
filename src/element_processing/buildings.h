@@ -15,6 +15,11 @@
 namespace arnis
 {
 
+namespace building_eras
+{
+class EraIndex;
+}
+
 namespace interior_uses
 {
 class InteriorUseIndex;
@@ -167,7 +172,8 @@ void generate_building_from_relation(WorldEditor &editor,
 		const railways::RailPassages *rail_passages = nullptr,
 		const PartyTops *party_tops = nullptr,
 		const std::unordered_map<std::uint64_t, std::uint64_t> *relation_part_groups =
-				nullptr);
+				nullptr,
+		const building_eras::EraIndex *era_index = nullptr);
 std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *editor,
 		const ProcessedWay &element, const Args &args,
 		const std::optional<int> &relation_levels);
@@ -183,6 +189,7 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 		const interior_uses::InteriorUseIndex *interior_index = nullptr,
 		const railways::RailPassages *rail_passages = nullptr,
 		const NeighbourHeights *neighbour_heights = nullptr,
-		const InsetPlan *inset_plan = nullptr, const PartyTops *party_tops = nullptr);
+		const InsetPlan *inset_plan = nullptr, const PartyTops *party_tops = nullptr,
+		const building_eras::EraIndex *era_index = nullptr);
 }
 }

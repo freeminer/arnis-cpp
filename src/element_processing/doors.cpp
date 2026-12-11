@@ -13,6 +13,8 @@ namespace doors
 void generate_doors(crate::world_editor::WorldEditor &editor,
 		crate::osm_parser::ProcessedNode const &element)
 {
+	if (editor.door_replaced(element.id))
+		return;
 	if (element.tags.find("door") != element.tags.end() ||
 			element.tags.find("entrance") != element.tags.end()) {
 		auto it = element.tags.find("level");

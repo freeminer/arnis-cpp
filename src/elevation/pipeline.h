@@ -19,6 +19,10 @@ namespace arnis::land_cover
 {
 struct LandCoverData;
 }
+namespace arnis::canopy
+{
+class CanopyData;
+}
 
 namespace arnis::elevation
 {
@@ -105,7 +109,8 @@ ProcessedElevationData process_elevation_data(const geographic::LLBBox &bbox,
 		std::optional<std::size_t> seam_pad = std::nullopt,
 		const std::function<std::vector<TallModel>()> &late_overture = {},
 		std::optional<std::pair<std::int64_t, std::int64_t>> one_world_origin =
-				std::nullopt);
+				std::nullopt,
+		const std::function<const canopy::CanopyData *()> &canopy_data = {});
 
 ProcessedElevationData fetch_elevation_data(Selector &selector,
 		const geographic::LLBBox &bbox, std::size_t world_width, std::size_t world_height,
@@ -119,6 +124,7 @@ ProcessedElevationData fetch_elevation_data(Selector &selector,
 		std::optional<std::size_t> seam_pad = std::nullopt,
 		const std::function<std::vector<TallModel>()> &late_overture = {},
 		std::optional<std::pair<std::int64_t, std::int64_t>> one_world_origin =
-				std::nullopt);
+				std::nullopt,
+		const std::function<const canopy::CanopyData *()> &canopy_data = {});
 
 } // namespace arnis::elevation

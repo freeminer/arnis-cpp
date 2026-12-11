@@ -653,6 +653,27 @@ bool chair_detachable(const tags_t &tags, int seats)
 	return seats >= 4 || bubble;
 }
 
+void carrier_part(
+		WorldEditor &editor, const BlockWithProperties &block, int x, int y, int z)
+{
+	if (editor.try_set_block_with_properties_absolute(
+				block, x, y, z, std::nullopt, std::nullopt))
+		editor.mark_transparent_to_snow(x, y, z);
+}
+
+void carrier_block(WorldEditor &editor, const Block &block, int x, int y, int z)
+{
+	carrier_part(editor, BlockWithProperties::simple(block), x, y, z);
+}
+
+void carrier_connected(WorldEditor &editor, const Block &block, int x, int y, int z)
+{
+	connected_blocks::place_connected(editor, block, x, y, z);
+	const auto placed = editor.get_block_absolute(x, y, z);
+	if (placed && *placed == block)
+		editor.mark_transparent_to_snow(x, y, z);
+}
+
 // Aerialway carriers are ordinary blocks, so keep their layout deterministic
 // and visible to all backends rather than representing them as display entities.
 void cabin_body(WorldEditor &editor, Block colour, int hx, int hz, int fx, int fz,
@@ -667,15 +688,18 @@ void cabin_body(WorldEditor &editor, Block colour, int hx, int hz, int fx, int f
 			const bool corner = std::abs(f) == half_l && std::abs(r) == half_w;
 			const bool rim = std::abs(f) == half_l || std::abs(r) == half_w;
 			if (!corner) {
-				editor.set_block_absolute(colour, x, roof, z);
-				editor.set_block_absolute(colour, x, floor, z);
+				carrier_block(editor, colour, x, roof, z);
+				carrier_block(editor, colour, x, floor, z);
 			}
-			if (!rim)
+			if (!rim) {
+				for (int y = floor + 1; y < roof; ++y)
+					editor.mark_transparent_to_snow(x, y, z);
 				continue;
+			}
 			const bool post = corner || (std::abs(f) == half_l && r % 2 == 0 &&
 												half_w > 1 && r != 0);
 			for (int y = floor + 1; y < roof; ++y)
-				editor.set_block_absolute(post ? colour : GRAY_STAINED_GLASS, x, y, z);
+				carrier_block(editor, post ? colour : GRAY_STAINED_GLASS, x, y, z);
 		}
 }
 
@@ -695,14 +719,14 @@ void draw_carrier(WorldEditor &editor, Kind kind, Block colour, double x, double
 	const Block glass = bubble_glass(colour);
 	if (kind == Kind::Chair) {
 		for (int chain_y = cy - 2; chain_y <= cy; ++chain_y)
-			editor.set_block_absolute(CHAIN_Y, cx, chain_y, cz);
+			carrier_block(editor, CHAIN_Y, cx, chain_y, cz);
 		const std::pair<int, int> back{-fx, -fz};
 		for (int r = -width; r <= width; ++r) {
 			const auto [bx, bz] = at(0, r);
-			editor.set_block_absolute(colour, bx, cy - 3, bz);
-			editor.set_block_absolute(colour, bx, cy - 4, bz);
+			carrier_block(editor, colour, bx, cy - 3, bz);
+			carrier_block(editor, colour, bx, cy - 4, bz);
 			const auto [sx, sz] = at(1, r);
-			structure_kit::place(editor,
+			carrier_part(editor,
 					structure_kit::stair_backed(POLISHED_DEEPSLATE_STAIRS, back), sx,
 					cy - 4, sz);
 		}
@@ -710,62 +734,61 @@ void draw_carrier(WorldEditor &editor, Kind kind, Block colour, double x, double
 			for (int r = -width; r <= width; ++r) {
 				const auto [gx, gz] = at(1, r);
 				const auto [fx2, fz2] = at(2, r);
-				editor.set_block_absolute(glass, gx, cy - 2, gz);
-				editor.set_block_absolute(glass, fx2, cy - 3, fz2);
+				carrier_block(editor, glass, gx, cy - 2, gz);
+				carrier_block(editor, glass, fx2, cy - 3, fz2);
 			}
 		} else {
 			for (int r : {-width, width}) {
 				const auto [bx, bz] = at(1, r);
-				connected_blocks::place_connected(editor, IRON_BARS, bx, cy - 3, bz);
+				carrier_connected(editor, IRON_BARS, bx, cy - 3, bz);
 			}
 			for (int r = -width; r <= width; ++r) {
 				const auto [bx, bz] = at(2, r);
-				connected_blocks::place_connected(editor, IRON_BARS, bx, cy - 3, bz);
-				structure_kit::place(editor,
-						structure_kit::top_slab(POLISHED_BLACKSTONE_SLAB), bx, cy - 5,
-						bz);
+				carrier_connected(editor, IRON_BARS, bx, cy - 3, bz);
+				carrier_part(editor, structure_kit::top_slab(POLISHED_BLACKSTONE_SLAB),
+						bx, cy - 5, bz);
 			}
 			const auto [bx, bz] = at(2, 0);
-			editor.set_block_absolute(IRON_BARS, bx, cy - 4, bz);
+			carrier_block(editor, IRON_BARS, bx, cy - 4, bz);
 		}
 	} else if (kind == Kind::Gondola || kind == Kind::Mixed) {
-		editor.set_block_absolute(CHAIN_Y, cx, cy, cz);
-		editor.set_block_absolute(CHAIN_Y, cx, cy - 1, cz);
+		carrier_block(editor, CHAIN_Y, cx, cy, cz);
+		carrier_block(editor, CHAIN_Y, cx, cy - 1, cz);
 		cabin_body(editor, colour, cx, cz, fx, fz, cy - 2, width, length, 2);
 	} else if (kind == Kind::CableCar) {
 		for (int f = -2; f <= 2; ++f) {
 			const auto [tx, tz] = at(f, 0);
-			editor.set_block_absolute(POLISHED_DEEPSLATE, tx, cy, tz);
+			carrier_block(editor, POLISHED_DEEPSLATE, tx, cy, tz);
 		}
 		for (int f : {-1, 1}) {
 			const auto [tx, tz] = at(f, 0);
 			for (int yy = cy - 3; yy < cy; ++yy)
-				editor.set_block_absolute(POLISHED_DEEPSLATE_WALL, tx, yy, tz);
+				carrier_block(editor, POLISHED_DEEPSLATE_WALL, tx, yy, tz);
 		}
 		cabin_body(editor, colour, cx, cz, fx, fz, cy - 4, width, length, 2);
 	} else if (kind == Kind::TBar || kind == Kind::JBar || kind == Kind::Platter) {
 		for (int chain_y = cy - 3; chain_y <= cy; ++chain_y)
-			editor.set_block_absolute(CHAIN_Y, cx, chain_y, cz);
+			carrier_block(editor, CHAIN_Y, cx, chain_y, cz);
 		if (kind == Kind::TBar) {
 			for (int r = -width; r <= width; ++r) {
 				const auto [bx, bz] = at(0, r);
-				connected_blocks::place_connected(editor, IRON_BARS, bx, cy - 4, bz);
+				carrier_connected(editor, IRON_BARS, bx, cy - 4, bz);
 			}
 		} else if (kind == Kind::JBar) {
 			for (int r = 0; r <= 1; ++r) {
 				const auto [bx, bz] = at(0, r);
-				connected_blocks::place_connected(editor, IRON_BARS, bx, cy - 4, bz);
+				carrier_connected(editor, IRON_BARS, bx, cy - 4, bz);
 			}
 		} else {
-			structure_kit::place(editor,
+			carrier_part(editor,
 					structure_kit::with_props(
 							IRON_TRAPDOOR, {{"half", "top"}, {"open", "false"}}),
 					cx, cy - 4, cz);
 		}
 	} else if (kind == Kind::Goods) {
-		editor.set_block_absolute(CHAIN_Y, cx, cy, cz);
-		editor.set_block_absolute(CHAIN_Y, cx, cy - 1, cz);
-		editor.set_block_absolute(CAULDRON, cx, cy - 2, cz);
+		carrier_block(editor, CHAIN_Y, cx, cy, cz);
+		carrier_block(editor, CHAIN_Y, cx, cy - 1, cz);
+		carrier_block(editor, CAULDRON, cx, cy - 2, cz);
 	}
 	(void)seed;
 }

@@ -1,6 +1,7 @@
 #include "providers.h"
 #include "tile_math.h"
 #include "elevation.h"
+#include "mapterhorn_coverage.h"
 #include "../net.h"
 
 #include <atomic>
@@ -12,9 +13,11 @@
 #include <functional>
 #include <iterator>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <numbers>
+#include <thread>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -653,8 +656,10 @@ std::optional<std::vector<std::vector<double>>> fetch_mapterhorn_terrain_grid(
 			}
 		});
 	}
-	if (source_pixels)
+	if (source_pixels) {
+		mark_mapterhorn_surface_model(bbox, root, sampled_sources, width, height);
 		*source_pixels = std::move(sampled_sources);
+	}
 	return grid;
 #endif
 }

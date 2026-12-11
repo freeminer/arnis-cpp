@@ -59,6 +59,43 @@ enum class ShieldStyle
 	WhitePlate
 };
 
+enum class PisteColour
+{
+	Green,
+	Blue,
+	Red,
+	Black,
+	Orange,
+	Yellow
+};
+enum class PisteSymbol
+{
+	GreenCircle,
+	BlueSquare,
+	BlackDiamond,
+	DoubleBlackDiamond,
+	OrangeOval
+};
+struct PisteMark
+{
+	enum class Kind
+	{
+		Plate,
+		Symbol
+	};
+	Kind kind{Kind::Plate};
+	PisteColour colour{PisteColour::Blue};
+	PisteSymbol symbol{PisteSymbol::BlueSquare};
+	static PisteMark plate(PisteColour value) { return {Kind::Plate, value, {}}; }
+	static PisteMark rating(PisteSymbol value) { return {Kind::Symbol, {}, value}; }
+	bool operator==(const PisteMark &) const = default;
+	bool operator<(const PisteMark &other) const
+	{
+		return std::tie(kind, colour, symbol) <
+			   std::tie(other.kind, other.colour, other.symbol);
+	}
+};
+
 struct PictogramKey
 {
 	std::string name;
@@ -133,10 +170,32 @@ struct LocalMapKey
 		return std::tie(x, z) < std::tie(other.x, other.z);
 	}
 };
+struct PisteBoardKey
+{
+	PisteMark mark;
+	std::string number;
+	std::string name;
+	bool operator==(const PisteBoardKey &) const = default;
+	bool operator<(const PisteBoardKey &other) const
+	{
+		return std::tie(mark, number, name) <
+			   std::tie(other.mark, other.number, other.name);
+	}
+};
+struct PisteMarkerKey
+{
+	PisteColour colour;
+	std::string number;
+	bool operator==(const PisteMarkerKey &) const = default;
+	bool operator<(const PisteMarkerKey &other) const
+	{
+		return std::tie(colour, number) < std::tie(other.colour, other.number);
+	}
+};
 
-class DecalKey
-		: public std::variant<PictogramKey, TextKey, TrafficKey, SpeedLimitKey,
-				  RouteShieldKey, PosterKey, ColumnPosterKey, MachineKey, LocalMapKey>
+class DecalKey : public std::variant<PictogramKey, TextKey, TrafficKey, SpeedLimitKey,
+						 RouteShieldKey, PosterKey, ColumnPosterKey, MachineKey,
+						 LocalMapKey, PisteBoardKey, PisteMarkerKey>
 {
 public:
 	using variant::variant;

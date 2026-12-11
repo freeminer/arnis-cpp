@@ -750,6 +750,8 @@ Block get_stair_block_for_material(const Block &material)
 		return SPRUCE_STAIRS;
 	if (material == DARK_OAK_PLANKS)
 		return DARK_OAK_STAIRS;
+	if (material == PALE_OAK_PLANKS)
+		return SMOOTH_QUARTZ_STAIRS;
 	if (material == MANGROVE_PLANKS)
 		return MANGROVE_STAIRS;
 	if (material == CHERRY_PLANKS)
@@ -810,6 +812,8 @@ Block get_slab_block_for_material(const Block &material)
 		return SPRUCE_SLAB;
 	if (material == DARK_OAK_PLANKS)
 		return DARK_OAK_SLAB;
+	if (material == PALE_OAK_PLANKS)
+		return SMOOTH_QUARTZ_SLAB;
 	if (material == QUARTZ_BLOCK || material == QUARTZ_BRICKS ||
 			material == WHITE_CONCRETE || material == MUSHROOM_STEM ||
 			material == CALCITE || material == PINK_TERRACOTTA ||

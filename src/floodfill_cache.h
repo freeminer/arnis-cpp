@@ -211,6 +211,9 @@ std::optional<CoordinateBitmap> collect_tree_keep_clear(
 // distinguish this deliberate refusal from an open way or a thin ring with no
 // interior, so they do not paint an orphan outline around untouched ground.
 bool is_oversized_ring(const ProcessedWay &way);
+/// Rust-equivalent classification shared by area processors that need to
+/// preserve mapped paved/leisure surfaces from being overwritten.
+bool is_sealed_surface_way(const ProcessedWay &way);
 
 /// Forward declaration
 class FloodFillCache;

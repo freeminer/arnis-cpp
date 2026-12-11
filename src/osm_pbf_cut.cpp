@@ -89,15 +89,20 @@ bool wanted(const tags_t &tags, int kind)
 			"leisure", "amenity", "tourism", "bridge", "railway", "roller_coaster",
 			"aerialway", "attraction", "barrier", "entrance", "door", "power", "historic",
 			"emergency", "advertising", "man_made", "aeroway", "3dmr", "shop", "office",
-			"landuse", "natural", "water", "waterway"};
+			"xmas:feature", "landuse", "natural", "water", "waterway"};
 	if (excluded(tags))
 		return false;
 	if (candidate(tags, any, std::size(any)))
 		return true;
 	if (kind == 1)
 		return !tags.empty(); // way(".":".") in the Rust source query
-	if (kind == 2)
-		return tags.contains("type") && tags.at("type") == "building";
+	if (kind == 2) {
+		const auto type = tags.find("type");
+		const auto route = tags.find("route");
+		return (type != tags.end() && type->second == "building") ||
+			   (route != tags.end() && route->second == "piste") ||
+			   tags.contains("piste:type");
+	}
 	const auto has = [&tags](const char *key, const char *value) {
 		auto it = tags.find(key);
 		return it != tags.end() && it->second == value;
@@ -114,6 +119,20 @@ bool wanted(const tags_t &tags, int kind)
 					has("public_transport", "station")) &&
 				   (has("train", "yes") || has("tram", "yes") || has("subway", "yes") ||
 						   has("light_rail", "yes")));
+}
+
+std::string filter_fingerprint_impl()
+{
+	// Keep this alongside wanted(): every key/value rule used by the PBF cut
+	// must participate in the cache identity.
+	return "any=building,building:part,highway,leisure,amenity,tourism,bridge,railway,"
+		   "roller_coaster,aerialway,attraction,barrier,entrance,door,power,historic,"
+		   "emergency,advertising,man_made,aeroway,3dmr,shop,office,xmas:feature,landuse,"
+		   "natural,water,waterway;exclude=landuse:salt_pond,natural:coastline|bay|strait,"
+		   "water:bay|ocean|sea,tidal:yes,waterway:tidal_channel,place:ocean|sea|bay|strait|"
+		   "sound|fjord;node-place=city|town|borough|suburb|village|quarter|neighbourhood|"
+		   "hamlet;node-raceway;rail-stop=stop_position|station;rail-mode=train|tram|subway|"
+		   "light_rail;relation-type=building;relation-route=piste;relation-key=piste:type";
 }
 
 tags_t copy_tags(const osmium::TagList &source)
@@ -180,6 +199,11 @@ struct WayRecord
 };
 
 } // namespace
+
+std::string filter_fingerprint()
+{
+	return filter_fingerprint_impl();
+}
 
 osm_parser::RawOsmDocument cut_extract(
 		const std::filesystem::path &path, const geographic::LLBBox &bbox, double pad_m)

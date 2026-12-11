@@ -1,5 +1,6 @@
 #include "clipping.h"
 #include "rust_numeric.h"
+#include "element_processing/fm_pistes.h"
 #include <algorithm>
 #include <cmath>
 #include <map>
@@ -206,6 +207,61 @@ std::vector<ProcessedNode> clip_way_to_bbox(
 		constexpr double endpoint_tolerance_squared = 50.0 * 50.0;
 		auto matches_endpoint = [=](const ProcessedNode &clipped,
 										const ProcessedNode &endpoint) {
+			const double dx = double(clipped.x) - endpoint.x;
+			const double dz = double(clipped.z) - endpoint.z;
+			return dx * dx + dz * dz < endpoint_tolerance_squared;
+		};
+		if (matches_endpoint(out.front(), nodes.front()))
+			out.front().id = nodes.front().id;
+		if (matches_endpoint(out.back(), nodes.back()))
+			out.back().id = nodes.back().id;
+	}
+	return out;
+}
+
+std::vector<ProcessedNode> clip_line_to_bbox(
+		const std::vector<ProcessedNode> &nodes, const XZBBox &box)
+{
+	if (nodes.empty())
+		return {};
+	if (std::all_of(nodes.begin(), nodes.end(), [&](const auto &node) {
+			return inside_box({double(node.x), double(node.z)}, box);
+		}))
+		return nodes;
+
+	std::vector<ProcessedNode> out;
+	auto append = [&](P point, bool original, const ProcessedNode &node) {
+		const int x = static_cast<int>(std::lround(point.x));
+		const int z = static_cast<int>(std::lround(point.z));
+		if (!out.empty() && out.back().x == x && out.back().z == z)
+			return;
+		out.push_back(original ? node : synthetic(nodes.front().id, out.size(), point));
+	};
+	for (std::size_t i = 0; i < nodes.size(); ++i) {
+		const auto &current = nodes[i];
+		const P a{double(current.x), double(current.z)};
+		const bool current_inside = inside_box(a, box);
+		if (current_inside)
+			append(a, true, current);
+		if (i + 1 >= nodes.size())
+			continue;
+		const auto &next = nodes[i + 1];
+		const P b{double(next.x), double(next.z)};
+		const bool next_inside = inside_box(b, box);
+		const auto clipped = clip_segment(a, b, box);
+		if (!clipped)
+			continue;
+		if (current_inside != next_inside) {
+			append(current_inside ? clipped->second : clipped->first, false, current);
+		} else if (!current_inside) {
+			append(clipped->first, false, current);
+			append(clipped->second, false, current);
+		}
+	}
+	if (out.size() >= 2) {
+		constexpr double endpoint_tolerance_squared = 50.0 * 50.0;
+		const auto matches_endpoint = [&](const ProcessedNode &clipped,
+											  const ProcessedNode &endpoint) {
 			const double dx = double(clipped.x) - endpoint.x;
 			const double dz = double(clipped.z) - endpoint.z;
 			return dx * dx + dz * dz < endpoint_tolerance_squared;
@@ -455,12 +511,34 @@ std::vector<ProcessedElement> cut_elements_to_outline(
 		return elements;
 	std::vector<ProcessedElement> result;
 	result.reserve(elements.size());
+	const auto keeps_members_whole = [](const tags_t &tags) {
+		const bool water = tags.contains("water") || tags.get("natural") == "water" ||
+						   tags.get("natural") == "bay" || tags.get("waterway") == "dock";
+		const bool building_multipolygon =
+				(tags.contains("building") || tags.contains("building:part")) &&
+				tags.get("type") == "multipolygon";
+		return water || building_multipolygon;
+	};
 	for (const auto &element : elements) {
 		if (element.is_way()) {
 			const auto &way = element.as_way();
 			if (auto clipped = cut_way_to_outline(way, world)) {
-				for (auto &piece : *clipped)
+				std::optional<std::array<std::pair<int, int>, 2>> aerialway_ends;
+				if (way.nodes.size() >= 2 &&
+						way.nodes.front().id != way.nodes.back().id &&
+						way.tags.contains("aerialway")) {
+					aerialway_ends = std::array<std::pair<int, int>, 2>{
+							{{way.nodes.front().x, way.nodes.front().z},
+									{way.nodes.back().x, way.nodes.back().z}}};
+				}
+				for (auto &piece : *clipped) {
+					if (aerialway_ends)
+						mark_cut_ends(piece.nodes, *aerialway_ends, way.id);
+					if (auto along = element_processing::pistes::clipped_along_tag(
+								way.tags, way.nodes, piece.nodes))
+						piece.tags.insert_or_assign(along->first, along->second);
 					result.emplace_back(std::move(piece));
+				}
 			} else {
 				result.emplace_back(way);
 			}
@@ -469,7 +547,23 @@ std::vector<ProcessedElement> cut_elements_to_outline(
 			if (world.contains(node.x, node.z))
 				result.emplace_back(node);
 		} else {
-			result.emplace_back(element.as_relation());
+			auto relation = element.as_relation();
+			if (!keeps_members_whole(relation.tags)) {
+				std::vector<ProcessedMember> members;
+				for (const auto &member : relation.members) {
+					if (!member.way)
+						continue;
+					if (auto clipped = cut_way_to_outline(*member.way, world)) {
+						for (auto &piece : *clipped)
+							members.emplace_back(std::move(piece), member.role);
+					} else {
+						members.emplace_back(member.way, member.role);
+					}
+				}
+				relation.members = std::move(members);
+			}
+			if (keeps_members_whole(relation.tags) || !relation.members.empty())
+				result.emplace_back(std::move(relation));
 		}
 	}
 	return result;

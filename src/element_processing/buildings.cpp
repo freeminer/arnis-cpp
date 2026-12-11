@@ -32,6 +32,7 @@
 #include "../rust_numeric.h"
 #include "buildings.h"
 #include "building_construction.h"
+#include "building_eras.h"
 #include "building_inset.h"
 #include "fortifications.h"
 #include "building_region.h"
@@ -3032,7 +3033,8 @@ std::optional<Block> get_roof_block_for_material_cpp(
 			normalized == "aluminum" || normalized == "corrugatedsteel" ||
 			normalized == "corrugatediron" || normalized == "corrugatedmetal" ||
 			normalized == "corrugatedironsheets" || normalized == "corrugated" ||
-			normalized == "cgi" || normalized == "tin" || normalized == "sheetmetal" ||
+			normalized == "cgi" || normalized == "tin" || normalized == "ironsheet" ||
+			normalized == "ironsheets" || normalized == "sheetmetal" ||
 			normalized == "metalsheet" || normalized == "metalplates")
 		return choose_block(
 				{POLISHED_ANDESITE, SMOOTH_STONE, LIGHT_GRAY_CONCRETE, IRON_BLOCK}, rng);
@@ -8893,7 +8895,7 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 		const interior_uses::InteriorUseIndex *interior_index,
 		const railways::RailPassages *rail_passages,
 		const NeighbourHeights *neighbour_heights, const InsetPlan *inset_plan,
-		const PartyTops *party_tops)
+		const PartyTops *party_tops, const building_eras::EraIndex *era_index)
 {
 	const auto packed_group_seed = style_seed.value_or(element.id);
 	const auto outline_year = packed_group_seed != element.id
@@ -9450,8 +9452,28 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 									: outline_year;
 	ArchEra era = static_cast<ArchEra>(
 			osm_parser::building_arch_era_dated(element.tags, start_year));
+	std::optional<std::int32_t> inferred_year;
 	if (era == ArchEra::Unknown && element.tags.contains("building:part"))
 		era = static_cast<ArchEra>(osm_parser::arch_era_from_hint(group_hint));
+	if (era == ArchEra::Unknown && !start_year &&
+			!element.tags.contains("building:part") && era_index) {
+		std::int64_t twice_area = 0;
+		for (std::size_t i = 1; i < element.nodes.size(); ++i)
+			twice_area += static_cast<std::int64_t>(element.nodes[i - 1].x) *
+								  element.nodes[i].z -
+						  static_cast<std::int64_t>(element.nodes[i].x) *
+								  element.nodes[i - 1].z;
+		const double scale_squared = scale_factor * scale_factor;
+		const double footprint_m2 =
+				std::abs(static_cast<double>(twice_area)) / (2.0 * scale_squared);
+		if (building_eras::takes_neighbours_era(element.tags, footprint_m2)) {
+			const auto [cx, cz] = building_eras::outline_centre(element.nodes);
+			if (const auto inferred = era_index->infer(cx, cz)) {
+				era = static_cast<ArchEra>(inferred->first);
+				inferred_year = inferred->second;
+			}
+		}
+	}
 	int climate_min_x = INT_MAX, climate_max_x = INT_MIN;
 	int climate_min_z = INT_MAX, climate_max_z = INT_MIN;
 	for (const auto &node : element.nodes) {
@@ -9740,8 +9762,9 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 			!is_tall_building && wall_attached &&
 			cached_footprint_size <= 800.0 * scale_factor * scale_factor &&
 			building_height <= 8 * floor_cycle + GROUND_FLOOR_BONUS;
+	const auto style_year = start_year ? start_year : inferred_year;
 	const PeriodCues period_cues{
-			start_year, osm_parser::is_art_deco(element.tags), dwelling, old_row_fabric};
+			style_year, osm_parser::is_art_deco(element.tags), dwelling, old_row_fabric};
 	const WindowArchetype window_archetype = pick_window_archetype(category, era,
 			building_style::building_region(wall_region), wall_block, group_seed,
 			period_cues);
@@ -15415,7 +15438,8 @@ void generate_building_from_relation(WorldEditor &editor,
 		const std::unordered_map<std::uint64_t, std::vector<std::uint64_t>>
 				*group_members,
 		const railways::RailPassages *rail_passages, const PartyTops *party_tops,
-		const std::unordered_map<std::uint64_t, std::uint64_t> *relation_part_groups)
+		const std::unordered_map<std::uint64_t, std::uint64_t> *relation_part_groups,
+		const building_eras::EraIndex *era_index)
 {
 	if (is_underground_building(relation.tags)) {
 		return;
@@ -15469,7 +15493,7 @@ void generate_building_from_relation(WorldEditor &editor,
 		generate_buildings(&editor, merged_way, args, relation_levels, flood_fill_cache,
 				building_passages, hole_polygons.empty() ? nullptr : &hole_polygons,
 				style_seed, road_mask, building_footprints, group_members, interior_index,
-				rail_passages, nullptr, nullptr, party_tops);
+				rail_passages, nullptr, nullptr, party_tops, era_index);
 	}
 }
 

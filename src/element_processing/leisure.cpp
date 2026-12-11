@@ -198,8 +198,8 @@ static void generate_leisure_area(WorldEditor &editor, const ProcessedWay &eleme
 				// are no holes, and only materialize a filtered list when needed.
 				const auto area_without_holes = without_holes(fill_result, holes);
 				if (leisure_type == "playground" || leisure_type == "recreation_ground")
-					structures::playground::scatter_playgrounds(
-							editor, *area_without_holes);
+					structures::playground::scatter_playgrounds(editor,
+							*area_without_holes, &road_mask, &building_footprints);
 				if (leisure_type == "pitch" || leisure_type == "track") {
 					const auto &vegetation = ground_decoration::loose_plant_blocks();
 					for (const auto &[x, z] : *area_without_holes) {

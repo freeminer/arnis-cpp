@@ -2,9 +2,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <optional>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -47,6 +50,13 @@ struct Landmark
 	// relief assets instead require the native elevation scale and stay level.
 	bool on_terrain = false;
 	bool requires_true_relief = false;
+	// A pre-oriented model is eligible only when the map turn is within the
+	// Rust catalogue's tolerance. Such a model is already aligned to world XZ
+	// and must not be rotated again while stamping.
+	std::optional<double> turn = std::nullopt;
+	// Optional overlay authored in the same schematic box; it fills only cells
+	// left empty by the model's own columns.
+	const char *shared_schematic_path = nullptr;
 };
 
 // Projection is owned by the map host.  Supplying resolved world anchors
@@ -56,6 +66,9 @@ struct WorldAnchor
 {
 	const char *qid;
 	int x, z;
+	// Distinguishes catalogue variants sharing a QID but using different
+	// geographic anchors/assets. Null preserves the older QID-only API.
+	const Landmark *landmark = nullptr;
 };
 struct WorldBounds
 {
@@ -75,6 +88,10 @@ struct PrescanResult
 
 const std::vector<Landmark> &catalogue();
 bool has_landmark(const std::string &qid);
+std::unordered_set<std::uint64_t> replaced_doors(
+		const std::vector<ProcessedElement> &elements,
+		const std::vector<std::pair<std::string, std::uint64_t>> &suppressed,
+		const std::function<bool(const std::pair<std::string, std::uint64_t> &)> &drawn);
 // Shared gate for prescan, elevation fitting and placement, matching Rust's
 // landmarks::placed: only enabled landmark props in object-building runs count.
 bool placed(const Args &args);

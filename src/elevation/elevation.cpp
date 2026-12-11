@@ -18,6 +18,85 @@
 
 namespace arnis::elevation
 {
+
+bool SourcePixels::SurfaceLattice::at(std::size_t x, std::size_t z) const
+{
+	if (cols == 0 || rows == 0 || values.size() != cols * rows)
+		return false;
+	return values[std::min(z, rows - 1) * cols + std::min(x, cols - 1)] != 0;
+}
+
+std::pair<std::size_t, std::size_t> SourcePixels::lattice_dims(
+		std::size_t width, std::size_t height, std::size_t step)
+{
+	step = std::max<std::size_t>(1, step);
+	const auto dims = [step](std::size_t size) {
+		if (size == 0)
+			return std::size_t{0};
+		const auto span = size - 1;
+		return span / step + (span % step != 0) + 1;
+	};
+	return {dims(width), dims(height)};
+}
+
+void SourcePixels::mark_surface_model(std::size_t width, std::size_t step,
+		const std::vector<std::uint8_t> &values, float surface_metres)
+{
+	step = std::max<std::size_t>(1, step);
+	const auto [cols, lattice_rows] = lattice_dims(width, rows.size(), step);
+	if (!width || values.size() != cols * lattice_rows)
+		return;
+	SurfaceLattice lattice{step, cols, lattice_rows, values};
+	for (std::size_t z = 0; z < rows.size(); ++z) {
+		auto &row = rows[z];
+		const auto j = std::min((z + step / 2) / step, lattice_rows - 1);
+		if (std::none_of(values.begin() + static_cast<std::ptrdiff_t>(j * cols),
+					values.begin() + static_cast<std::ptrdiff_t>((j + 1) * cols),
+					[](std::uint8_t v) { return v != 0; }))
+			continue;
+		auto runs = std::move(row.runs);
+		row.runs.clear();
+		for (std::size_t k = 0; k < runs.size(); ++k) {
+			const auto start = static_cast<std::size_t>(runs[k].first);
+			const auto end = k + 1 < runs.size()
+									 ? std::min<std::size_t>(width, runs[k + 1].first)
+									 : width;
+			for (std::size_t x = start; x < end;) {
+				const auto i = std::min((x + step / 2) / step, cols - 1);
+				const auto next = std::clamp((i + 1) * step - step / 2, x + 1, end);
+				row.push(x, lattice.at(i, j) ? std::max(runs[k].second, surface_metres)
+											 : runs[k].second);
+				x = next;
+			}
+		}
+	}
+	surface = std::move(lattice);
+}
+
+bool SourcePixels::any_surface_model() const
+{
+	return surface && std::any_of(surface->values.begin(), surface->values.end(),
+							  [](std::uint8_t value) { return value != 0; });
+}
+
+double SourcePixels::surface_share(std::size_t x, std::size_t z) const
+{
+	if (!surface || surface->cols == 0 || surface->rows == 0)
+		return 0.0;
+	const auto &l = *surface;
+	const double fx = static_cast<double>(x) / l.step;
+	const double fy = static_cast<double>(z) / l.step;
+	const auto i = static_cast<std::size_t>(fx);
+	const auto j = static_cast<std::size_t>(fy);
+	const double tx = fx - i, ty = fy - j;
+	const auto v = [&](std::size_t ix, std::size_t iz) {
+		return l.at(ix, iz) ? 1.0 : 0.0;
+	};
+	const double top = v(i, j) * (1.0 - tx) + v(i + 1, j) * tx;
+	const double bottom = v(i, j + 1) * (1.0 - tx) + v(i + 1, j + 1) * tx;
+	return top * (1.0 - ty) + bottom * ty;
+}
+
 namespace
 {
 std::size_t elevation_worker_count()

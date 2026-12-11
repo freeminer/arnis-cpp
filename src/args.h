@@ -128,6 +128,14 @@ enum class RiverBed
 	Off,
 	V1
 };
+// Rust's seasonal Christmas generation switch. Auto is resolved once at the
+// generation boundary from the current UTC date, so every piece uses one mode.
+enum class ChristmasMode
+{
+	Auto,
+	On,
+	Off
+};
 enum class CaveStyle
 {
 	Vanilla,
@@ -378,6 +386,7 @@ struct Args
 	RoadDetail road_detail{RoadDetail::Max};
 	WaterDetail water_detail{WaterDetail::Default};
 	RiverBed river_bed{RiverBed::Off};
+	ChristmasMode christmas{ChristmasMode::Auto};
 
 	// Ground level to use in the Minecraft world
 	int ground_level{-62};
@@ -431,6 +440,7 @@ struct Args
 			return;
 		winter = false;
 		post_apocalyptic = false;
+		christmas = ChristmasMode::Off;
 		lidar = false;
 		scale = celestial_world_scale(body);
 		mode = GenerationMode::TerrainOnly;
@@ -626,6 +636,9 @@ struct Args
 	// Measure one map-wide turn from the complete OSM area before rotation.
 	// Chunked hosts must settle this once per job, not once per chunk.
 	bool align_to_streets{false};
+	// Set when an archive vote has already chosen the rotation before local data is read.
+	// Prevents the parsed extract from replacing the selection-wide decision.
+	bool turn_measured{false};
 	// Java backend extras mirrored from Rust. Entity generation is opt-in.
 	bool traffic_lights{false};
 	// Optional Java data-pack extras. The library API carries the same requested

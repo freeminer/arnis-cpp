@@ -1,11 +1,16 @@
 #pragma once
 
 #include <cstddef>
+#include <chrono>
+#include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 #include <string>
 #include <optional>
 #include <tuple>
+#include <unordered_set>
+#include <unordered_map>
 
 #include "../../../arnis_adapter.h"
 #include "../floodfill_cache.h"
@@ -114,8 +119,45 @@ std::vector<std::pair<int, int>> point_columns(const WorldEditor &editor, int x,
 
 namespace playground
 {
-void scatter_playgrounds(
-		WorldEditor &editor, const std::vector<std::pair<int, int>> &cells);
+class Clutter
+{
+public:
+	struct Rect
+	{
+		int x0 = 0, z0 = 0, x1 = -1, z1 = -1;
+		static Rect at(int x, int z) { return {x, z, x, z}; }
+		Rect united(const Rect &other) const;
+		Rect moved(int dx, int dz) const;
+		std::size_t area() const;
+		bool has(int x, int z) const;
+		bool holds(const Rect &other) const;
+		bool overlaps(const Rect &other) const;
+		Rect grown(int amount) const;
+	};
+
+	static std::shared_ptr<const Clutter> collect(
+			const std::vector<ProcessedElement> &elements, const FloodFillCache &fills,
+			const std::optional<std::chrono::milliseconds> &timeout,
+			std::optional<Rect> own = std::nullopt);
+	bool contains(int x, int z) const;
+	bool covers(int x, int z) const;
+	const std::optional<Rect> &own() const { return own_; }
+
+private:
+	std::unordered_set<std::uint64_t> cells_;
+	std::vector<std::pair<std::uint64_t, Rect>> grounds_;
+	std::unordered_map<std::uint64_t, std::vector<std::size_t>> bins_;
+	std::optional<Rect> own_;
+	std::vector<std::size_t> near(const Rect &rect) const;
+	std::vector<std::pair<int, int>> way_cells(const ProcessedWay &way,
+			const FloodFillCache &fills,
+			const std::optional<std::chrono::milliseconds> &timeout) const;
+};
+
+void scatter_playgrounds(WorldEditor &editor,
+		const std::vector<std::pair<int, int>> &cells,
+		const CoordinateBitmap *roads = nullptr,
+		const CoordinateBitmap *buildings = nullptr);
 }
 
 namespace lighthouse
