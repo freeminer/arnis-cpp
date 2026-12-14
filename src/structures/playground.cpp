@@ -326,7 +326,7 @@ bool is_built_node(const tags_t &tags)
 }
 } // namespace
 
-std::vector<std::size_t> Clutter::near(const Rect &rect) const
+std::vector<std::size_t> Clutter::near_(const Rect &rect) const
 {
 	const int bx0 = floor_div(rect.x0, BIN), bz0 = floor_div(rect.z0, BIN);
 	const int bx1 = floor_div(rect.x1, BIN), bz1 = floor_div(rect.z1, BIN);
@@ -374,7 +374,7 @@ std::vector<std::pair<int, int>> Clutter::way_cells(const ProcessedWay &way,
 	for (const auto &node : way.nodes)
 		bounds = bounds.united(Rect::at(node.x, node.z));
 	std::vector<Rect> nearby;
-	for (const auto i : near(bounds))
+	for (const auto &i : near_(bounds))
 		if (grounds_[i].first != way.id)
 			nearby.push_back(grounds_[i].second);
 	if (nearby.empty())
@@ -455,7 +455,7 @@ std::shared_ptr<const Clutter> Clutter::collect(
 			if (!is_built_node(node.tags))
 				continue;
 			const Rect spot = Rect::at(node.x, node.z).grown(1);
-			if (result->near(spot).empty())
+			if (result->near_(spot).empty())
 				continue;
 			for (int z = spot.z0; z <= spot.z1; ++z)
 				for (int x = spot.x0; x <= spot.x1; ++x)

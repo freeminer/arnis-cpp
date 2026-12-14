@@ -353,7 +353,7 @@ std::optional<std::pair<std::vector<bool>, OutlineInset>> decide(
 		return flags;
 	};
 	const auto near_free = free_edges_by(nodes, outline, footprints, false);
-	const auto near = masked(near_free);
+	const auto near_ = masked(near_free);
 	const auto step = masked(free_edges_by(nodes, outline, footprints, true));
 	auto attempt = [&](const std::vector<bool> &near_flags,
 						   const std::vector<bool> &step_flags)
@@ -367,7 +367,7 @@ std::optional<std::pair<std::vector<bool>, OutlineInset>> decide(
 			return std::pair{step_flags, std::move(*inset)};
 		return std::nullopt;
 	};
-	if (auto result = attempt(near, step))
+	if (auto result = attempt(near_, step))
 		return result;
 	const auto keep = width_kept(nodes, near_free);
 	if (std::none_of(keep.begin(), keep.end(), [](bool v) { return v; }))
@@ -378,7 +378,7 @@ std::optional<std::pair<std::vector<bool>, OutlineInset>> decide(
 			result[i] = result[i] && !keep[i];
 		return result;
 	};
-	return attempt(kept(near), kept(step));
+	return attempt(kept(near_), kept(step));
 }
 } // namespace
 

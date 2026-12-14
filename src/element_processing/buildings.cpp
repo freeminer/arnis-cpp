@@ -9322,17 +9322,17 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 					cached_footprint_size, scale_factor, group_seed);
 			if (found != neighbour_heights->end() && !inferred.hall &&
 					!found->second.empty()) {
-				std::vector<double> near;
-				near.reserve(found->second.size());
+				std::vector<double> near_;
+				near_.reserve(found->second.size());
 				const double own_m = building_height / scale_factor;
 				for (const double h : found->second)
 					if (h <= 2.0 * own_m)
-						near.push_back(h);
-				if (!near.empty()) {
-					std::sort(near.begin(), near.end());
-					const auto n = near.size();
+						near_.push_back(h);
+				if (!near_.empty()) {
+					std::sort(near_.begin(), near_.end());
+					const auto n = near_.size();
 					const double median =
-							n % 2 ? near[n / 2] : (near[n / 2 - 1] + near[n / 2]) / 2.0;
+							n % 2 ? near_[n / 2] : (near_[n / 2 - 1] + near_[n / 2]) / 2.0;
 					const double cycle = std::max(1, floor_cycle);
 					const double own_storeys =
 							std::max(1.0, std::round((own_m - 2.0) / cycle));

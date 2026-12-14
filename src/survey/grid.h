@@ -131,9 +131,9 @@ inline std::vector<std::uint8_t> dilate(const std::vector<std::uint8_t> &mask,
 	for (std::size_t z = 0; z < height; ++z) {
 		const auto z0 = z > radius ? z - radius : 0;
 		const auto z1 = radius >= height - z ? height : z + radius + 1;
-		for (std::size_t near = z0; near < z1; ++near)
+		for (std::size_t near_ = z0; near_ < z1; ++near_)
 			for (std::size_t x = 0; x < width; ++x)
-				out[z * width + x] |= rows[near * width + x];
+				out[z * width + x] |= rows[near_ * width + x];
 	}
 	return out;
 }

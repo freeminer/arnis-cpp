@@ -1826,10 +1826,10 @@ void generate_rail_tunnel_shell(WorldEditor &editor, const ProcessedWay &element
 			rail_tunnel_points.emplace_back(x, z, floor_y, i % LIGHT_INTERVAL == 0);
 			if (floor_y <= world_editor::min_y())
 				continue;
-			const auto near = rail_faces_near(faces, i, n - 1);
+			const auto near_ = rail_faces_near(faces, i, n - 1);
 			for (int dx = -WALL_RADIUS; dx <= WALL_RADIUS; ++dx)
 				for (int dz = -WALL_RADIUS; dz <= WALL_RADIUS; ++dz) {
-					if (rail_beyond_portal(near, x + dx, z + dz))
+					if (rail_beyond_portal(near_, x + dx, z + dz))
 						continue;
 					const int top = editor.get_ground_level(x + dx, z + dz);
 					for (int y = floor_y; y <= ceil_y; ++y) {
@@ -2090,7 +2090,7 @@ void generate_rail_tunnel_shell(WorldEditor &editor, const ProcessedWay &element
 			continue;
 		if (ADVTRAINS_AVAILABLE)
 			advtrains::tunnel_floors.emplace_back(bx, floor_y, bz);
-		const auto near = rail_faces_near(station_faces, j, smoothed.size() - 1);
+		const auto near_ = rail_faces_near(station_faces, j, smoothed.size() - 1);
 
 		const int prev_ground = j > 0 ? editor.get_ground_level(smoothed[j - 1].first,
 												smoothed[j - 1].second)
@@ -2102,7 +2102,7 @@ void generate_rail_tunnel_shell(WorldEditor &editor, const ProcessedWay &element
 
 		for (int dx = -WALL_RADIUS; dx <= WALL_RADIUS; ++dx) {
 			for (int dz = -WALL_RADIUS; dz <= WALL_RADIUS; ++dz) {
-				if (rail_beyond_portal(near, bx + dx, bz + dz))
+				if (rail_beyond_portal(near_, bx + dx, bz + dz))
 					continue;
 				const int top = editor.get_ground_level(bx + dx, bz + dz);
 				for (int y = floor_y; y <= ceil_y; ++y) {

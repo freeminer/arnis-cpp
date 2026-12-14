@@ -331,7 +331,7 @@ void Beside::add(
 	}
 }
 
-bool Beside::near(int x, int z, int reach) const
+bool Beside::near_(int x, int z, int reach) const
 {
 	const auto [x0, z0] = block_of(x - reach, z - reach);
 	const auto [x1, z1] = block_of(x + reach, z + reach);
@@ -352,7 +352,7 @@ std::vector<std::optional<double>> Beside::pins(
 		return out;
 	for (std::size_t i = 0; i < n; ++i) {
 		const auto [x, z] = path[i];
-		if (!near(x, z, reach))
+		if (!near_(x, z, reach))
 			continue;
 		const auto own = heading(path, i);
 		std::optional<std::pair<int, double>> best;

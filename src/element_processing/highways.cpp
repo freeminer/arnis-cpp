@@ -310,20 +310,20 @@ std::vector<int> road_profile(const crate::world_editor::WorldEditor &editor,
 		}
 	}
 	for (const auto &pin : held) {
-		const auto near = [&](std::size_t i) {
+		const auto near_ = [&](std::size_t i) {
 			return std::abs(smooth[i] - static_cast<double>(pin.level)) <= 1.0;
 		};
 		std::size_t begin = pin.cell > static_cast<std::size_t>(pin.radius)
 									? pin.cell - pin.radius
 									: 0;
 		std::size_t i = pin.cell;
-		while (i > begin && near(i - 1)) {
+		while (i > begin && near_(i - 1)) {
 			--i;
 			if (!pins[i])
 				pins[i] = pin.level;
 		}
 		const auto end = std::min(n - 1, pin.cell + static_cast<std::size_t>(pin.radius));
-		for (i = pin.cell + 1; i <= end && near(i); ++i)
+		for (i = pin.cell + 1; i <= end && near_(i); ++i)
 			if (!pins[i])
 				pins[i] = pin.level;
 	}
@@ -3786,7 +3786,7 @@ crate::CoordinateBitmap collect_lowered_street_coords(
 		return pack_bucket(euclidean_div(x), euclidean_div(z));
 	};
 	for (int pass = 0; pass < 2 && !maybe_sunk.empty(); ++pass) {
-		std::unordered_set<std::uint64_t> near;
+		std::unordered_set<std::uint64_t> near_;
 		for (const auto *way : maybe_sunk) {
 			sample_way(*way, [&](double x, double z, double, double) {
 				const auto key = bucket(x, z);
@@ -3794,7 +3794,7 @@ crate::CoordinateBitmap collect_lowered_street_coords(
 				const auto bz = static_cast<std::int32_t>(key);
 				for (int dx = -1; dx <= 1; ++dx)
 					for (int dz = -1; dz <= 1; ++dz)
-						near.insert(pack_bucket(static_cast<std::int64_t>(bx) + dx,
+						near_.insert(pack_bucket(static_cast<std::int64_t>(bx) + dx,
 								static_cast<std::int64_t>(bz) + dz));
 			});
 		}
@@ -3807,7 +3807,7 @@ crate::CoordinateBitmap collect_lowered_street_coords(
 				continue;
 			sample_way(way, [&](double x, double z, double ux, double uz) {
 				const auto key = bucket(x, z);
-				if (near.contains(key))
+				if (near_.contains(key))
 					grid[key].push_back({static_cast<float>(x), static_cast<float>(z),
 							static_cast<float>(ux), static_cast<float>(uz)});
 			});

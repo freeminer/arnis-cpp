@@ -59,7 +59,7 @@ private:
 			CellHash>
 			cells_;
 	std::unordered_set<std::pair<int, int>, CellHash> blocks_;
-	bool near(int x, int z, int reach) const;
+	bool near_(int x, int z, int reach) const;
 };
 
 std::vector<std::vector<std::pair<std::size_t, bool>>> chains(std::size_t count,

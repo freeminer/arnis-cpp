@@ -1275,9 +1275,9 @@ std::shared_ptr<const PisteIndex> PisteIndex::build(
 				};
 				const auto bucket =
 						std::pair{gap_bucket(cell->first), gap_bucket(cell->second)};
-				bool near = false;
-				for (int dx = -1; dx <= 1 && !near; ++dx)
-					for (int dz = -1; dz <= 1 && !near; ++dz) {
+				bool near_ = false;
+				for (int dx = -1; dx <= 1 && !near_; ++dx)
+					for (int dz = -1; dz <= 1 && !near_; ++dz) {
 						const auto it =
 								taken.find({bucket.first + dx, bucket.second + dz});
 						if (it == taken.end())
@@ -1285,11 +1285,11 @@ std::shared_ptr<const PisteIndex> PisteIndex::build(
 						for (const auto &[ox, oz] : it->second)
 							if (std::hypot(double(ox - cell->first),
 										double(oz - cell->second)) < min_gap) {
-								near = true;
+								near_ = true;
 								break;
 							}
 					}
-				if (near)
+				if (near_)
 					continue;
 				taken[bucket].push_back(*cell);
 				const auto run_index =

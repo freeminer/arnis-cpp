@@ -238,14 +238,14 @@ struct Walkways
 
 	bool clear(int x, int z) const
 	{
-		const auto near = [&](const auto &set) {
+		const auto near_ = [&](const auto &set) {
 			for (int dx = -1; dx <= 1; ++dx)
 				for (int dz = -1; dz <= 1; ++dz)
 					if (set.contains(packed_coord(x + dx, z + dz)))
 						return true;
 			return false;
 		};
-		return !lines.contains(packed_coord(x, z)) && !near(nodes) && !near(crossings);
+		return !lines.contains(packed_coord(x, z)) && !near_(nodes) && !near_(crossings);
 	}
 };
 

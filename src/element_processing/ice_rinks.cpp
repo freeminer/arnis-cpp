@@ -60,7 +60,7 @@ bool plays_hockey(const ProcessedWay &way)
 std::optional<Block> marking(
 		double a, double c, double length, double width, double scale)
 {
-	const auto near = [](double value, double at) { return std::abs(value - at) < 0.5; };
+	const auto near_ = [](double value, double at) { return std::abs(value - at) < 0.5; };
 	const double goal_line = 0.055 * length;
 	const double mid_a = length / 2.0, mid_c = width / 2.0;
 	const double radius = std::min({4.57 * scale, width * .2, .08 * length});
@@ -68,16 +68,16 @@ std::optional<Block> marking(
 		const double distance = std::hypot(a - ca, c - cc);
 		return std::abs(distance - radius) < .5 || distance < .6;
 	};
-	if (near(a, mid_a) || ring(mid_a, mid_c))
-		return near(a, mid_a) && !ring(mid_a, mid_c) ? RED_CONCRETE : BLUE_CONCRETE;
-	if (near(a, .375 * length) || near(a, .625 * length))
+	if (near_(a, mid_a) || ring(mid_a, mid_c))
+		return near_(a, mid_a) && !ring(mid_a, mid_c) ? RED_CONCRETE : BLUE_CONCRETE;
+	if (near_(a, .375 * length) || near_(a, .625 * length))
 		return BLUE_CONCRETE;
 	for (const double end : {goal_line, length - goal_line}) {
 		const double inward = end < mid_a ? a - end : end - a;
 		const double crease = std::max(1.83 * scale, 1.5);
 		if (inward >= 0.0 && inward < crease && std::hypot(a - end, c - mid_c) < crease)
 			return LIGHT_BLUE_CONCRETE;
-		if (near(a, end))
+		if (near_(a, end))
 			return RED_CONCRETE;
 		const double faceoff_a = end < mid_a ? end + 6.1 * scale : end - 6.1 * scale;
 		for (const double faceoff_c : {mid_c - 6.7 * scale, mid_c + 6.7 * scale})

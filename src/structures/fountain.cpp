@@ -285,14 +285,14 @@ Room room_at(const WorldEditor &editor, const CoordinateBitmap &roads,
 
 std::optional<Cell> beside_wall(int x, int z, const auto &room)
 {
-	std::vector<Cell> near;
+	std::vector<Cell> near_;
 	for (int dz = -NUDGE; dz <= NUDGE; ++dz)
 		for (int dx = -NUDGE; dx <= NUDGE; ++dx) {
 			const auto state = room(x + dx, z + dz);
 			if (state == Room::Open || state == Room::Path)
-				near.emplace_back(x + dx, z + dz);
+				near_.emplace_back(x + dx, z + dz);
 		}
-	std::sort(near.begin(), near.end(), [=](const Cell &a, const Cell &b) {
+	std::sort(near_.begin(), near_.end(), [=](const Cell &a, const Cell &b) {
 		const auto da = std::tuple{
 				(a.first - x) * (a.first - x) + (a.second - z) * (a.second - z), a.second,
 				a.first};
@@ -308,10 +308,10 @@ std::optional<Cell> beside_wall(int x, int z, const auto &room)
 					return false;
 		return true;
 	};
-	const auto found = std::find_if(near.begin(), near.end(), roomy);
-	if (found != near.end())
+	const auto found = std::find_if(near_.begin(), near_.end(), roomy);
+	if (found != near_.end())
 		return *found;
-	return near.empty() ? std::nullopt : std::optional<Cell>(near.front());
+	return near_.empty() ? std::nullopt : std::optional<Cell>(near_.front());
 }
 
 std::optional<Pick> pick_node(const std::vector<Model> &all, const tags_t &tags, int x,

@@ -863,12 +863,12 @@ public:
 						mul(ahead, radius * std::sin(t))));
 			}
 		};
-		const auto far = line.at(line.length() + beyond);
-		flat.push_back(far);
-		arc(far, line.last());
+		const auto far_ = line.at(line.length() + beyond);
+		flat.push_back(far_);
+		arc(far_, line.last());
 		const auto downwind_from = flat.back();
-		const auto near = line.at(-before);
-		const auto downwind_to = add(near, mul(left(line.first()), side * 2.0 * radius));
+		const auto near_ = line.at(-before);
+		const auto downwind_to = add(near_, mul(left(line.first()), side * 2.0 * radius));
 		const double crosswind = norm(sub(downwind_to, downwind_from));
 		const auto n =
 				static_cast<std::size_t>(std::max(1.0, std::ceil(crosswind / step)));
@@ -1505,11 +1505,11 @@ std::optional<std::pair<std::size_t, double>> Paths::orbit_piece(
 {
 	const Circuit shape = tight ? TIGHT_CIRCUIT : WIDE_CIRCUIT;
 	const double radius = shape.radius * k;
-	const auto far = use.line.at(use.line.length() + use.beyond[std::size_t(tight)]);
+	const auto far_ = use.line.at(use.line.length() + use.beyond[std::size_t(tight)]);
 	const auto to_side = mul(left(use.line.last()), use.side);
-	const auto from = add(far, mul(to_side, 2.0 * radius));
-	const auto near = use.line.at(-shape.before * k);
-	const auto to = add(near, mul(left(use.line.first()), use.side * 2.0 * radius));
+	const auto from = add(far_, mul(to_side, 2.0 * radius));
+	const auto near_ = use.line.at(-shape.before * k);
+	const auto to = add(near_, mul(left(use.line.first()), use.side * 2.0 * radius));
 	const double at = PI * radius + norm(sub(to, from)) / 2.0;
 	PieceKey key{
 			PieceKeyKind::Orbit, {use.runway.strip, 0, 0}, 0, use.runway.back, tight};
@@ -2486,7 +2486,7 @@ std::vector<Strip> Field::read_strips(
 }
 
 std::optional<std::tuple<std::size_t, std::size_t, double>> Field::nearest_taxiway(
-		Point at, std::optional<Point> towards, double near, double far) const
+		Point at, std::optional<Point> towards, double near_, double far_) const
 {
 	std::optional<std::tuple<double, std::size_t, std::size_t, double>> best;
 	for (std::size_t a = 0; a < nodes.size(); ++a)
@@ -2502,7 +2502,7 @@ std::optional<std::tuple<std::size_t, std::size_t, double>> Field::nearest_taxiw
 			const auto foot = add(p, mul(delta, t));
 			const auto away = sub(foot, at);
 			const auto distance = norm(away);
-			if (distance > far || distance < near ||
+			if (distance > far_ || distance < near_ ||
 					(distance > 1e-6 && towards && turn_deg(*towards, away) > 50.0))
 				continue;
 			if (!best || distance < std::get<0>(*best))
@@ -2516,9 +2516,9 @@ std::optional<std::tuple<std::size_t, std::size_t, double>> Field::nearest_taxiw
 std::optional<std::size_t> Field::reach_taxiway(
 		std::size_t node, std::optional<Point> towards, double scale)
 {
-	const double near = towards ? 1.5 : 10.0 * scale;
+	const double near_ = towards ? 1.5 : 10.0 * scale;
 	const auto target =
-			nearest_taxiway(nodes[node].at, towards, near, STAND_REACH_M * scale);
+			nearest_taxiway(nodes[node].at, towards, near_, STAND_REACH_M * scale);
 	if (!target)
 		return std::nullopt;
 	return cut_taxiway(

@@ -492,15 +492,15 @@ bool street_side(const WorldEditor &editor, int x, int z)
 {
 	static constexpr std::array<int, 4> lane_reach{{1, 3, 5, 6}};
 	static constexpr std::array<int, 9> wall_reach{{1, 2, 4, 6, 8, 10, 12, 14, 16}};
-	const auto near = [&](const auto &hit, const auto &reach) {
+	const auto near_ = [&](const auto &hit, const auto &reach) {
 		for (const int distance : reach)
 			if (hit(x + distance, z) || hit(x - distance, z) || hit(x, z + distance) ||
 					hit(x, z - distance))
 				return true;
 		return false;
 	};
-	return near([&](int a, int b) { return editor.on_carriageway(a, b); }, lane_reach) &&
-		   near([&](int a, int b) { return editor.on_wall_footprint(a, b); }, wall_reach);
+	return near_([&](int a, int b) { return editor.on_carriageway(a, b); }, lane_reach) &&
+		   near_([&](int a, int b) { return editor.on_wall_footprint(a, b); }, wall_reach);
 }
 
 bool is_road_top(Block block)

@@ -148,7 +148,7 @@ private:
 	std::vector<std::pair<std::uint64_t, Rect>> grounds_;
 	std::unordered_map<std::uint64_t, std::vector<std::size_t>> bins_;
 	std::optional<Rect> own_;
-	std::vector<std::size_t> near(const Rect &rect) const;
+	std::vector<std::size_t> near_(const Rect &rect) const;
 	std::vector<std::pair<int, int>> way_cells(const ProcessedWay &way,
 			const FloodFillCache &fills,
 			const std::optional<std::chrono::milliseconds> &timeout) const;

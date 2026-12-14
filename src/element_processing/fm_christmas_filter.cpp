@@ -175,7 +175,7 @@ std::optional<std::vector<ProcessedElement>> without_seasonal_features(
 					});
 			if (!has_removed)
 				continue;
-			if (!member.way.unique())
+			if (!member.way.use_count() != 1)
 				member.way = std::make_shared<ProcessedWay>(*member.way);
 			clear_removed_node_tags(*member.way, removed_nodes);
 		}
