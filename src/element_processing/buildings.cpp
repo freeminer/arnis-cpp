@@ -9496,7 +9496,13 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 								  : climate_min_z + (climate_max_z - climate_min_z) / 2;
 	const auto climate =
 			editor->local_climate(climate_x, climate_z).value_or(editor->climate());
-	const auto [wall_lat, wall_lon] = editor->geo_anchor();
+	auto [wall_lat, wall_lon] = editor->geo_anchor();
+	if (editor->mg) {
+		const auto ll = editor->mg->pos_to_ll(
+				min_x + (max_x - min_x) / 2, min_z + (max_z - min_z) / 2);
+		wall_lat = ll.lat;
+		wall_lon = ll.lon;
+	}
 	const auto wall_region = building_style::material_region_at(wall_lat, wall_lon);
 	std::size_t party_length = 0;
 	std::size_t facade_length = 0;
@@ -10513,6 +10519,158 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 	if (const auto facade_color = mapillary::facades::building_color(element.id)) {
 		wall_block = get_building_wall_block_for_color(
 				RGB{(*facade_color)[0], (*facade_color)[1], (*facade_color)[2]}, rng);
+	}
+	// Rust's row-house kit paints a share of old residential fronts in a small
+	// set of neighbourhood traditions. Select that finish before facade details
+	// are drawn, while keeping explicit OSM material/colour and Mapillary styles
+	// authoritative.
+	if (!explicit_wall && condition == BuildingCondition::Normal &&
+			min_level_offset == 0 && !element.tags.contains("building:part") &&
+			!is_tall_building && !mapillary::facades::building_color(element.id) &&
+			editor->mg &&
+			(category == BuildingCategory::House ||
+					category == BuildingCategory::Residential ||
+					category == BuildingCategory::Default) &&
+			(era == ArchEra::Unknown || era == ArchEra::HistoricOrnate ||
+					era == ArchEra::TraditionalPreWar) &&
+			facade_plan.front_segment) {
+		const int seg_index = static_cast<int>(*facade_plan.front_segment);
+		const double frontage_m =
+				seg_index >= 0 &&
+								seg_index <
+										static_cast<int>(facade_plan.segments.size()) &&
+								facade_plan.segments[seg_index]
+						? facade_plan.segments[seg_index]->len /
+								  std::max(0.01, scale_factor)
+						: 0.0;
+		const double storeys = building_height / double(std::max(1, floor_cycle));
+		const auto ll = editor->mg->pos_to_ll(
+				min_x + (max_x - min_x) / 2, min_z + (max_z - min_z) / 2);
+		const double lat = ll.lat, lon = ll.lon;
+		enum class RowFinish
+		{
+			Painted,
+			PaintedTerrace,
+			EasternRow,
+			Greystone,
+			BayAndGable,
+			Terrace
+		};
+		std::optional<RowFinish> finish;
+		struct RowPlace
+		{
+			double south, north, west, east;
+			RowFinish finish;
+		};
+		static constexpr RowPlace places[] = {
+				{37.735, 37.806, -122.462, -122.395, RowFinish::Painted},
+				{37.755, 37.815, -122.300, -122.230, RowFinish::Painted},
+				{29.910, 29.980, -90.140, -90.020, RowFinish::Painted},
+				{32.760, 32.810, -79.960, -79.920, RowFinish::Painted},
+				{32.060, 32.085, -81.110, -81.080, RowFinish::Painted},
+				{24.540, 24.570, -81.820, -81.770, RowFinish::Painted},
+				{38.925, 38.945, -74.935, -74.900, RowFinish::Painted},
+				{42.330, 42.370, -71.100, -71.050, RowFinish::EasternRow},
+				{40.570, 40.880, -74.050, -73.850, RowFinish::EasternRow},
+				{39.900, 40.000, -75.230, -75.120, RowFinish::EasternRow},
+				{39.250, 39.330, -76.670, -76.550, RowFinish::EasternRow},
+				{38.880, 38.940, -77.060, -76.980, RowFinish::EasternRow},
+				{41.750, 42.020, -87.800, -87.600, RowFinish::Greystone},
+				{43.630, 43.700, -79.480, -79.300, RowFinish::BayAndGable},
+				{51.505, 51.525, -0.215, -0.190, RowFinish::PaintedTerrace},
+				{50.815, 50.840, -0.200, -0.100, RowFinish::PaintedTerrace},
+		};
+		for (const auto &place : places)
+			if (lat >= place.south && lat <= place.north && lon >= place.west &&
+					lon <= place.east) {
+				finish = place.finish;
+				break;
+			}
+		if (!finish && building_style::material_region_at(lat, lon) ==
+							   building_style::MaterialRegion::BritishIsles) {
+			const bool kintyre = lat > 55.24 && lon > -6.0;
+			const bool ireland = lon < -5.45 && lat >= 51.3 && lat < 55.45 && !kintyre;
+			const bool brick_city =
+					(lat >= 53.28 && lat < 53.42 && lon >= -6.40 && lon < -6.10) ||
+					(lat >= 54.53 && lat < 54.66 && lon >= -6.05 && lon < -5.80);
+			finish = ireland && !brick_city ? RowFinish::PaintedTerrace
+											: RowFinish::Terrace;
+		}
+		const auto year = start_year ? start_year : inferred_year;
+		const bool british = finish && (*finish == RowFinish::Terrace ||
+											   *finish == RowFinish::PaintedTerrace);
+		const bool victorian =
+				!british ||
+				(year ? *year < 1914
+					  : (era == ArchEra::HistoricOrnate || building_type == "terrace"));
+		const int max_storeys =
+				!finish ? 0
+						: (*finish == RowFinish::EasternRow
+										  ? 5
+										  : (*finish == RowFinish::Terrace ||
+																	*finish ==
+																			RowFinish::
+																					PaintedTerrace ||
+																	*finish ==
+																			RowFinish::
+																					BayAndGable
+															? 3
+															: 4));
+		const double detached_frontage =
+				!finish ? 0.0
+						: (*finish == RowFinish::Painted
+										  ? 12.0
+										  : (*finish == RowFinish::Greystone ||
+																	*finish ==
+																			RowFinish::
+																					BayAndGable
+															? 10.0
+															: 0.0));
+		const bool residential = category == BuildingCategory::House ||
+								 category == BuildingCategory::Residential ||
+								 category == BuildingCategory::Default;
+		const bool row_eligible = finish && residential && victorian && storeys >= 2.0 &&
+								  storeys <= max_storeys && footprint_m2 <= 800.0 &&
+								  frontage_m >= 5.0 && frontage_m <= 15.0 &&
+								  (wall_attached || frontage_m <= detached_frontage);
+		if (row_eligible) {
+			auto paint_rng = element_rng(visual_seed ^ 0x20854A1100000001ULL);
+			if (paint_rng.uniform(100) >= 25) {
+				if (*finish == RowFinish::Painted ||
+						(*finish == RowFinish::PaintedTerrace &&
+								paint_rng.uniform(100) < 40)) {
+					if (building_height <= 14.0 * scale_factor) {
+						if (*finish == RowFinish::PaintedTerrace) {
+							const std::pair<Block, int> pool[] = {{MUSHROOM_STEM, 16},
+									{SMOOTH_SANDSTONE, 4}, {WHITE_TERRACOTTA, 5},
+									{WHITE_CONCRETE, 3}, {LIGHT_BLUE_TERRACOTTA, 3},
+									{CLAY, 3}};
+							const int total = std::accumulate(std::begin(pool),
+									std::end(pool), 0, [](int sum, const auto &entry) {
+										return sum + entry.second;
+									});
+							int roll =
+									paint_rng.uniform(static_cast<std::uint32_t>(total));
+							for (const auto &[block, weight] : pool) {
+								if (roll < weight) {
+									wall_block = block;
+									window_block = GRAY_STAINED_GLASS;
+									accent_block = SMOOTH_QUARTZ;
+									break;
+								}
+								roll -= weight;
+							}
+						} else {
+							const Block pool[] = {SMOOTH_SANDSTONE, LIGHT_BLUE_TERRACOTTA,
+									CLAY, WHITE_TERRACOTTA};
+							wall_block = pool[paint_rng.uniform(4)];
+							window_block = GRAY_STAINED_GLASS;
+							accent_block = SMOOTH_QUARTZ;
+						}
+					}
+				}
+			}
+		}
 	}
 	const Block spandrel_block = window_archetype == WindowArchetype::DecoPiers
 										 ? deco_spandrel_for_wall(wall_block, group_seed)

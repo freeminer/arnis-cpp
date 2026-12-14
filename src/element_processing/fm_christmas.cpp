@@ -258,12 +258,9 @@ void draw_market_stall(WorldEditor &editor, Point origin, Point right, Point bac
 void place_market_cluster(WorldEditor &editor,
 		const BuildingFootprintBitmap &building_footprints,
 		const CoordinateBitmap &carriageway, const CoordinateBitmap &rail, Point at,
-		Point right, const std::vector<ProcessedNode> *outline)
+		Point right, const std::vector<const std::vector<ProcessedNode> *> &rings)
 {
 	const Point back{-right.second, right.first};
-	const std::vector<const std::vector<ProcessedNode> *> rings =
-			outline ? std::vector<const std::vector<ProcessedNode> *>{outline}
-					: std::vector<const std::vector<ProcessedNode> *>{};
 	int placed = 0;
 	for (int row = -1; row <= 1 && placed < 6; ++row) {
 		for (int col = 0; col <= 1 && placed < 6; ++col) {
@@ -273,10 +270,11 @@ void place_market_cluster(WorldEditor &editor,
 					return !editor.in_bounds(p.first, p.second);
 				}))
 				continue;
-			if (outline && std::any_of(cells.begin(), cells.end(), [&](const Point &p) {
-					return !area_layout::point_in_rings(
-							rings, {p.first + 0.5, p.second + 0.5});
-				}))
+			if (!rings.empty() &&
+					std::any_of(cells.begin(), cells.end(), [&](const Point &p) {
+						return !area_layout::point_in_rings(
+								rings, {p.first + 0.5, p.second + 0.5});
+					}))
 				continue;
 			const bool dry =
 					std::none_of(cells.begin(), cells.end(), [&](const Point &p) {
@@ -292,6 +290,18 @@ void place_market_cluster(WorldEditor &editor,
 			}
 		}
 	}
+}
+
+void place_market_cluster(WorldEditor &editor,
+		const BuildingFootprintBitmap &building_footprints,
+		const CoordinateBitmap &carriageway, const CoordinateBitmap &rail, Point at,
+		Point right, const std::vector<ProcessedNode> *outline)
+{
+	const std::vector<const std::vector<ProcessedNode> *> rings =
+			outline ? std::vector<const std::vector<ProcessedNode> *>{outline}
+					: std::vector<const std::vector<ProcessedNode> *>{};
+	place_market_cluster(
+			editor, building_footprints, carriageway, rail, at, right, rings);
 }
 
 bool open_christmas_square(const tags_t &tags)
@@ -330,6 +340,20 @@ std::optional<Point> feature_spot(const ProcessedElement &element)
 			return Point{node.x, node.z};
 		}
 	}
+	if (element.is_relation()) {
+		std::vector<std::vector<ProcessedNode>> outer_rings;
+		for (const auto &member : element.as_relation().members)
+			if (member.role == ProcessedMemberRole::Outer && member.way)
+				outer_rings.push_back(member.way->nodes);
+		merge_way_segments(outer_rings);
+		for (const auto &ring : outer_rings) {
+			if (!closed_way(ring))
+				continue;
+			if (const auto p = area_layout::interior_point(ring))
+				return Point{static_cast<int>(std::llround(p->first)),
+						static_cast<int>(std::llround(p->second))};
+		}
+	}
 	return std::nullopt;
 }
 
@@ -352,10 +376,9 @@ void place_town_hall_trees(WorldEditor &editor,
 	std::vector<std::pair<std::string, Point>> mapped;
 	for (const auto &element : elements) {
 		const auto &tags = element.tags();
-		if (tags.get("amenity") == "townhall" && element.is_node()) {
-			const auto &node = element.as_node();
-			halls.emplace_back(node.x, node.z);
-		}
+		if (tags.get("amenity") == "townhall")
+			if (const auto spot = feature_spot(element))
+				halls.push_back(*spot);
 		const auto feature = feature_value(tags);
 		if (feature == "tree" || feature == "christmas_tree" || feature == "market" ||
 				feature == "christmas_market") {
@@ -508,8 +531,8 @@ void place_town_hall_trees(WorldEditor &editor,
 					continue;
 				if (std::any_of(footprint.begin(), footprint.end(),
 							[&](Point p) {
-								return !area_layout::point_in_rings(
-											   ring_refs, {p.first + 0.5, p.second + 0.5}) ||
+								return !area_layout::point_in_rings(ring_refs,
+											   {p.first + 0.5, p.second + 0.5}) ||
 									   editor.water_at(p.first, p.second) ||
 									   editor.under_mapped_crown(p.first, p.second);
 							}) ||
@@ -671,6 +694,62 @@ void draw_lights(WorldEditor &editor, const LightSpan &span)
 				editor.set_block_with_properties_absolute(
 						structure_kit::with_props(END_ROD, {{"facing", "down"}}), x,
 						cy - 2, z);
+		}
+	}
+}
+
+void place_pedestrian_street_lights(WorldEditor &editor,
+		const std::vector<ProcessedElement> &elements, const Args &args,
+		const BuildingFootprintBitmap &building_footprints)
+{
+	if (args.scale < 0.5)
+		return;
+	const auto quiet = static_cast<std::int64_t>(120.0 * args.scale);
+	std::vector<Point> mapped_lights;
+	for (const auto &element : elements) {
+		if (feature_value(element.tags()) != "lighting")
+			continue;
+		if (const auto spot = feature_spot(element))
+			mapped_lights.push_back(*spot);
+	}
+	std::size_t placed = 0;
+	for (const auto &element : elements) {
+		if (!element.is_way())
+			continue;
+		const auto &way = element.as_way();
+		if (way.nodes.size() < 2 || closed_way(way.nodes) ||
+				way.tags.get("highway") != "pedestrian" ||
+				way.tags.get("area") == "yes" || !feature_value(way.tags).empty())
+			continue;
+		const auto &middle = way.nodes[way.nodes.size() / 2];
+		const bool has_nearby_lighting =
+				std::any_of(mapped_lights.begin(), mapped_lights.end(), [&](Point light) {
+					const auto dx = std::int64_t(light.first) - middle.x;
+					const auto dz = std::int64_t(light.second) - middle.z;
+					return dx * dx + dz * dz <= quiet * quiet;
+				});
+		if (has_nearby_lighting)
+			continue;
+		const auto spans = light_spans_along(way.nodes, building_footprints,
+				9.0 * args.scale, std::max(1, static_cast<int>(12.0 * args.scale)));
+		for (const auto &span : spans) {
+			if (placed >= 2000)
+				return;
+			const int min_x = std::min(span.a.first, span.b.first);
+			const int max_x = std::max(span.a.first, span.b.first);
+			const int min_z = std::min(span.a.second, span.b.second);
+			const int max_z = std::max(span.a.second, span.b.second);
+			bool in_bounds = true;
+			for (int x = min_x; x <= max_x && in_bounds; ++x)
+				for (int z = min_z; z <= max_z; ++z)
+					if (!editor.in_bounds(x, z)) {
+						in_bounds = false;
+						break;
+					}
+			if (!in_bounds)
+				continue;
+			draw_lights(editor, span);
+			++placed;
 		}
 	}
 }
@@ -1122,6 +1201,41 @@ void place_mapped_features(WorldEditor &editor,
 			}
 			continue;
 		}
+		if (element.is_relation() &&
+				(mapped_feature == "market" || mapped_feature == "christmas_market")) {
+			std::vector<std::vector<ProcessedNode>> outer_rings, inner_rings;
+			for (const auto &member : element.as_relation().members) {
+				if (!member.way)
+					continue;
+				if (member.role == ProcessedMemberRole::Outer)
+					outer_rings.push_back(member.way->nodes);
+				else if (member.role == ProcessedMemberRole::Inner)
+					inner_rings.push_back(member.way->nodes);
+			}
+			merge_way_segments(outer_rings);
+			merge_way_segments(inner_rings);
+			std::erase_if(
+					outer_rings, [](const auto &ring) { return !closed_way(ring); });
+			std::erase_if(
+					inner_rings, [](const auto &ring) { return !closed_way(ring); });
+			const auto at = feature_spot(element);
+			if (at && editor.in_bounds(at->first, at->second) &&
+					!building_footprints.contains(at->first, at->second) &&
+					!outer_rings.empty()) {
+				std::vector<const std::vector<ProcessedNode> *> rings;
+				rings.reserve(outer_rings.size() + inner_rings.size());
+				for (const auto &ring : outer_rings)
+					rings.push_back(&ring);
+				for (const auto &ring : inner_rings)
+					rings.push_back(&ring);
+				const auto frame = area_layout::Frame::of(outer_rings.front());
+				const Point axis = frame ? frame->along_axis()
+										 : (element.id() & 1 ? Point{0, 1} : Point{1, 0});
+				place_market_cluster(
+						editor, building_footprints, carriageway, rail, *at, axis, rings);
+			}
+			continue;
+		}
 		if (!element.is_node())
 			continue;
 		const auto &node = element.as_node();
@@ -1230,6 +1344,7 @@ void place_mapped_features(WorldEditor &editor,
 		}
 	}
 	place_town_hall_trees(editor, elements, args, building_footprints, carriageway, rail);
+	place_pedestrian_street_lights(editor, elements, args, building_footprints);
 }
 
 } // namespace arnis::element_processing::christmas
