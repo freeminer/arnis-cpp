@@ -20,7 +20,7 @@ use crate::element_processing::road_width;
 use crate::element_processing::surfaces::{
     cycleway_palette, get_blocks_for_surface, get_blocks_for_surface_way, semirandom_surface,
 };
-use crate::element_processing::traffic_lights::is_signal;
+use crate::element_processing::traffic_lights::{crossing_signalled, is_signal};
 use crate::element_processing::tunnel_grade::{
     chains, grade_line, pin_area_edges, planning_order, portal_cuttings, walkable, Beside, Bore,
     CUTTING_GAP,
@@ -820,16 +820,16 @@ pub fn generate_highways(
         if let Some(cars) = editor.car_network() {
             cars.place_way(editor, way.id);
         }
-        // A way with no room to be bored falls through and renders at grade.
+        // With no room to bore it renders at grade, or not at all if mapped underground.
         if renders_as_highway_tunnel(way)
-            && generate_highway_tunnel_shell(
+            && (generate_highway_tunnel_shell(
                 editor,
                 way,
                 args,
                 tunnel_internal_endpoints,
                 tunnel_portals,
                 tunnel_cells,
-            )
+            ) || mapped_underground(way))
         {
             return;
         }
@@ -1063,18 +1063,43 @@ fn renders_as_highway_tunnel(way: &ProcessedWay) -> bool {
     {
         return false;
     }
-    if way
-        .tags
-        .get("level")
-        .and_then(|l| l.parse::<i32>().ok())
-        .is_some_and(|l| l < 0)
-    {
+    if below_street_level(&way.tags) {
         return false;
     }
     !matches!(
         way.tags.get("highway").map(String::as_str),
         Some("street_lamp" | "crossing" | "bus_stop" | "proposed" | "construction" | "razed")
     )
+}
+
+/// Indoor mapping under the street: every `level` listed is below 0, as `-2` or `-1.5;-1`.
+pub(crate) fn below_street_level(tags: &HashMap<String, String>) -> bool {
+    tags.get("level").is_some_and(|levels| {
+        levels
+            .split(';')
+            .all(|l| l.trim().parse::<f64>().is_ok_and(|l| l < 0.0))
+    })
+}
+
+/// A tunnel the map puts under the ground: left out, not drawn at grade, if it cannot be bored.
+fn mapped_underground(way: &ProcessedWay) -> bool {
+    way.tags.get("location").map(String::as_str) == Some("underground")
+}
+
+/// A highway area under cover below the street: a concourse, not a sunken open plaza.
+pub(crate) fn area_under_ground(tags: &HashMap<String, String>) -> bool {
+    let tag = |k: &str| tags.get(k).map(String::as_str);
+    // The level says how deep; without one the layer does.
+    let deep = match tag("level") {
+        Some(_) => below_street_level(tags),
+        None => tag("layer").is_some_and(|l| l.trim().parse::<f64>().is_ok_and(|l| l < 0.0)),
+    };
+    tag("location") == Some("underground")
+        || tag("tunnel") == Some("yes")
+        || (deep
+            && ["indoor", "covered", "tunnel"]
+                .iter()
+                .any(|k| tag(k).is_some_and(|v| v != "no")))
 }
 
 // Endpoints shared by 2+ tunnel ways; these stay at depth instead of ramping up.
@@ -2231,8 +2256,8 @@ fn generate_highways_internal(
             }
         } else if highway_type == "crossing" || highway_type == "traffic_signals" {
             // Signal heads for signalised crossings and standalone traffic_signals nodes.
-            let signalised = highway_type == "traffic_signals"
-                || element.tags().get("crossing").map(String::as_str) == Some("traffic_signals");
+            let signalised =
+                highway_type == "traffic_signals" || crossing_signalled(element.tags());
             let signals = editor.traffic_signals();
             let placed = match (signalised, element, &signals) {
                 (true, ProcessedElement::Node(node), Some(signals)) => {
@@ -2377,6 +2402,10 @@ fn generate_highways_internal(
             let ProcessedElement::Way(way) = element else {
                 return;
             };
+            // A concourse under the street is no square on it.
+            if area_under_ground(&way.tags) {
+                return;
+            }
 
             // Handle areas like pedestrian plazas. Unified surface handling
             // via the shared surfaces module.
@@ -2410,10 +2439,8 @@ fn generate_highways_internal(
             let layer_value = layer_value_effective;
 
             // Skip if 'level' is negative in the tags (indoor mapping)
-            if let Some(level) = element.tags().get("level") {
-                if level.parse::<i32>().unwrap_or(0) < 0 {
-                    return;
-                }
+            if below_street_level(element.tags()) {
+                return;
             }
 
             let ProcessedElement::Way(way) = element else {
@@ -3300,12 +3327,8 @@ fn generate_highways_internal(
 
                         // Paint rides at the Y of the road cell under it; clamped because a
                         // rounded cell can land one outside the stamp on diagonals.
-                        let paint = |editor: &mut WorldEditor,
-                                     block: Block,
-                                     sx: i32,
-                                     sz: i32,
-                                     over: &[Block]| {
-                            let sy = if let Some(info) = bridge_member {
+                        let surface_y = |editor: &WorldEditor, sx: i32, sz: i32| {
+                            if let Some(info) = bridge_member {
                                 info.y_at(column_tds(sx, sz))
                             } else if let Some(ay) = approach_at(sx - *x, sz - *z) {
                                 ay
@@ -3313,7 +3336,14 @@ fn generate_highways_internal(
                                 flat_y(editor, sx, sz, offset)
                             } else {
                                 offset
-                            };
+                            }
+                        };
+                        let paint = |editor: &mut WorldEditor,
+                                     block: Block,
+                                     sx: i32,
+                                     sz: i32,
+                                     over: &[Block]| {
+                            let sy = surface_y(editor, sx, sz);
                             // Only over a road surface, so paint never lands on a neighbour.
                             if use_absolute_y {
                                 editor.set_block_absolute(block, sx, sy, sz, Some(over), None);
@@ -3415,6 +3445,42 @@ fn generate_highways_internal(
                                             CrossMark::Zebra | CrossMark::CrossingLines(_)
                                         ) {
                                             editor.mark_crossing(sx, sz);
+                                        }
+                                    }
+                                }
+                            }
+
+                            // A refuge island's kerb on the road's middle; the crossing runs
+                            // through it at road level.
+                            for row in markings.islands(way.id).iter().filter(|r| r.t == t) {
+                                let r = row.half + 1;
+                                for dx in -r..=r {
+                                    for dz in -r..=r {
+                                        let s = dx as f32 * ux + dz as f32 * uz;
+                                        let p = dx as f32 * perp_x + dz as f32 * perp_z;
+                                        if s.abs() > 0.5 || p.abs() > row.half as f32 + 0.5 {
+                                            continue;
+                                        }
+                                        let (sx, sz) = (*x + dx, *z + dz);
+                                        let sy = surface_y(editor, sx, sz) + 1;
+                                        if use_absolute_y {
+                                            editor.set_block_absolute(
+                                                SMOOTH_STONE_SLAB,
+                                                sx,
+                                                sy,
+                                                sz,
+                                                None,
+                                                None,
+                                            );
+                                        } else {
+                                            editor.set_block(
+                                                SMOOTH_STONE_SLAB,
+                                                sx,
+                                                sy,
+                                                sz,
+                                                None,
+                                                None,
+                                            );
                                         }
                                     }
                                 }
@@ -4703,6 +4769,7 @@ pub fn square_cells(
         if let ProcessedElement::Relation(r) = e {
             if r.tags.get("highway").is_some_and(|h| h == "pedestrian")
                 && r.tags.get("type").is_some_and(|t| t == "multipolygon")
+                && !area_under_ground(&r.tags)
             {
                 let rings = |role: crate::osm_parser::ProcessedMemberRole| {
                     let mut rings: Vec<Vec<ProcessedNode>> = r
@@ -4734,7 +4801,7 @@ pub fn square_cells(
         let ProcessedElement::Way(w) = e else {
             continue;
         };
-        if w.tags.get("highway").is_none_or(|h| h != "pedestrian") {
+        if w.tags.get("highway").is_none_or(|h| h != "pedestrian") || area_under_ground(&w.tags) {
             continue;
         }
         if w.tags.get("area").is_some_and(|a| a == "yes") {
@@ -4940,24 +5007,20 @@ pub(crate) fn surface_highway_type(way: &ProcessedWay) -> Option<&str> {
         return None;
     }
     // Negative levels are indoor mapping.
-    if way
-        .tags
-        .get("level")
-        .and_then(|l| l.parse::<i32>().ok())
-        .is_some_and(|l| l < 0)
-    {
+    if below_street_level(&way.tags) {
         return None;
     }
     Some(highway_type)
 }
 
-/// Tunnels render underground, unless there is no room to bore one.
+/// Tunnels render underground, or at grade with no room, unless mapped underground.
 pub(crate) fn tunnel_renders_at_surface(
     way: &ProcessedWay,
     editor: Option<&WorldEditor>,
     scale: f64,
 ) -> bool {
-    !renders_as_highway_tunnel(way) || editor.is_some_and(|e| !tunnel_bore_fits(e, way, scale))
+    !renders_as_highway_tunnel(way)
+        || (!mapped_underground(way) && editor.is_some_and(|e| !tunnel_bore_fits(e, way, scale)))
 }
 
 /// Collect all (x, z) coordinates that are covered by any rendered road or path
@@ -7403,6 +7466,34 @@ mod tests {
     }
 
     /// [`build_marked_ways`] with `--road-detail <detail>`.
+    #[test]
+    fn a_crossing_island_stands_on_the_road_with_a_level_cut_through() {
+        let xzbbox = XZBBox::rect_from_xz_lengths(200.0, 200.0).unwrap();
+        let road = way_through(
+            1,
+            &[(10, 10, 50), (2, 100, 50), (11, 190, 50)],
+            &[("highway", "secondary")],
+        );
+        let crossing = way_through(
+            2,
+            &[(20, 100, 30), (2, 100, 50), (21, 100, 70)],
+            &[
+                ("highway", "footway"),
+                ("footway", "crossing"),
+                ("crossing:island", "yes"),
+            ],
+        );
+        let mut editor = test_editor(&xzbbox);
+        build_marked_ways_at(&mut editor, &[road, crossing], "max");
+        let raised = |x: i32| editor.check_for_block(x, 1, 50, Some(&[SMOOTH_STONE_SLAB]));
+        let row: Vec<i32> = (85..=115).filter(|&x| raised(x)).collect();
+        assert!(!row.is_empty(), "no island");
+        assert!(!raised(100), "the crossing runs through at road level");
+        assert!(row.iter().any(|&x| x < 100) && row.iter().any(|&x| x > 100));
+        // Clear of the lanes either side.
+        assert!((85..=115).all(|x| !editor.check_for_block(x, 1, 53, Some(&[SMOOTH_STONE_SLAB]))));
+    }
+
     fn build_marked_ways_at(editor: &mut WorldEditor, ways: &[ProcessedWay], detail: &str) {
         let args = Args::parse_from(["arnis", "--bbox", "1,2,3,4", "--road-detail", detail].iter());
         build_marked_ways_with(editor, ways, &args);
@@ -7799,6 +7890,141 @@ mod tests {
             ("railway", "rail"),
             ("tunnel", "yes"),
         ])));
+    }
+
+    fn tags_of(tags: &[(&str, &str)]) -> StdMap<String, String> {
+        straight_tunnel(tags).tags
+    }
+
+    #[test]
+    fn levels_under_the_street_are_read_whole() {
+        let below = |level: &str| below_street_level(&tags_of(&[("level", level)]));
+        for level in [
+            "-1",
+            "-2",
+            "-0.7",
+            "-1.5",
+            "-1;-2",
+            "-1.5;-1",
+            " -2 ; -1.5 ",
+        ] {
+            assert!(below(level), "{level} lies under the street");
+        }
+        // Stairs and lifts that reach the street are drawn, as is anything unreadable.
+        for level in [
+            "0",
+            "1",
+            "-1;0",
+            "-0.7;0",
+            "0;-1",
+            "-2;-1;0;1",
+            "",
+            "-1-0",
+            "B1",
+        ] {
+            assert!(!below(level), "{level} reaches the street");
+        }
+        assert!(!below_street_level(&tags_of(&[("layer", "-1")])));
+
+        // A way under the street is neither bored nor drawn at grade.
+        for level in ["-1", "-0.7", "-1;-2"] {
+            let steps = straight_tunnel(&[("highway", "steps"), ("level", level)]);
+            assert_eq!(surface_highway_type(&steps), None, "{level}");
+            let bored =
+                straight_tunnel(&[("highway", "steps"), ("tunnel", "yes"), ("level", level)]);
+            assert!(!renders_as_highway_tunnel(&bored), "{level}");
+        }
+        let down = straight_tunnel(&[("highway", "steps"), ("level", "-1;0")]);
+        assert_eq!(surface_highway_type(&down), Some("steps"));
+    }
+
+    #[test]
+    fn an_area_under_the_ground_is_no_square() {
+        // The last is the concourse under Kongens Nytorv.
+        for tags in [
+            &[("location", "underground")][..],
+            &[("tunnel", "yes"), ("layer", "-1")],
+            &[("level", "-1"), ("indoor", "yes")],
+            &[("level", "-1.5"), ("covered", "yes")],
+            &[("level", "-1"), ("tunnel", "passage")],
+            &[("layer", "-1"), ("tunnel", "passage")],
+            &[("layer", "-1"), ("indoor", "yes")],
+            &[("layer", "-2"), ("covered", "yes")],
+            &[
+                ("layer", "-1"),
+                ("level", "-1"),
+                ("location", "underground"),
+                ("tunnel", "passage"),
+            ],
+        ] {
+            assert!(area_under_ground(&tags_of(tags)), "{tags:?}");
+        }
+        // A sunken plaza is open to the sky, and an avalanche gallery stands on the ground.
+        for tags in [
+            &[][..],
+            &[("level", "-1")],
+            &[("layer", "-1")],
+            &[("level", "-1"), ("covered", "no")],
+            &[("tunnel", "avalanche_protector")],
+            &[("tunnel", "building_passage")],
+            &[("tunnel", "passage")],
+            &[("covered", "yes")],
+            &[("level", "0"), ("indoor", "yes")],
+            &[("level", "0"), ("layer", "-1"), ("covered", "yes")],
+            &[("layer", "1"), ("covered", "yes")],
+        ] {
+            assert!(!area_under_ground(&tags_of(tags)), "{tags:?}");
+        }
+        // Such an area keeps no square's level either.
+        let ring = [(10, 10), (30, 10), (30, 30), (10, 30), (10, 10)];
+        let square = |tags: &[(&str, &str)]| {
+            let mut way = straight_tunnel(tags);
+            way.nodes = ring
+                .iter()
+                .enumerate()
+                .map(|(i, &(x, z))| ProcessedNode {
+                    id: 1 + (i as u64 % 4),
+                    tags: StdMap::new(),
+                    x,
+                    z,
+                })
+                .collect();
+            ProcessedElement::Way(way)
+        };
+        let open = [("highway", "pedestrian"), ("area", "yes"), ("level", "-1")];
+        let mut under = open.to_vec();
+        under.push(("location", "underground"));
+        let sunk = CoordinateBitmap::new_empty();
+        assert!(!square_cells(&[square(&open)], &sunk, 1.0).is_empty());
+        assert!(square_cells(&[square(&under)], &sunk, 1.0).is_empty());
+    }
+
+    /// With no room a road tunnel comes up to grade; a passage mapped underground is left out.
+    #[test]
+    fn an_underground_passage_with_no_room_is_left_out() {
+        let _guard = crate::world_editor::FLOOR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        crate::world_editor::set_terrain_floor_y(-62);
+        let xzbbox = XZBBox::rect_from_xz_lengths(120.0, 120.0).unwrap();
+        let low = tunnel_editor(&xzbbox, crate::ground::Ground::new_flat(-62));
+        let high = tunnel_editor(&xzbbox, crate::ground::Ground::new_flat(0));
+        let road = straight_tunnel(&[("highway", "residential"), ("tunnel", "yes")]);
+        let passage = straight_tunnel(&[
+            ("highway", "footway"),
+            ("tunnel", "yes"),
+            ("layer", "-1"),
+            ("location", "underground"),
+        ]);
+        let at_surface = |way, editor| tunnel_renders_at_surface(way, Some(editor), 1.0);
+        let got = (
+            at_surface(&road, &low),
+            at_surface(&passage, &low),
+            at_surface(&road, &high),
+            at_surface(&passage, &high),
+        );
+        crate::world_editor::set_terrain_floor_y(crate::world_editor::DEFAULT_MIN_Y);
+        assert_eq!(got, (true, false, false, false));
     }
 
     #[test]
@@ -8954,6 +9180,51 @@ mod tests {
         assert!(editor.keeps_its_ground(trunk.0 + 1, trunk.1 + 1, open));
         assert!(!editor.keeps_its_ground(trunk.0 + 2, trunk.1, open));
         assert!(!editor.keeps_its_ground(trunk.0 + 1, trunk.1, |x, z| (x, z) == trunk));
+    }
+
+    // A canopy trunk the cells before a door keep off keeps no pit to stand empty; a mapped
+    // tree there keeps its own.
+    #[test]
+    fn no_pit_waits_for_a_tree_before_a_door() {
+        use crate::canopy::CanopyData;
+        use crate::land_cover::{LandCoverData, LC_BUILT_UP};
+        let built_up = LandCoverData {
+            grid: vec![vec![LC_BUILT_UP]],
+            water_distance: vec![vec![0]],
+            water_blend_cache: once_cell::sync::OnceCell::new(),
+            beach_tiles: once_cell::sync::OnceCell::new(),
+            inland_water: Default::default(),
+            width: 1,
+            height: 1,
+            cells_per_meter: 1.0,
+        };
+        let xzbbox = XZBBox::rect_from_xz_lengths(64.0, 64.0).unwrap();
+        let open = |_: i32, _: i32| false;
+        let mut editor = test_editor(&xzbbox);
+        let canopy = CanopyData::from_grid(vec![20; 64 * 64], 64, 64);
+        editor.set_ground(std::sync::Arc::new(
+            crate::ground::Ground::new_flat_canopy_test(canopy, 64, 64)
+                .with_land_cover_test(built_up),
+        ));
+        let slot = crate::trees::schematic::trunk_slot_s(30, 30, editor.tree_slot_spacing());
+        assert!(editor.keeps_a_pit(slot.0 + 1, slot.1, open));
+        editor.keep_door_way(slot.0, slot.1);
+        assert!(!editor.keeps_a_pit(slot.0 + 1, slot.1, open));
+        editor.index_standing_trunks();
+        assert!(!editor.keeps_a_pit(slot.0 + 1, slot.1, open));
+        let trunk = (slot.0 + 3, slot.1);
+        let mapped = vec![ProcessedElement::Node(ProcessedNode {
+            id: 9,
+            tags: [("natural".to_string(), "tree".to_string())].into(),
+            x: trunk.0,
+            z: trunk.1,
+        })];
+        editor.set_mapped_trunks(std::sync::Arc::new(
+            crate::trees::mapped::MappedTrunks::collect(&mapped, 1.0),
+        ));
+        editor.keep_door_way(trunk.0, trunk.1);
+        editor.index_standing_trunks();
+        assert!(editor.keeps_a_pit(trunk.0 + 1, trunk.1, open));
     }
 
     /// The trunks found once for the area keep the ground the slots worked out cell by cell

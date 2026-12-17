@@ -110,11 +110,33 @@ p = page({});
 initNewBadges(p.doc, { getItem: () => '{oops', setItem: () => { throw new Error('full'); } });
 assert.ok(!p.badges[0].gone);
 
+// A computer that never ran Arnis: nothing is new to it, so no badge shows, now or later.
+{
+  const fresh = new Map();
+  const freshStore = { getItem: (k) => fresh.get(k) ?? null, setItem: (k, v) => fresh.set(k, v) };
+  const q = page({});
+  initNewBadges(q.doc, freshStore, { firstStart: true });
+  assert.ok(q.badges.every((b) => b.gone), 'no badge on the first start ever');
+  assert.deepStrictEqual(q.marks(), [0, 0, 0], 'and no section mark');
+  assert.ok(!q.rows.pedestrians.classList.has('has-new-badge'));
+  assert.strictEqual(JSON.parse(fresh.get('arnis-new-pedestrians')).used, true, 'spent for good');
+  const later = page({});
+  initNewBadges(later.doc, freshStore);
+  assert.ok(later.badges.every((b) => b.gone), 'nor on the next start');
+}
+
 // The markup and the styles the module relies on.
 const html = fs.readFileSync(new URL('../../src/gui/index.html', import.meta.url), 'utf8');
 const css = fs.readFileSync(new URL('../../src/gui/css/settings.css', import.meta.url), 'utf8');
 const store_js = fs.readFileSync(new URL('../../src/gui/js/settings-store.js', import.meta.url), 'utf8');
-for (const key of ['police_chase', 'align-streets', 'lowered-streets', 'mc-version']) assert.match(html, new RegExp(`class="new-badge"[^>]*data-new="${key}" data-new-when="`));
+for (const key of ['police_chase', 'align-streets', 'lowered-streets', 'mc-version', 'christmas']) assert.match(html, new RegExp(`class="new-badge"[^>]*data-new="${key}" data-new-when="`));
+// One badge per feature, and none already "used" by its default, or it never shows.
+const keys = [...html.matchAll(/class="new-badge"[^>]*data-new="([^"]+)"/g)].map((m) => m[1]);
+assert.deepStrictEqual(keys, [...new Set(keys)], 'a feature carries one badge');
+for (const [, id, not] of html.matchAll(/data-new-when="#([\w-]+):(not\()?checked/g)) {
+  const on = new RegExp(`<input[^>]*id="${id}"[^>]*\\schecked[\\s>]`).test(html);
+  assert.ok(on === !!not, `#${id}: a badge gone at its default`);
+}
 assert.match(css, /\.settings-row\.has-new-badge:not\(\.is-modified\) \.setting-heading > \.setting-revert \{\s*display: none;/);
 assert.match(store_js, /slot\.insertBefore\(button, slot\.querySelector\(':scope > \.new-badge'\)\)/, 'the revert button goes before a badge');
 console.log('new-badges ok');

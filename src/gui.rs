@@ -255,10 +255,6 @@ pub fn run_gui() -> Result<(), String> {
             gui_get_world_map_data,
             gui_show_in_folder,
             gui_get_3d_model_attributions,
-            gui_get_terrain_preview,
-            gui_get_preview_landcover,
-            gui_get_preview_buildings,
-            gui_get_preview_facades,
             gui_turn_preview,
             gui_precompute_facades,
             gui_cancel_precompute,
@@ -284,7 +280,8 @@ pub fn run_gui() -> Result<(), String> {
             gui_live_stop,
             gui_live_status,
             gui_live_eula_accepted,
-            gui_live_teleport
+            gui_live_teleport,
+            gui_live_player
         ])
         .setup(|app| {
             let app_handle = app.handle();
@@ -585,6 +582,23 @@ fn gui_live_teleport(lat: f64, lng: f64) -> Result<(), String> {
     {
         Some(s) if !s.is_finished() => {
             s.teleport(lat, lng);
+            Ok(())
+        }
+        _ => Err("Live mode is not running.".to_string()),
+    }
+}
+
+/// Ops, deops, kicks, bans or unbans a player from the player list.
+#[tauri::command]
+fn gui_live_player(name: String, action: String) -> Result<(), String> {
+    let action = crate::live::PlayerAction::parse(&action).ok_or("Unknown action")?;
+    match LIVE_SESSION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        Some(s) if !s.is_finished() => {
+            s.player_action(&name, action);
             Ok(())
         }
         _ => Err("Live mode is not running.".to_string()),
@@ -1223,64 +1237,6 @@ pub fn update_player_spawn_y_after_generation(
     // Write the updated level.dat file
     crate::world_utils::replace_file_atomically(&level_path, &compressed_data)
         .map_err(|e| format!("Failed to write updated level.dat: {e}"))
-}
-
-/// Fetches a reduced-resolution elevation + land-cover grid for the 3D
-/// terrain preview. Returns one raw binary blob (layout in preview_3d.rs)
-/// so megabytes of grid data skip JSON serialization.
-#[tauri::command]
-async fn gui_get_terrain_preview(
-    bbox_text: String,
-    aws_only: bool,
-) -> Result<tauri::ipc::Response, String> {
-    let bytes = tauri::async_runtime::spawn_blocking(move || {
-        let _preview = crate::net::preview()?;
-        crate::preview_3d::build_preview_payload(&bbox_text, aws_only)
-    })
-    .await
-    .map_err(|e| format!("Preview task failed: {e}"))??;
-    Ok(tauri::ipc::Response::new(bytes))
-}
-
-/// ESA land-cover grid for the 3D preview, fetched lazily when the user
-/// enables the overlay toggle (layout in preview_3d.rs).
-#[tauri::command]
-async fn gui_get_preview_landcover(bbox_text: String) -> Result<tauri::ipc::Response, String> {
-    let bytes = tauri::async_runtime::spawn_blocking(move || {
-        let _preview = crate::net::preview()?;
-        crate::preview_3d::build_landcover_grid(&bbox_text)
-    })
-    .await
-    .map_err(|e| format!("Preview land cover task failed: {e}"))??;
-    Ok(tauri::ipc::Response::new(bytes))
-}
-
-/// Facade wall quads for the 3D preview: lon/lat corners pushed clear of the
-/// extruded footprint (see `preview_walls_from_cache`), wall height, and the
-/// 8 px/m texture as a data URL.
-///
-/// Read from the facade cache, so whatever a generation or the Precompute
-/// button has already built for this area shows without a setting and without
-/// the network. An area nothing has been built for yields an empty list.
-#[tauri::command]
-async fn gui_get_preview_facades(bbox_text: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::mapillary::facades::preview_walls_from_cache(&bbox_text)
-    })
-    .await
-    .map_err(|e| format!("Preview facades task failed: {e}"))?
-}
-
-/// Overture building footprints for the 3D preview as GeoJSON. Size-gated;
-/// the frontend ignores all errors (buildings are a best-effort overlay).
-#[tauri::command]
-async fn gui_get_preview_buildings(bbox_text: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let _preview = crate::net::preview()?;
-        crate::preview_3d::build_buildings_geojson(&bbox_text)
-    })
-    .await
-    .map_err(|e| format!("Preview buildings task failed: {e}"))?
 }
 
 /// What the map shows for a selection with Align to Streets or a typed angle.
@@ -2577,6 +2533,16 @@ fn piece_argv(args: &Args, world_path: &Path, flags: &[String]) -> Vec<std::ffi:
     values.extend(switches.iter().filter(|f| f.1).map(|f| f.0.to_string()));
     if let Some(t) = args.timeout {
         values.push(format!("--timeout={}", t.as_secs()));
+    }
+    if args.lidar {
+        values.extend([
+            "--lidar=true".to_string(),
+            format!("--garden-detail={}", args.garden_detail),
+            format!("--measured-trees={}", args.measured_trees),
+            format!("--measured-heights={}", args.measured_heights),
+            format!("--measured-roofs={}", args.measured_roofs),
+            format!("--lidar-max-mb={}", args.lidar_max_mb),
+        ]);
     }
     // Without a token a piece refuses the facades it is asked for; the window builds without.
     if let Some(on) = args.mapillary_facades {
@@ -3927,6 +3893,12 @@ fn gui_start_generation(
                     (fetch_result, overture_data, ground_handle.join().ok())
                 })
             };
+            if args.use_3d && !args.skip_objects() {
+                crate::models_3d::catalogue::read_list_meanwhile();
+            }
+            if crate::models_3d::entries::active(&args) {
+                crate::models_3d::entries::read_list_meanwhile();
+            }
             let (fetch_result, overture_data, ground) = off_worker(fetch_all);
 
             offline_complete()?;
@@ -3946,10 +3918,13 @@ fn gui_start_generation(
                         args.debug,
                         &crate::projection::ProjectionSpec::from_args(&args),
                     );
+                    crate::models_3d::entries::prewarm(&elements, &args);
                     crate::models_3d::Models3dPipeline::prescan(
                         &elements,
                         &args,
                         &Default::default(),
+                        &Default::default(),
+                        bbox,
                     )
                     .prewarm();
                 }
@@ -3965,6 +3940,10 @@ fn gui_start_generation(
             // Run world generation
             match fetch_result {
                 Ok(raw_data) => {
+                    // Same as run_cli: the building entries' values, before the map is parsed.
+                    let mut raw_data = raw_data;
+                    let building_values =
+                        crate::building_values::for_run(&args, &mut raw_data, &bbox);
                     let (
                         mut parsed_elements,
                         mut xzbbox,
@@ -3991,6 +3970,15 @@ fn gui_start_generation(
                         }
                         None => None,
                     };
+                    // Same as run_cli: before the merge judges buildings against the water.
+                    let mut ground = ground;
+                    ground.drop_unmapped_water(
+                        &parsed_elements,
+                        &xzbbox,
+                        args.scale,
+                        args.water.water_detail.channel_width_cap(args.scale),
+                    );
+                    ground.level_walled_basins(&parsed_elements, &xzbbox, &args);
                     // The same merge as run_cli: measured heights, Overture, garden buildings.
                     crate::building_sources::merge(
                         &mut parsed_elements,
@@ -3999,11 +3987,10 @@ fn gui_start_generation(
                         &xzbbox,
                         args.overture && !args.skip_objects(),
                         args.scale,
+                        building_values.as_ref(),
                     );
 
                     osm_parser::sort_by_priority(&mut parsed_elements);
-
-                    let mut ground = ground;
 
                     // Where line waterways are piped under roads; the masks skip it too.
                     ground.pipe_channels_under_roads(&parsed_elements, &xzbbox, &args);
@@ -4278,6 +4265,7 @@ mod locale_tests {
         ("sv", include_str!("gui/locales/sv.json")),
         ("ua", include_str!("gui/locales/ua.json")),
         ("vi", include_str!("gui/locales/vi.json")),
+        ("tr", include_str!("gui/locales/tr.json")),
         ("zh-CN", include_str!("gui/locales/zh-CN.json")),
     ];
 

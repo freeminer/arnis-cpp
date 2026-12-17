@@ -11,6 +11,7 @@ mod block_palette;
 mod bresenham;
 mod building_facades;
 mod building_sources;
+mod building_values;
 mod canopy;
 mod caves;
 mod celestial;
@@ -62,8 +63,6 @@ mod osm_pbf;
 mod osm_tiles;
 mod output_args;
 mod overture;
-#[cfg(feature = "gui")]
-mod preview_3d;
 #[cfg(feature = "gui")]
 mod progress;
 mod progress_json;
@@ -283,6 +282,22 @@ fn run_cli() {
     let mut args: Args = Args::parse();
     if args.capabilities {
         println!("{}", args::capabilities_json());
+        return;
+    }
+    // The model catalogue's bake and its child: developer commands, which build no world.
+    if let Some(job) = &args.judge_model_file {
+        if let Err(why) = models_3d::catalogue::judge_file(job) {
+            eprintln!("{why}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(dir) = &args.bake_model_catalogue {
+        retrieve_data::set_overpass_urls(args.overpass_url.clone());
+        net::set_offline(args.offline);
+        if !models_3d::catalogue::bake(dir, !args.offline) {
+            std::process::exit(1);
+        }
         return;
     }
     // Ahead of the early exits below, which would otherwise skip Live without a word.
@@ -921,6 +936,12 @@ fn run_generation_cli(mut args: Args, asked_mob_spawning: args::MobSpawning) {
         println!("{} Fetching Overture Maps data...", "  [+]".bold());
     }
     let fetch_start = std::time::Instant::now();
+    if args.use_3d && !skip_objects {
+        models_3d::catalogue::read_list_meanwhile();
+    }
+    if models_3d::entries::active(&args) {
+        models_3d::entries::read_list_meanwhile();
+    }
     let (peak_tx, peaks) = crate::elevation::PeakSource::channel();
     let (raw_data, overture_data, mut ground) = std::thread::scope(|s| {
         // Owned here, so a panic below drops it and the terrain thread stops waiting.
@@ -1031,7 +1052,15 @@ fn run_generation_cli(mut args: Args, asked_mob_spawning: args::MobSpawning) {
                 args.debug,
                 &projection::ProjectionSpec::from_args(&args),
             );
-            models_3d::Models3dPipeline::prescan(&elements, &args, &Default::default()).prewarm();
+            models_3d::entries::prewarm(&elements, &args);
+            models_3d::Models3dPipeline::prescan(
+                &elements,
+                &args,
+                &Default::default(),
+                &Default::default(),
+                effective_bbox,
+            )
+            .prewarm();
         }
         let uncached = net::uncached();
         if !uncached.is_empty() {
@@ -1085,6 +1114,9 @@ fn run_generation_cli(mut args: Args, asked_mob_spawning: args::MobSpawning) {
     }
     let args = args;
 
+    let mut raw_data = raw_data;
+    let building_values = building_values::for_run(&args, &mut raw_data, &effective_bbox);
+
     // Parse raw data
     let (mut parsed_elements, mut xzbbox, outline_suppression, part_groups, relation_parts) =
         osm_parser::parse_osm_data(
@@ -1111,6 +1143,15 @@ fn run_generation_cli(mut args: Args, asked_mob_spawning: args::MobSpawning) {
         outline
     });
 
+    // Before the merge judges the laser's sheds and Overture's footprints against the water.
+    ground.drop_unmapped_water(
+        &parsed_elements,
+        &xzbbox,
+        args.scale,
+        args.water.water_detail.channel_width_cap(args.scale),
+    );
+    ground.level_walled_basins(&parsed_elements, &xzbbox, &args);
+
     // OSM's buildings with what the laser and Overture add, the same as the window.
     building_sources::merge(
         &mut parsed_elements,
@@ -1119,6 +1160,7 @@ fn run_generation_cli(mut args: Args, asked_mob_spawning: args::MobSpawning) {
         &xzbbox,
         args.overture && !skip_objects,
         args.scale,
+        building_values.as_ref(),
     );
 
     osm_parser::sort_by_priority(&mut parsed_elements);

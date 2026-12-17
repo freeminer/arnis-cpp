@@ -216,11 +216,11 @@ pub struct Args {
     pub canopy_height: bool,
 
     /// Use open airborne laser scans and aerial photos where a region publishes them
-    /// (Bavaria, North Rhine-Westphalia, France, the Netherlands, Luxembourg, Estonia,
-    /// Latvia, Switzerland, much of the United States, parts of Canada). Off by
+    /// (Bavaria, North Rhine-Westphalia, Brandenburg, France, the Netherlands, Luxembourg,
+    /// Estonia, Latvia, Switzerland, much of the United States, parts of Canada). Off by
     /// default: the first run of an area downloads 50 to 330 MB a square kilometre.
-    /// The features below follow it. Never used for One World pieces, and skipped
-    /// for areas over 16 km² or past --lidar-max-mb.
+    /// The features below follow it. Skipped for areas over 25 km² (for a One World job,
+    /// its whole selection), past --lidar-max-mb, and in Live.
     #[arg(long = "lidar", default_value_t = false, action = ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
     pub lidar: bool,
 
@@ -325,6 +325,14 @@ pub struct Args {
     /// Print generation-only timing to stderr (excludes data fetching)
     #[arg(long, hide = true)]
     pub benchmark: bool,
+
+    /// Developer command of the scheduled job: bake the judged model catalogue list in DIR.
+    #[arg(long, hide = true, value_name = "DIR")]
+    pub bake_model_catalogue: Option<PathBuf>,
+
+    /// The bake's child: judge the model file a job names.
+    #[arg(long, hide = true, value_name = "JOB")]
+    pub judge_model_file: Option<PathBuf>,
 
     /// Bake per-chunk lighting so distant chunks render lit in LOD mods
     /// (Voxy/Chunky) without visiting them. Slower; off by default.
@@ -612,6 +620,13 @@ pub struct Args {
     /// `CLIMATEMAP {json}` line with each climate's share.
     #[arg(long = "climate-map", value_name = "PREFIX")]
     pub climate_map: Option<PathBuf>,
+
+    /// Experimental. A JSON file of building values: a few rough facts per real
+    /// building (type, storeys, wall, roof, shop, age), matched by OSM id or by a
+    /// point inside it and written only where the map leaves them open. A file
+    /// that does not read is skipped with a warning.
+    #[arg(long, value_name = "FILE")]
+    pub building_values: Option<PathBuf>,
 
     /// Lowest Y of the extended-height world, a multiple of 16 from -2032 to -64. Turns on the
     /// extended build height; the default is the pack's -2032.
@@ -1081,6 +1096,7 @@ pub fn refuse_live_extras(args: &Args) -> Result<(), String> {
         (w.water_detail != Default::default(), "--water-detail"),
         (args.climate_mode != Default::default(), "--climate-mode"),
         (args.climate_map.is_some(), "--climate-map"),
+        (args.building_values.is_some(), "--building-values"),
         (args.min_y.is_some(), "--min-y"),
         (args.max_y.is_some(), "--max-y"),
         (
@@ -1442,8 +1458,8 @@ impl Args {
             None
         } else if !self.body.is_earth() {
             Some("it is the Earth's only".to_string())
-        } else if self.one_world {
-            Some("One World does not use it".to_string())
+        } else if self.live.tile {
+            Some("Live does not use it".to_string())
         } else if self.scale < LASER_MIN_SCALE {
             Some(format!(
                 "it needs a scale of {LASER_MIN_SCALE} or more, and this run's is {:.2}",

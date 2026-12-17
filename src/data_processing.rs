@@ -1929,7 +1929,10 @@ pub fn generate_world_with_options(
     // Rail centerlines, used to keep catenary masts off neighbouring tracks.
     let rail_mask = railways::collect_at_grade_rail_mask(&elements, &xzbbox);
     // What each track way joins at its ends, so every tile lays the joints alike.
-    let mut rail_joins = railways::RailJoins::build(&elements, railways::track_level);
+    let laid_levels = railways::laid_levels(&elements, &editor, &own_rect, args.scale);
+    let mut rail_joins =
+        railways::RailJoins::build(&elements, |way| laid_levels.get(&way.id).copied());
+    drop(laid_levels);
     // Each area clips ways at its own padding, so tracks keep level where areas meet.
     if one_world.is_some() {
         rail_joins.meet_at_edge_of(own_rect.clone());
@@ -1945,7 +1948,7 @@ pub fn generate_world_with_options(
         &xzbbox,
         args.scale,
     );
-    railways::add_tunnel_footprint(&elements, &xzbbox, &mut tunnel_footprint);
+    railways::add_tunnel_footprint(&elements, &rail_joins, &xzbbox, &mut tunnel_footprint);
     let mut tunnel_portals = highways::collect_tunnel_portals(
         &elements,
         &editor,
@@ -1963,11 +1966,29 @@ pub fn generate_world_with_options(
 
     // Resolved before the 3D archetypes so they never claim a landmark's element.
     let relief = editor.elevation_blocks_per_meter();
-    let landmarks = crate::landmarks::prescan(&elements, &xzbbox, llbbox, args, relief);
+    let mut landmarks = crate::landmarks::prescan(&elements, &xzbbox, llbbox, args, relief);
+    // The building entries next: a drawing goes in as a landmark, values leave the building
+    // to the generator, and the models below take neither.
+    let entries = crate::models_3d::entries::prescan(
+        &elements,
+        llbbox,
+        &xzbbox,
+        &outline_suppression,
+        args,
+        &mut landmarks,
+        &|x, z| editor.get_ground_level(x, z),
+    );
+    let landmarks = landmarks;
     // 3D model pipeline pre-scan: elements rendered as 3D models instead of
     // voxels are recorded here and skipped by the element loop below.
     let models_3d_pipeline = args.use_3d.then(|| {
-        crate::models_3d::Models3dPipeline::prescan(&elements, args, landmarks.suppressed())
+        crate::models_3d::Models3dPipeline::prescan(
+            &elements,
+            args,
+            landmarks.suppressed(),
+            entries.held(),
+            llbbox,
+        )
     });
     // What the stations leave alone: landmarks, models and outlines their parts replace.
     let station_taken: HashSet<(&'static str, u64)> = landmarks
@@ -2022,7 +2043,11 @@ pub fn generate_world_with_options(
 
     // The trains are planned before the cars, which wait at the level crossings they close.
     let planned_trains = extras.cars.then(|| {
-        crate::element_processing::trains::TrainNetwork::build(&elements, args.scale, &xzbbox)
+        // A way that lays no track carries no train.
+        let laid = |way: &ProcessedWay| rail_joins.laid(way.id) != Some(None);
+        crate::element_processing::trains::TrainNetwork::build(
+            &elements, args.scale, &xzbbox, &laid,
+        )
     });
     // Level crossings are the Java pack's to close, like the traffic lights. Without it they
     // stand open, built as the traffic lights are then.
@@ -3513,6 +3538,7 @@ pub fn generate_world_with_options(
         }
     }
 
+    crate::models_3d::entries::forget_reliefs();
     // Save world, which a Bedrock archive can leave beside the path asked for.
     let output_path = match editor.save() {
         Ok(written) => written,
