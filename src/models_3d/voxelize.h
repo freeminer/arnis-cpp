@@ -8,6 +8,9 @@
 #include <optional>
 #include <functional>
 #include <string>
+#include <stdexcept>
+#include <cmath>
+#include <limits>
 #include "../../../arnis_block.h"
 namespace arnis::world_editor
 {
@@ -15,6 +18,35 @@ struct WorldEditor;
 }
 namespace arnis::models_3d
 {
+// Per-conversion work ceiling, matching voxelize.rs. Charges are made in the
+// loops whose input geometry can expand (triangle rasterization and solid-fill
+// column scans), so malformed meshes are rejected before unbounded allocation.
+class Work
+{
+	mutable std::uint64_t left_;
+
+public:
+	static constexpr std::uint64_t LIMIT = 17'000'000'000ULL;
+	explicit Work(std::uint64_t steps = LIMIT) : left_(steps) {}
+	static Work at_scale(float scale)
+	{
+		const double s = std::max(1.0, std::isfinite(scale) ? double(scale) : 1.0);
+		const double budget = std::min(double(LIMIT) * s * s,
+				double(std::numeric_limits<std::uint64_t>::max() / 2));
+		return Work(static_cast<std::uint64_t>(budget));
+	}
+	static Work for_span(float blocks, float scale)
+	{
+		const float longest = std::isfinite(blocks) ? blocks / 256.0f : 0.0f;
+		return at_scale(std::max(scale, std::min(longest, 16.0f)));
+	}
+	void spend(std::uint64_t amount) const
+	{
+		if (amount > left_)
+			throw std::runtime_error("it takes too much work");
+		left_ -= amount;
+	}
+};
 struct Voxel
 {
 	std::array<int, 3> position{};
@@ -117,25 +149,27 @@ std::vector<Voxel> voxelize_uniform_triangles(
 // Fill closed triangle meshes by pairing vertical-ray crossings per XZ column.
 std::vector<Voxel> voxelize_solid_triangles(
 		const std::vector<std::array<std::array<float, 3>, 3>> &, const WorldTransform &,
-		Block);
+		Block, const Work *work = nullptr);
 std::vector<Voxel> voxelize_colored_triangles(
 		const std::vector<ColoredTriangle> &, const WorldTransform &);
 std::vector<Voxel> voxelize_colored_triangles(const std::vector<ColoredTriangle> &,
 		const WorldTransform &,
 		const std::vector<std::pair<std::array<float, 3>, Block>> &palette);
 std::vector<Voxel> voxelize_glb(
-		const std::vector<std::uint8_t> &, const WorldTransform &);
+		const std::vector<std::uint8_t> &, const WorldTransform &, const Work *work = nullptr);
 std::vector<Voxel> voxelize_glb_with_palette(const std::vector<std::uint8_t> &,
 		const WorldTransform &,
-		const std::vector<std::pair<std::array<float, 3>, Block>> &palette);
+		const std::vector<std::pair<std::array<float, 3>, Block>> &palette,
+		const Work *work = nullptr);
 std::vector<std::pair<std::array<int, 3>, VoxelPaint>> voxelize_glb_paint(
-		const std::vector<std::uint8_t> &, const WorldTransform &);
+		const std::vector<std::uint8_t> &, const WorldTransform &, const Work *work = nullptr);
 // For catalogue models, retain each surviving voxel's weighted coverage by
 // authored glTF material, alongside the model material table.
 using VoxelMaterialShares = std::vector<std::pair<std::uint32_t, float>>;
 std::pair<std::vector<std::pair<std::array<int, 3>, VoxelMaterialShares>>,
 		std::vector<GlbMaterial>>
-voxelize_glb_materials(const std::vector<std::uint8_t> &, const WorldTransform &);
+voxelize_glb_materials(const std::vector<std::uint8_t> &, const WorldTransform &,
+		const Work *work = nullptr);
 void visit_triangle_voxels(const std::array<std::array<float, 3>, 3> &,
 		const std::function<void(std::array<int, 3>)> &);
 class TriangleVoxelVisitCache

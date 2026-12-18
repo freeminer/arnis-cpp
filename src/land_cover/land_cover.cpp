@@ -646,6 +646,52 @@ std::vector<std::vector<uint8_t>> compute_water_distance(
 	return dist;
 }
 
+void water_distance_after_drop(const std::vector<std::vector<uint8_t>> &grid,
+		std::vector<std::vector<uint8_t>> &distance, std::size_t width,
+		const std::vector<std::size_t> &dropped)
+{
+	const auto height = grid.size();
+	if (width == 0 || distance.size() < height ||
+			std::any_of(grid.begin(), grid.end(),
+					[&](const auto &row) { return row.size() < width; }) ||
+			std::any_of(distance.begin(), distance.begin() + height,
+					[&](const auto &row) { return row.size() < width; }))
+		return;
+	std::deque<std::pair<std::size_t, std::size_t>> queue;
+	for (const auto i : dropped) {
+		if (i / width >= height)
+			continue;
+		const auto x = i % width, z = i / width;
+		distance[z][x] = 0;
+		queue.emplace_back(x, z);
+	}
+	while (!queue.empty()) {
+		const auto [x, z] = queue.front();
+		queue.pop_front();
+		const auto d = distance[z][x];
+		if (d >= 15)
+			continue;
+		const auto next = static_cast<std::uint8_t>(d + 1);
+		const auto visit = [&](std::size_t nx, std::size_t nz) {
+			if (grid[nz][nx] != LC_WATER)
+				return;
+			auto &cell = distance[nz][nx];
+			if (cell == 0 || cell > next) {
+				cell = next;
+				queue.emplace_back(nx, nz);
+			}
+		};
+		if (z + 1 < height)
+			visit(x, z + 1);
+		if (z > 0)
+			visit(x, z - 1);
+		if (x + 1 < width)
+			visit(x + 1, z);
+		if (x > 0)
+			visit(x - 1, z);
+	}
+}
+
 bool WaterBlendMask::contains(int x, int z) const
 {
 	if (width == 0 || height == 0 || words_per_row == 0)

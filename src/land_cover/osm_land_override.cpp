@@ -1116,10 +1116,12 @@ std::size_t drop_unmapped_water(LandCoverData &data,
 	for (const auto i : dropped)
 		set_bit(dropped_bits, i);
 	assign_nearest_land(data, dropped, dropped_bits);
+	for (const auto i : dropped)
+		data.clear_inland_water(i % width, i / width);
 	if (terrain)
 		refill_dropped_heights(*terrain, data.grid, water, dropped_bits, regions, width,
 				height, data.cells_per_meter, blocks_per_meter);
-	data.water_distance = compute_water_distance(data.grid, width, height);
+	water_distance_after_drop(data.grid, data.water_distance, width, dropped);
 	data.invalidate_water_blend_grid();
 	std::cerr << "Unmapped water: returned " << dropped.size()
 			  << " cells under mapped OSM land to land\n";
@@ -1359,7 +1361,9 @@ std::size_t level_walled_basins(LandCoverData &data,
 		for (const auto i : stray)
 			set_bit(stray_bits, i);
 		assign_nearest_land(data, stray, stray_bits);
-		data.water_distance = compute_water_distance(data.grid, width, height);
+		for (const auto i : stray)
+			data.clear_inland_water(i % width, i / width);
+		water_distance_after_drop(data.grid, data.water_distance, width, stray);
 	}
 	data.invalidate_water_blend_grid();
 	std::size_t cells = 0;

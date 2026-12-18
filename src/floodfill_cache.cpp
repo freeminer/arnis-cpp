@@ -201,7 +201,7 @@ bool is_sealed_surface_way_impl(const ProcessedWay &way)
 		return true;
 	const auto area = way.tags.find("area");
 	return (way.tags.contains("highway") && area != way.tags.end() &&
-				   area->second == "yes") ||
+				   area->second == "yes" && !highways::area_under_ground(way.tags)) ||
 		   highways::aeroway_area_block(way).has_value();
 }
 
@@ -932,6 +932,14 @@ std::optional<CoordinateBitmap> collect_tree_keep_clear(
 	}
 	return keep.is_empty() ? std::nullopt
 						   : std::optional<CoordinateBitmap>(std::move(keep));
+}
+
+bool CoordinateBitmap::in_bounds(int32_t x, int32_t z) const
+{
+	const auto local_x = static_cast<std::int64_t>(x) - min_x_;
+	const auto local_z = static_cast<std::int64_t>(z) - min_z_;
+	return local_x >= 0 && local_z >= 0 && static_cast<std::uint64_t>(local_x) < width_ &&
+		   static_cast<std::uint64_t>(local_z) < height_;
 }
 
 bool CoordinateBitmap::is_unset_in_bounds(int32_t x, int32_t z) const

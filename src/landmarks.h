@@ -66,6 +66,8 @@ struct Landmark
 	std::shared_ptr<const std::string> owned_name;
 	std::shared_ptr<const std::string> owned_qid;
 	std::shared_ptr<const std::string> owned_schematic_path;
+	// Published entry drawings are validated and sanitized before placement.
+	std::shared_ptr<const structures::PalettizedSchematic> prepared_schematic;
 };
 
 // Projection is owned by the map host.  Supplying resolved world anchors

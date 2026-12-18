@@ -264,13 +264,17 @@ Accum shade_footprint(const GlbPaintTriangle &t, const Frame &frame, Position ce
 } // namespace
 
 std::vector<std::pair<std::array<int, 3>, VoxelPaint>> voxelize_glb_paint(
-		const std::vector<std::uint8_t> &bytes, const WorldTransform &transform)
+		const std::vector<std::uint8_t> &bytes, const WorldTransform &transform,
+		const Work *budget)
 {
+	Work default_work;
+	const Work &work = budget ? *budget : default_work;
 	std::unordered_map<Position, Accum, PositionHash> accum;
 	TriangleVoxelVisitCache visits;
 	std::array<int, 3> origin{};
 	const auto local_transform = transform.framed(origin);
 	for_each_glb_paint_triangle(bytes, [&](const GlbPaintTriangle &triangle) {
+		work.spend(64); // primitive/node and triangle traversal overhead
 		auto transformed = triangle;
 		for (auto &point : transformed.vertices)
 			point = local_transform.apply(point);
@@ -284,6 +288,7 @@ std::vector<std::pair<std::array<int, 3>, VoxelPaint>> voxelize_glb_paint(
 				transformed.has_uv ? Frame::make(transformed.vertices) : std::nullopt;
 		const float density = texel_density(transformed);
 		visits.visit(transformed.vertices, [&](Position p) {
+			work.spend(256ULL * (transformed.texture ? 3ULL : 1ULL));
 			Accum sample = frame ? shade_footprint(transformed, *frame, p, density)
 								 : shade_sample(transformed,
 										   {1.0f / 3, 1.0f / 3, 1.0f / 3}, density);
@@ -366,11 +371,14 @@ std::vector<std::pair<std::array<int, 3>, VoxelPaint>> voxelize_glb_paint(
 std::pair<std::vector<std::pair<std::array<int, 3>, VoxelMaterialShares>>,
 		std::vector<GlbMaterial>>
 voxelize_glb_materials(
-		const std::vector<std::uint8_t> &bytes, const WorldTransform &transform)
+		const std::vector<std::uint8_t> &bytes, const WorldTransform &transform,
+		const Work *budget)
 {
+	Work default_work;
+	const Work &work = budget ? *budget : default_work;
 	// Keep the exact same coverage cutoff/rescue rules as the painted voxelizer;
 	// this second pass only records authored-material votes for retained cells.
-	const auto painted = voxelize_glb_paint(bytes, transform);
+	const auto painted = voxelize_glb_paint(bytes, transform, &work);
 	std::unordered_map<Position, std::unordered_map<std::uint32_t, float>, PositionHash>
 			votes;
 	std::vector<GlbMaterial> materials;
@@ -378,6 +386,7 @@ voxelize_glb_materials(
 	std::array<int, 3> origin{};
 	const auto local_transform = transform.framed(origin);
 	for_each_glb_paint_triangle(bytes, [&](const GlbPaintTriangle &source) {
+		work.spend(64);
 		auto triangle = source;
 		for (auto &point : triangle.vertices)
 			point = local_transform.apply(point);
@@ -397,6 +406,7 @@ voxelize_glb_materials(
 				triangle.has_uv ? Frame::make(triangle.vertices) : std::nullopt;
 		const float density = texel_density(triangle);
 		visits.visit(triangle.vertices, [&](Position cell) {
+			work.spend(256ULL * (triangle.texture ? 3ULL : 1ULL));
 			const auto sample = frame ? shade_footprint(triangle, *frame, cell, density)
 									  : shade_sample(triangle,
 												{1.0f / 3, 1.0f / 3, 1.0f / 3}, density);

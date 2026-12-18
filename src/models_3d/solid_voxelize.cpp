@@ -65,8 +65,10 @@ int restore_axis(int value, int offset)
 
 std::vector<Voxel> voxelize_solid_triangles(
 		const std::vector<std::array<std::array<float, 3>, 3>> &triangles,
-		const WorldTransform &transform, Block block)
+		const WorldTransform &transform, Block block, const Work *budget)
 {
+	Work default_work;
+	const Work &work = budget ? *budget : default_work;
 	std::array<int, 3> origin{};
 	const auto local_transform = transform.framed(origin);
 	std::vector<std::array<std::array<float, 3>, 3>> world;
@@ -90,10 +92,13 @@ std::vector<Voxel> voxelize_solid_triangles(
 	// whole mesh a second time and built a temporary Voxel vector before copying
 	// every cell into this set. Stream each already-transformed triangle into the
 	// final cell set instead.
-	for (const auto &triangle : world)
+	for (const auto &triangle : world) {
+		work.spend(64);
 		visit_triangle_voxels(triangle, [&](const std::array<int, 3> &position) {
+			work.spend(64);
 			cells.insert({position[0], position[1], position[2]});
 		});
+	}
 
 	// Jitter off voxel centres so the ray does not run along a shared mesh edge.
 	constexpr float JX = 0.0123f;
@@ -110,6 +115,13 @@ std::vector<Voxel> voxelize_solid_triangles(
 		const int x1 = static_cast<int>(std::floor(std::max({ax, bx, cx}) - JX));
 		const int z0 = static_cast<int>(std::ceil(std::min({az, bz, cz}) - JZ));
 		const int z1 = static_cast<int>(std::floor(std::max({az, bz, cz}) - JZ));
+		const auto span = [](int lo, int hi) -> std::uint64_t {
+			return hi < lo ? 0 : std::uint64_t(std::int64_t(hi) - lo) + 1;
+		};
+		const auto nx = span(x0, x1), nz = span(z0, z1);
+		if (nz && nx > std::numeric_limits<std::uint64_t>::max() / nz)
+			throw std::runtime_error("it takes too much work");
+		work.spend(8ULL * nx * nz);
 		for (int x = x0; x <= x1; ++x)
 			for (int z = z0; z <= z1; ++z) {
 				const float px = x + JX, pz = z + JZ;
@@ -134,6 +146,8 @@ std::vector<Voxel> voxelize_solid_triangles(
 		for (std::size_t i = 0; i + 1 < hits.size(); i += 2) {
 			const auto first = static_cast<long long>(std::ceil(hits[i]));
 			const auto last = static_cast<long long>(std::floor(hits[i + 1]));
+			if (last >= first)
+				work.spend(64ULL * (std::uint64_t(last - first) + 1));
 			for (long long y = first; y <= last; ++y) {
 				if (y < std::numeric_limits<int>::min() ||
 						y > std::numeric_limits<int>::max())

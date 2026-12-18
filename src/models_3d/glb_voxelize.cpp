@@ -41,9 +41,10 @@ Block paint_block(const VoxelPaint &paint,
 
 std::vector<Voxel> voxelize_paint(const std::vector<std::uint8_t> &bytes,
 		const WorldTransform &transform,
-		const std::vector<std::pair<std::array<float, 3>, Block>> *palette)
+		const std::vector<std::pair<std::array<float, 3>, Block>> *palette,
+		const Work *work)
 {
-	const auto painted = voxelize_glb_paint(bytes, transform);
+	const auto painted = voxelize_glb_paint(bytes, transform, work);
 	std::vector<Voxel> voxels;
 	voxels.reserve(painted.size());
 	for (const auto &[position, paint] : painted)
@@ -53,15 +54,16 @@ std::vector<Voxel> voxelize_paint(const std::vector<std::uint8_t> &bytes,
 } // namespace
 
 std::vector<Voxel> voxelize_glb(
-		const std::vector<std::uint8_t> &bytes, const WorldTransform &t)
+		const std::vector<std::uint8_t> &bytes, const WorldTransform &t, const Work *work)
 {
-	return voxelize_paint(bytes, t, nullptr);
+	return voxelize_paint(bytes, t, nullptr, work);
 }
 
 std::vector<Voxel> voxelize_glb_with_palette(const std::vector<std::uint8_t> &bytes,
 		const WorldTransform &t,
-		const std::vector<std::pair<std::array<float, 3>, Block>> &palette)
+		const std::vector<std::pair<std::array<float, 3>, Block>> &palette,
+		const Work *work)
 {
-	return voxelize_paint(bytes, t, &palette);
+	return voxelize_paint(bytes, t, &palette, work);
 }
 }

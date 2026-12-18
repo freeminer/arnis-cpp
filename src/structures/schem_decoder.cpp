@@ -1292,12 +1292,12 @@ Block resolve_schem_block(const std::string &name)
 			"mangrove_roots", "moss_carpet", "muddy_mangrove_roots", "oak_stairs",
 			"pale_oak_leaves", "pale_oak_log", "pale_oak_wood", "rail", "redstone_lamp",
 			"stripped_acacia_log", "stripped_acacia_wood", "stripped_bamboo_block",
-			"stripped_birch_log", "stripped_birch_wood", "stripped_cherry_log",
-			"stripped_cherry_wood", "stripped_dark_oak_log", "stripped_dark_oak_wood",
-			"stripped_jungle_log", "stripped_jungle_wood", "stripped_mangrove_log",
-			"stripped_mangrove_wood", "stripped_oak_log", "stripped_oak_wood",
-			"stripped_pale_oak_log", "stripped_pale_oak_wood", "stripped_spruce_log",
-			"stripped_spruce_wood", "vine", "warped_hyphae", "warped_stem"};
+			"stripped_birch_log", "stripped_cherry_log", "stripped_cherry_wood",
+			"stripped_dark_oak_log", "stripped_dark_oak_wood", "stripped_jungle_log",
+			"stripped_jungle_wood", "stripped_mangrove_log", "stripped_mangrove_wood",
+			"stripped_oak_log", "stripped_oak_wood", "stripped_pale_oak_log",
+			"stripped_pale_oak_wood", "stripped_spruce_log", "stripped_spruce_wood",
+			"vine", "warped_hyphae", "warped_stem"};
 	if (rust_unmapped_aliases.contains(n))
 		return AIR;
 	if (n == "air" || n == "cave_air")
@@ -1306,6 +1306,14 @@ Block resolve_schem_block(const std::string &name)
 	// `map_structure_block`; these are used by the bundled landmark schematics.
 	if (n == "bricks")
 		return BRICK;
+	if (n == "bone_block")
+		return BONE_BLOCK;
+	if (n == "stripped_birch_wood")
+		return STRIPPED_BIRCH_WOOD;
+	if (n == "brown_glazed_terracotta")
+		return BROWN_GLAZED_TERRACOTTA;
+	if (n == "brown_stained_glass_pane")
+		return BROWN_STAINED_GLASS_PANE;
 	if (n == "dark_oak_door")
 		return DARK_OAK_DOOR_LOWER;
 	if (n == "deepslate_tile_stairs")
@@ -1440,7 +1448,7 @@ Block resolve_schem_block(const std::string &name)
 			n == "stripped_bamboo_block")
 		return JUNGLE_LOG;
 	if (n == "mangrove_wood")
-		return MANGROVE_LOG;
+		return MANGROVE_WOOD;
 	if (n == "acacia_log" || n == "acacia_wood" || n == "stripped_acacia_log" ||
 			n == "stripped_acacia_wood")
 		return ACACIA_LOG;

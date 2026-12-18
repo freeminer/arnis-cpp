@@ -157,6 +157,14 @@ struct LandCoverData
 		}
 		inland_water_bits.assign(width * height / 64 + (width * height % 64 != 0), 0);
 	}
+	void clear_inland_water(std::size_t x, std::size_t z)
+	{
+		if (x >= width || z >= height || width == 0)
+			return;
+		const auto i = z * width + x;
+		if (i / 64 < inland_water_bits.size())
+			inland_water_bits[i / 64] &= ~(std::uint64_t{1} << (i % 64));
+	}
 
 	const WaterBlendMask &water_blend_mask(
 			std::size_t world_width, std::size_t world_height) const;
@@ -205,6 +213,9 @@ std::optional<uint8_t> nearest_land_class(const std::vector<std::vector<uint8_t>
 std::vector<std::vector<uint8_t>> compute_water_distance(
 		const std::vector<std::vector<uint8_t>> &grid, std::size_t width,
 		std::size_t height);
+void water_distance_after_drop(const std::vector<std::vector<uint8_t>> &grid,
+		std::vector<std::vector<uint8_t>> &distance, std::size_t width,
+		const std::vector<std::size_t> &dropped);
 
 std::vector<std::vector<float>> compute_water_blend_smooth(
 		const std::vector<std::vector<uint8_t>> &grid, std::size_t width,

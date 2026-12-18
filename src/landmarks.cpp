@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -38,6 +39,7 @@
 #include <string_view>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
 
 #include <nlohmann/json.hpp>
 #include "../../../../util/hashing.h"
@@ -91,6 +93,216 @@ bool replaceable(const ProcessedElement &element)
 	const auto leisure = tag(element, "leisure");
 	return leisure == "stadium" || leisure == "pitch" || leisure == "track" ||
 		   leisure == "sports_centre";
+}
+
+bool sanitize_entry_drawing(
+		structures::SchemDocument &document, int ground_y, std::string &error)
+{
+	static constexpr std::array<std::string_view, 21> acting{"lava", "barrier", "bedrock",
+			"tnt", "command_block", "structure_", "jigsaw", "spawner", "portal",
+			"gateway", "piston", "infested_", "frogspawn", "turtle_egg", "sniffer_egg",
+			"dried_ghast", "_cauldron", "dragon_egg", "respawn_anchor", "sculk", "vault"};
+	static constexpr std::array<std::string_view, 8> acting_named{"fire", "soul_fire",
+			"frosted_ice", "redstone_block", "redstone_torch", "redstone_wall_torch",
+			"observer", "sponge"};
+	static constexpr std::array<std::string_view, 13> aged{"wheat", "carrots", "potatoes",
+			"beetroots", "nether_wart", "cocoa", "sweet_berry_bush", "melon_stem",
+			"pumpkin_stem", "torchflower_crop", "pitcher_crop", "chorus_flower",
+			"bamboo"};
+	static constexpr std::array<std::string_view, 28> kept_states{"facing", "axis",
+			"half", "type", "shape", "hinge", "open", "part", "rotation", "north", "east",
+			"south", "west", "up", "down", "attachment", "face", "layers", "hanging",
+			"persistent", "waterlogged", "vertical_direction", "thickness", "in_wall",
+			"candles", "pickles", "flower_amount", "bites"};
+	static constexpr std::array<std::string_view, 16> gives_way{"water", "short_grass",
+			"tall_grass", "fern", "large_fern", "dead_bush", "vine", "glow_lichen",
+			"seagrass", "tall_seagrass", "snow", "light", "structure_void",
+			"nether_sprouts", "crimson_roots", "warped_roots"};
+	const auto word = [](std::string_view value, std::size_t limit) {
+		return !value.empty() && value.size() <= limit &&
+			   std::all_of(value.begin(), value.end(), [](unsigned char ch) {
+				   return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+						  ch == '_';
+			   });
+	};
+	const auto is_one_of = [](std::string_view value, const auto &values) {
+		return std::find(values.begin(), values.end(), value) != values.end();
+	};
+	const auto base_name = [](std::string_view raw) {
+		if (raw.starts_with("minecraft:"))
+			raw.remove_prefix(std::string_view("minecraft:").size());
+		return raw.substr(0, raw.find('['));
+	};
+	for (auto &voxel : document.voxels) {
+		if (voxel.resolved_block == block_definitions::AIR)
+			continue;
+		std::string_view name = voxel.block;
+		if (name.starts_with("minecraft:"))
+			name.remove_prefix(std::string_view("minecraft:").size());
+		const auto open = name.find('[');
+		const auto base = name.substr(0, open);
+		if (!word(base, 64)) {
+			error = "drawing has a malformed block name";
+			return false;
+		}
+		std::unordered_map<std::string, std::string> explicit_states;
+		if (open != std::string_view::npos) {
+			if (name.back() != ']' ||
+					name.find('[', open + 1) != std::string_view::npos) {
+				error = "drawing has malformed block states";
+				return false;
+			}
+			auto state_text = name.substr(open + 1, name.size() - open - 2);
+			while (!state_text.empty()) {
+				const auto comma = state_text.find(',');
+				const auto part = state_text.substr(0, comma);
+				const auto equals = part.find('=');
+				if (equals == std::string_view::npos ||
+						part.find('=', equals + 1) != std::string_view::npos ||
+						!word(part.substr(0, equals), 32) ||
+						!word(part.substr(equals + 1), 32) ||
+						explicit_states.size() >= 16) {
+					error = "drawing has malformed block states";
+					return false;
+				}
+				const auto key = part.substr(0, equals);
+				const auto value = part.substr(equals + 1);
+				if ((key == "facing" && value != "up" && value != "down" &&
+							!is_one_of(value, std::array<std::string_view, 4>{"north",
+													  "east", "south", "west"})) ||
+						(key == "axis" &&
+								!is_one_of(value, std::array<std::string_view, 3>{
+														  "x", "y", "z"}))) {
+					error = "drawing has an unsupported directional state";
+					return false;
+				}
+				if (key == "rotation") {
+					unsigned rotation = 0;
+					const auto [end, ec] = std::from_chars(
+							value.data(), value.data() + value.size(), rotation);
+					if (ec != std::errc{} || end != value.data() + value.size() ||
+							rotation >= 16) {
+						error = "drawing has an unsupported rotation state";
+						return false;
+					}
+				}
+				if (key == "shape" && value.starts_with("ascending_") &&
+						!is_one_of(value.substr(std::string_view("ascending_").size()),
+								std::array<std::string_view, 4>{
+										"north", "east", "south", "west"})) {
+					error = "drawing has an unsupported rail shape";
+					return false;
+				}
+				explicit_states.emplace(std::string(key), std::string(value));
+				if (comma == std::string_view::npos)
+					break;
+				state_text.remove_prefix(comma + 1);
+			}
+		}
+		if (base == "air" || base == "cave_air" || base == "void_air")
+			continue;
+		const auto state = [&](std::string_view key) -> std::string_view {
+			const auto found = explicit_states.find(std::string(key));
+			return found == explicit_states.end() ? std::string_view{} : found->second;
+		};
+		if (std::any_of(acting.begin(), acting.end(),
+					[&](auto family) {
+						return base.find(family) != std::string_view::npos;
+					}) ||
+				is_one_of(base, acting_named) || is_one_of(base, aged) ||
+				explicit_states.contains("orientation") ||
+				(base == "water" && !state("level").empty() && state("level") != "0")) {
+			error = "drawing contains an active or unsupported block";
+			return false;
+		}
+		if (base == "light" && !state("level").empty()) {
+			unsigned level = 0;
+			const auto value = state("level");
+			const auto [end, ec] =
+					std::from_chars(value.data(), value.data() + value.size(), level);
+			if (ec != std::errc{} || end != value.data() + value.size() || level > 15) {
+				error = "drawing has an unsupported light level";
+				return false;
+			}
+		}
+		auto safe = voxel.state_properties();
+		BlockProperties filtered;
+		const bool is_light = base == "light";
+		const bool is_water = base == "water";
+		const bool lit_as_drawn = base.find("lamp") != std::string_view::npos ||
+								  base.find("candle") != std::string_view::npos;
+		for (const auto &[key, value] : safe) {
+			if (is_light	   ? key == "level"
+					: is_water ? key == "level" || is_one_of(key, kept_states)
+							   : is_one_of(key, kept_states) ||
+										 (key == "lit" && lit_as_drawn))
+				filtered.emplace(key, value);
+		}
+		const bool wet_by_default = base == "sea_pickle" || base.ends_with("coral") ||
+									base.find("coral_") != std::string_view::npos;
+		const bool coral_block = base.ends_with("coral_block");
+		if (filtered.contains("waterlogged") || (wet_by_default && !coral_block))
+			filtered["waterlogged"] = "false";
+		const bool lit_by_default = base.ends_with("campfire") ||
+									(base.starts_with("redstone_") &&
+											base.find("torch") != std::string_view::npos);
+		if (!lit_as_drawn && (filtered.contains("lit") || lit_by_default))
+			filtered["lit"] = "false";
+		if (base.ends_with("_leaves"))
+			filtered["persistent"] = "true";
+		voxel.properties = BlockWithProperties::intern_properties(std::move(filtered));
+	}
+	const auto falls = [&](std::string_view name) {
+		return name == "anvil" || name == "chipped_anvil" || name == "damaged_anvil" ||
+			   name == "sand" || name == "red_sand" || name == "gravel" ||
+			   name.ends_with("_concrete_powder");
+	};
+	std::map<std::tuple<int, int, int>, std::size_t> at;
+	std::map<std::pair<int, int>, int> lowest;
+	for (std::size_t i = 0; i < document.voxels.size(); ++i) {
+		const auto &voxel = document.voxels[i];
+		if (voxel.resolved_block == block_definitions::AIR)
+			continue;
+		at.emplace(std::tuple{voxel.x, voxel.y, voxel.z}, i);
+		auto [it, inserted] = lowest.emplace(std::pair{voxel.x, voxel.z}, voxel.y);
+		if (!inserted)
+			it->second = std::min(it->second, voxel.y);
+	}
+	for (const auto &voxel : document.voxels) {
+		if (voxel.resolved_block == block_definitions::AIR)
+			continue;
+		const auto name = base_name(voxel.block);
+		if (!falls(name))
+			continue;
+		const auto below = at.find(std::tuple{voxel.x, voxel.y - 1, voxel.z});
+		const bool held =
+				below != at.end() &&
+				!is_one_of(base_name(document.voxels[below->second].block), gives_way);
+		const bool borne =
+				lowest.at({voxel.x, voxel.z}) == voxel.y && voxel.y <= ground_y;
+		if (!held && !borne) {
+			error = std::string(name) + " in drawing would fall";
+			return false;
+		}
+	}
+	return true;
+}
+
+std::shared_ptr<const structures::SchemDocument> load_entry_drawing_document(
+		const std::filesystem::path &file)
+{
+	std::ifstream input(file, std::ios::binary);
+	if (!input)
+		throw std::runtime_error("unable to open entry drawing");
+	std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(input)), {});
+	structures::SchemDecodeOptions options;
+	options.include_entities = false;
+	options.max_dimension = 384;
+	options.max_side = 256;
+	options.max_height = 384;
+	options.max_uncompressed_bytes = 32 * 1024 * 1024;
+	return std::make_shared<const structures::SchemDocument>(
+			structures::decode_sponge_schem(bytes, options));
 }
 
 std::optional<std::filesystem::path> entry_decisions_dir()
@@ -1451,11 +1663,36 @@ void add_entry_drawings(PrescanResult &plan,
 			continue;
 		}
 		kept_bytes += static_cast<std::size_t>(file_bytes);
-		const auto schematic = structures::load_schem_cached(*file);
+		std::shared_ptr<const structures::SchemDocument> schematic;
+		try {
+			schematic = load_entry_drawing_document(*file);
+		} catch (const std::exception &e) {
+			reject(e.what());
+			continue;
+		}
 		if (!schematic || schematic->width != drawing.size[0] ||
 				schematic->height != drawing.size[1] ||
 				schematic->length != drawing.size[2]) {
 			reject("drawing size does not match its listing");
+			continue;
+		}
+		auto safe_document = *schematic;
+		std::string safety_error;
+		if (!sanitize_entry_drawing(safe_document, drawing.origin[1], safety_error)) {
+			reject(safety_error);
+			continue;
+		}
+		std::shared_ptr<const structures::PalettizedSchematic> prepared_schematic;
+		try {
+			auto columns = structures::ColumnSchematic::from_document(safe_document);
+			auto prepared = std::make_shared<structures::PalettizedSchematic>();
+			prepared->width = columns.width;
+			prepared->length = columns.length;
+			prepared->palette = std::move(columns.palette);
+			prepared->voxels = std::move(columns.voxels);
+			prepared_schematic = std::move(prepared);
+		} catch (const std::exception &e) {
+			reject(e.what());
 			continue;
 		}
 
@@ -1487,6 +1724,10 @@ void add_entry_drawings(PrescanResult &plan,
 			reject("replacement outline is unavailable");
 			continue;
 		}
+		// Match Rust's centroid/bounds over distinct outline nodes (closed OSM
+		// ways repeat their first node at the end).
+		std::sort(outline.begin(), outline.end());
+		outline.erase(std::unique(outline.begin(), outline.end()), outline.end());
 
 		// Match the Rust anchor-on-outline guard: the outline's centre must sit
 		// inside the drawing, and at least half the outline's bounding box must
@@ -1502,8 +1743,8 @@ void add_entry_drawings(PrescanResult &plan,
 			max_x = std::max(max_x, x);
 			max_z = std::max(max_z, z);
 		}
-		const double mean_x = static_cast<double>(sum_x) / outline.size();
-		const double mean_z = static_cast<double>(sum_z) / outline.size();
+		const auto mean_x = sum_x / static_cast<std::int64_t>(outline.size());
+		const auto mean_z = sum_z / static_cast<std::int64_t>(outline.size());
 		const auto model_point = [&](double x, double z) {
 			const double dx = x - anchor_x, dz = z - anchor_z;
 			switch (quarters) {
@@ -1598,6 +1839,28 @@ void add_entry_drawings(PrescanResult &plan,
 			const auto [x, z] = world_point(cell.first, cell.second);
 			grounds.push_back(editor.get_ground_level(x, z));
 		}
+		// A schematic must sit on its replacement, not merely overlap its
+		// bounding box: most occupied columns must be close to the building and
+		// none may be far enough away to bury a neighbour.
+		std::size_t drawn_columns = 0;
+		std::size_t beyond_near = 0;
+		bool too_far = false;
+		for (const auto &[cell, low] : lowest) {
+			(void)low;
+			const auto [wx, wz] = world_point(cell.first, cell.second);
+			const int off = std::max({min_x - wx, wx - max_x, min_z - wz, wz - max_z});
+			if (off > 24) {
+				too_far = true;
+				break;
+			}
+			++drawn_columns;
+			if (off > 6)
+				++beyond_near;
+		}
+		if (too_far || drawn_columns == 0 || beyond_near * 100 > drawn_columns * 15) {
+			reject("drawing extends too far beyond its replacement");
+			continue;
+		}
 		if (grounds.empty()) {
 			reject("drawing has no support columns on its ground layer");
 			continue;
@@ -1611,7 +1874,11 @@ void add_entry_drawings(PrescanResult &plan,
 		}
 		std::vector<Key> drawing_suppression = replacements;
 		for (const auto &element : elements) {
-			if (!replaceable(element) ||
+			// Rust only suppresses building parts that the non-empty drawing
+			// actually covers. Other replaceable features (for example pitches
+			// or nearby buildings) must remain in the world unless explicitly
+			// listed by the drawing's replacement manifest.
+			if (!element.tags().contains("building:part") ||
 					std::find(replacements.begin(), replacements.end(),
 							Key{std::string(element.kind()), element.id()}) !=
 							replacements.end())
@@ -1639,6 +1906,7 @@ void add_entry_drawings(PrescanResult &plan,
 		dynamic->owned_qid = std::make_shared<const std::string>("entry/" + drawing.id);
 		dynamic->owned_schematic_path =
 				std::make_shared<const std::string>(file->string());
+		dynamic->prepared_schematic = std::move(prepared_schematic);
 		dynamic->name = dynamic->owned_name->c_str();
 		dynamic->qid = dynamic->owned_qid->c_str();
 		dynamic->schematic_path = dynamic->owned_schematic_path->c_str();
@@ -1865,7 +2133,9 @@ bool place(WorldEditor &editor, const Placement &placement, double scale,
 	std::shared_ptr<const structures::PalettizedSchematic> schematic;
 	std::shared_ptr<const structures::PalettizedSchematic> shared_schematic;
 	try {
-		if (placement.landmark->built_model) {
+		if (placement.landmark->prepared_schematic) {
+			schematic = placement.landmark->prepared_schematic;
+		} else if (placement.landmark->built_model) {
 			schematic = placement.landmark->built_model();
 		} else {
 			schematic =

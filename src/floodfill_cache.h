@@ -109,6 +109,8 @@ public:
 
 	/// Checks if a coordinate is set.
 	bool contains(int32_t x, int32_t z) const;
+	/// Whether a coordinate lies in the bitmap's covered area, whether set or not.
+	bool in_bounds(int32_t x, int32_t z) const;
 	/// Checks whether any marked coordinate intersects an inclusive rectangle.
 	bool any_in(int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z) const;
 	/// Marks every coordinate in another bitmap with the same bounds.

@@ -955,6 +955,10 @@ static BedrockBlock convert_block_with_properties(
 		set("minecraft:cardinal_direction", std::string("north"));
 		return out;
 	}
+	if (name.ends_with("_glazed_terracotta")) {
+		set("facing_direction", facing_direction("north"));
+		return out;
+	}
 	if (has_suffix(name, "_wall_banner") || has_suffix(name, "_wall_sign") ||
 			name == "ladder") {
 		if (has_suffix(name, "_wall_banner"))
