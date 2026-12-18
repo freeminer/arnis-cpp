@@ -4,9 +4,11 @@
 #include "three_dmr/client.h"
 #include "three_dmr/prescan.h"
 #include "wikidata/prescan.h"
+#include "voxelize.h"
 #include <cstddef>
 #include <optional>
 #include <span>
+#include <vector>
 
 namespace arnis::world_editor
 {
@@ -36,4 +38,8 @@ ModelPlacementStats place_three_dmr_prescan(three_dmr::Client &,
 		world_editor::WorldEditor &, const three_dmr::PrescanResult &,
 		double blocks_per_meter,
 		std::optional<std::span<const std::size_t>> indices = std::nullopt);
+// Catalogue meshes use the same terrain grounding, foundation and tree-clear
+// behavior as other remote model providers.
+bool place_model_voxels_grounded(world_editor::WorldEditor &, std::vector<Voxel>,
+		int ground_y, bool add_foundation = true);
 }

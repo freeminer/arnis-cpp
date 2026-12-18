@@ -1236,6 +1236,11 @@ std::vector<std::vector<std::pair<double, double>>> graded_ways_in(
 	return result;
 }
 
+namespace
+{
+bool is_bored(const tags_t &tags);
+} // namespace
+
 TerrainWays terrain_ways_in(
 		const osm_parser::RawOsmDocument &data, bool include_graded, bool include_roads)
 {
@@ -1244,13 +1249,7 @@ TerrainWays terrain_ways_in(
 		const auto found = tags.find(std::string(key));
 		return found == tags.end() ? std::string_view{} : std::string_view(found->second);
 	};
-	const auto is_bore = [&](const tags_t &tags) {
-		const auto tunnel = value(tags, "tunnel");
-		const auto railway = value(tags, "railway");
-		return (tunnel == "yes" &&
-					   (tags.contains("highway") || tags.contains("railway"))) ||
-			   (railway == "subway" && tunnel != "no");
-	};
+	const auto is_bore = [&](const tags_t &tags) { return is_bored(tags); };
 	const auto one_of = [](std::string_view text,
 								std::initializer_list<std::string_view> values) {
 		return std::find(values.begin(), values.end(), text) != values.end();
@@ -1369,8 +1368,13 @@ bool is_bored(const tags_t &tags)
 {
 	const auto tunnel = tag_value(tags, "tunnel");
 	const auto railway = tag_value(tags, "railway");
+	const auto subway = tag_value(tags, "subway");
+	const bool subway_track =
+			(railway == "rail" || railway == "light_rail" || railway == "tram" ||
+					railway == "narrow_gauge" || railway == "monorail") &&
+			subway == "yes";
 	return (tunnel == "yes" && (tags.contains("highway") || tags.contains("railway"))) ||
-		   (railway == "subway" && tunnel != "no");
+		   ((railway == "subway" || subway_track) && tunnel != "no");
 }
 
 using GeoPoint = std::pair<double, double>;

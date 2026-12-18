@@ -73,6 +73,12 @@ struct CrossingPaint
 	bool broken{false};
 };
 
+struct IslandRow
+{
+	std::uint32_t t{0};
+	int half{0};
+};
+
 struct CarriagewayClip
 {
 	std::vector<std::pair<int, int>> centreline;
@@ -104,6 +110,7 @@ public:
 			double scale, decals::SignRegion region);
 	const WayMarks *way(std::uint64_t id) const;
 	const std::vector<StopLine> *stop_lines(std::uint64_t id) const;
+	const std::vector<IslandRow> *islands(std::uint64_t id) const;
 	std::optional<CrossingPaint> crossing_way_paint(const ProcessedWay &way) const;
 	const std::vector<CarriagewayClip> *crossing_clips(std::uint64_t id) const;
 	const CarriagewayClip *carriageway_at(std::uint64_t id, int x, int z) const;
@@ -112,6 +119,7 @@ public:
 private:
 	std::unordered_map<std::uint64_t, WayMarks> ways_;
 	std::unordered_map<std::uint64_t, std::vector<StopLine>> stop_lines_;
+	std::unordered_map<std::uint64_t, std::vector<IslandRow>> islands_;
 	std::unordered_map<std::uint64_t, std::vector<CarriagewayClip>> crossings_;
 	std::unordered_set<std::uint64_t> crossing_road_nodes_;
 	std::map<std::tuple<int, int, int>, Block> raceway_paint_;

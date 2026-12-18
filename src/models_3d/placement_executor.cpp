@@ -520,6 +520,14 @@ int ground_for(
 }
 }
 
+bool place_model_voxels_grounded(world_editor::WorldEditor &editor,
+		std::vector<Voxel> voxels, int ground_y, bool add_foundation)
+{
+	ModelPlacementStats ignored_stats;
+	return place_grounded_voxels(editor, std::move(voxels), ground_y, 0, ignored_stats,
+			nullptr, nullptr, 0, add_foundation);
+}
+
 std::optional<wikidata::ResolvedPaletteLayers> wikidata::resolve_palette_layers(
 		const std::optional<std::vector<WikidataEntry::PaletteLayer>> &source)
 {

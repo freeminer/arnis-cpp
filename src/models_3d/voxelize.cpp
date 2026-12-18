@@ -128,6 +128,26 @@ WorldTransform WorldTransform::pitched(double d) const
 	r.ps_ = std::sin(a);
 	return r;
 }
+WorldTransform WorldTransform::framed(std::array<int, 3> &offset) const
+{
+	constexpr float FRAME = 1'048'576.0f;
+	auto out = *this;
+	float *translation[] = {&out.wtx_, &out.wty_, &out.wtz_};
+	for (int axis = 0; axis < 3; ++axis) {
+		const float value = *translation[axis];
+		if (!std::isfinite(value) || std::abs(value) < FRAME)
+			continue;
+		const double floored = std::floor(static_cast<double>(value));
+		const auto block = floored <= std::numeric_limits<int>::min()
+								   ? std::numeric_limits<int>::min()
+						   : floored >= std::numeric_limits<int>::max()
+								   ? std::numeric_limits<int>::max()
+								   : static_cast<int>(floored);
+		offset[axis] = block;
+		*translation[axis] -= static_cast<float>(block);
+	}
+	return out;
+}
 std::array<float, 3> WorldTransform::apply(std::array<float, 3> p) const
 {
 	float py = p[1] * pc_ + p[2] * ps_, pz = -p[1] * ps_ + p[2] * pc_, sx = p[0] * is_,

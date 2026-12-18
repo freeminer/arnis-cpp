@@ -1,6 +1,8 @@
 #include "landmarks.h"
 #include "args.h"
 #include "assets_root.h"
+#include "building_values.h"
+#include "net.h"
 #include "../../arnis_adapter.h"
 #include "models_3d/pipeline.h"
 #include "structures/schem_decoder.h"
@@ -12,22 +14,33 @@
 #include "structures/elbphilharmonie.h"
 #include "structures/sydney_opera_house.h"
 #include "structures/reichstag.h"
+#include "structures/september_11_memorial.h"
 #include "element_processing/connected_blocks.h"
+#include "element_processing/way_segments.h"
 #include "ground_decoration.h"
 #include "unicode_text.h"
 #include "world_editor/floor_state.h"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <exception>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <map>
 #include <memory>
+#include <fstream>
+#include <cstdlib>
 #include <numeric>
 #include <string_view>
+#include <thread>
 #include <tuple>
+
+#include <nlohmann/json.hpp>
+#include "../../../../util/hashing.h"
 
 namespace arnis::landmarks
 {
@@ -80,6 +93,96 @@ bool replaceable(const ProcessedElement &element)
 		   leisure == "sports_centre";
 }
 
+std::optional<std::filesystem::path> entry_decisions_dir()
+{
+	if (net::prewarm())
+		return std::nullopt;
+	for (const char *variable : {"ARNIS_CATALOGUE_LIST", "ARNIS_BUILDING_ENTRIES"}) {
+		const char *held = std::getenv(variable);
+		if (held && *held)
+			return std::filesystem::path(held).parent_path() / "catalogue_models";
+	}
+	return std::nullopt;
+}
+
+std::optional<std::filesystem::path> entry_decision_path(std::string_view id)
+{
+	const auto directory = entry_decisions_dir();
+	if (!directory)
+		return std::nullopt;
+	const auto digest = hashing::sha256(id);
+	static constexpr char hex[] = "0123456789abcdef";
+	std::string name;
+	name.reserve(24);
+	for (std::size_t i = 0; i < std::min<std::size_t>(12, digest.size()); ++i) {
+		const auto byte = static_cast<unsigned char>(digest[i]);
+		name.push_back(hex[byte >> 4]);
+		name.push_back(hex[byte & 15]);
+	}
+	if (name.size() != 24)
+		return std::nullopt;
+	return *directory / (name + ".json");
+}
+
+std::optional<bool> read_entry_decision(std::string_view id)
+{
+	const auto path = entry_decision_path(id);
+	if (!path)
+		return std::nullopt;
+	for (int attempt = 0; attempt < 20; ++attempt) {
+		std::error_code ec;
+		const auto size = std::filesystem::file_size(*path, ec);
+		if (!ec && size <= 4096) {
+			std::ifstream input(*path, std::ios::binary);
+			nlohmann::json value;
+			try {
+				input >> value;
+				if (value.is_object() && value.value("id", std::string{}) == id &&
+						value.contains("placed") && value["placed"].is_boolean())
+					return value["placed"].get<bool>();
+			} catch (...) {
+			}
+		}
+		if (attempt != 19 && !ec)
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	return std::nullopt;
+}
+
+bool settle_entry_decision(std::string_view id, bool placed, std::string_view why)
+{
+	if (const auto decision = read_entry_decision(id))
+		return *decision;
+	const auto path = entry_decision_path(id);
+	if (!path)
+		return placed;
+	std::error_code ec;
+	std::filesystem::create_directories(path->parent_path(), ec);
+	if (ec)
+		return placed;
+	const nlohmann::json decision{{"id", id}, {"placed", placed}, {"why", why}};
+	const auto temp =
+			path->string() + "." +
+			std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id())) +
+			".tmp";
+	{
+		std::ofstream output(temp, std::ios::binary | std::ios::trunc);
+		if (!output)
+			return placed;
+		output << decision.dump();
+		if (!output)
+			return placed;
+	}
+	std::filesystem::create_hard_link(temp, *path, ec);
+	std::error_code remove_error;
+	std::filesystem::remove(temp, remove_error);
+	if (!ec)
+		return placed;
+	if (const auto existing = read_entry_decision(id))
+		return *existing;
+	return placed;
+}
+
 std::pair<double, double> rotate(double x, double z, double degrees)
 {
 	constexpr double pi = 3.14159265358979323846;
@@ -91,6 +194,10 @@ std::pair<double, double> rotate(double x, double z, double degrees)
 
 std::filesystem::path asset_path(const Landmark &landmark)
 {
+	const std::filesystem::path path(
+			landmark.schematic_path ? landmark.schematic_path : "");
+	if (path.is_absolute())
+		return path;
 	return assets::path(landmark.schematic_path);
 }
 
@@ -147,6 +254,20 @@ std::shared_ptr<const structures::PalettizedSchematic> reichstag_model()
 {
 	static const auto model = std::make_shared<const structures::PalettizedSchematic>(
 			structures::reichstag::build());
+	return model;
+}
+
+std::shared_ptr<const structures::PalettizedSchematic> memorial_square_model()
+{
+	static const auto model = std::make_shared<const structures::PalettizedSchematic>(
+			structures::september_11_memorial::build_square());
+	return model;
+}
+
+std::shared_ptr<const structures::PalettizedSchematic> memorial_bearing_model()
+{
+	static const auto model = std::make_shared<const structures::PalettizedSchematic>(
+			structures::september_11_memorial::build());
 	return model;
 }
 
@@ -396,7 +517,7 @@ ComposedColumn compose_columns(const LandmarkModel &model,
 	return out;
 }
 
-bool sturdy(const WorldEditor &editor, Block block)
+bool sturdy_impl(const WorldEditor &editor, Block block)
 {
 	static constexpr std::string_view thin[] = {"air", "light", "water", "lava", "fire",
 			"soul_fire", "ladder", "rail", "snow", "scaffolding", "anvil", "hopper",
@@ -562,7 +683,7 @@ LandmarkModel make_model(const WorldEditor &editor,
 					continue;
 				const auto other = model.schematic->palette[neighbour->second].block;
 				joined[i] = connected_blocks::joins(editor, block, other) ||
-							sturdy(editor, other);
+							sturdy_impl(editor, other);
 			}
 			auto key = std::make_pair(authored_slot, joined);
 			auto found = joined_slots.find(key);
@@ -735,6 +856,11 @@ LandmarkModel make_model(const WorldEditor &editor,
 	return model;
 }
 } // namespace
+
+bool sturdy(const WorldEditor &editor, Block block)
+{
+	return sturdy_impl(editor, block);
+}
 
 std::unordered_set<std::uint64_t> replaced_doors(
 		const std::vector<ProcessedElement> &elements,
@@ -1071,6 +1197,36 @@ const std::vector<Landmark> &catalogue()
 				"assets/structures/landmarks/neues_rathaus_unturned.schem", nullptr,
 				nullptr, 48.1377637, 11.5759211, 60.0, 56.0, 0, 0, 48.0, 40.0, 76, 85,
 				-18.4, 74.0, 74.0, 0, 0, 42.0, 30.0, 94);
+		const std::vector<Key> memorial_north{{"way", 697722178}, {"way", 697722177},
+				{"relation", 11034000}, {"relation", 6104490}, {"relation", 11034002},
+				{"way", 407696183}, {"way", 697619011}, {"way", 697722176}};
+		const std::vector<Key> memorial_south{{"way", 697722181}, {"way", 697722180},
+				{"relation", 11033999}, {"relation", 6104489}, {"relation", 11034001},
+				{"way", 407696184}, {"way", 697619010}, {"way", 407696181}};
+		result.push_back(
+				{"9/11 Memorial North Pool", "", memorial_north, nullptr, 40.7121392,
+						-74.0131756, structures::september_11_memorial::SQUARE_SIDE / 2.0,
+						structures::september_11_memorial::SQUARE_SIDE / 2.0,
+						structures::september_11_memorial::GROUND, 0, {}, 0, 31.0, 31.0,
+						43, 1, memorial_square_model, false, false, -29.1});
+		result.push_back(
+				{"9/11 Memorial North Pool", "", memorial_north, nullptr, 40.7121392,
+						-74.0131756, structures::september_11_memorial::NORTH_SIDE / 2.0,
+						structures::september_11_memorial::NORTH_SIDE / 2.0,
+						structures::september_11_memorial::GROUND, 0, {}, 0, 42.0, 42.0,
+						53, 1, memorial_bearing_model, false, false, 0.0});
+		result.push_back(
+				{"9/11 Memorial South Pool", "", memorial_south, nullptr, 40.7110296,
+						-74.0130805, structures::september_11_memorial::SQUARE_SIDE / 2.0,
+						structures::september_11_memorial::SQUARE_SIDE / 2.0,
+						structures::september_11_memorial::GROUND, 0, {}, 0, 31.0, 31.0,
+						43, 1, memorial_square_model, false, false, -29.1});
+		result.push_back(
+				{"9/11 Memorial South Pool", "", memorial_south, nullptr, 40.7110296,
+						-74.0130805, structures::september_11_memorial::NORTH_SIDE / 2.0,
+						structures::september_11_memorial::NORTH_SIDE / 2.0,
+						structures::september_11_memorial::GROUND, 0, {}, 0, 42.0, 42.0,
+						53, 1, memorial_bearing_model, false, false, 0.0});
 		return result;
 	}();
 	return entries;
@@ -1088,6 +1244,21 @@ bool placed(const Args &args)
 {
 	return args.resolved_props().has(structures::Prop::Landmark) &&
 		   !args.skip_objects() && args.buildings;
+}
+
+bool builds(const Args &args, const std::string &kind, std::uint64_t id)
+{
+	if (!placed(args))
+		return false;
+	return std::any_of(
+			catalogue().begin(), catalogue().end(), [&](const Landmark &landmark) {
+				if (landmark.turn && std::abs(args.rotation - *landmark.turn) >
+											 LANDMARK_TURN_TOLERANCE_DEG)
+					return false;
+				return std::find(landmark.osm_ids.begin(), landmark.osm_ids.end(),
+							   std::pair<std::string, std::uint64_t>{kind, id}) !=
+					   landmark.osm_ids.end();
+			});
 }
 
 std::vector<std::uint8_t> fill_enclosed(
@@ -1241,6 +1412,442 @@ std::vector<std::vector<std::pair<int, int>>> placement_regions(
 	return regions;
 }
 
+void add_entry_drawings(PrescanResult &plan,
+		const std::vector<ProcessedElement> &elements, WorldEditor &editor,
+		const Args &args, const std::filesystem::path &entries_seed)
+{
+	if (!placed(args) || args.scale != 1.0 || !std::isfinite(args.rotation))
+		return;
+	const auto drawings =
+			building_values::entry_drawings_in(elements, entries_seed, args.rotation);
+	std::size_t kept_bytes = 0;
+	constexpr std::size_t max_kept_bytes = 64 * 1024 * 1024;
+	for (const auto &drawing : drawings) {
+		const std::string decision_id = "entry/" + drawing.id;
+		const auto existing_decision = read_entry_decision(decision_id);
+		if (existing_decision == false)
+			continue;
+		const auto reject = [&](std::string_view why) {
+			if (existing_decision != true)
+				(void)settle_entry_decision(decision_id, false, why);
+		};
+		const bool already_replaced = std::any_of(
+				drawing.replaces.begin(), drawing.replaces.end(), [&](const auto &key) {
+					return std::find(plan.suppressed.begin(), plan.suppressed.end(),
+								   key) != plan.suppressed.end();
+				});
+		if (already_replaced)
+			continue;
+		std::string error;
+		const auto file = building_values::fetch_entry_drawing(drawing, &error);
+		if (!file) {
+			reject("drawing file is unavailable");
+			continue;
+		}
+		std::error_code ec;
+		const auto file_bytes = std::filesystem::file_size(*file, ec);
+		if (ec || file_bytes > max_kept_bytes - kept_bytes) {
+			reject("drawing exceeds the per-process memory bound");
+			continue;
+		}
+		kept_bytes += static_cast<std::size_t>(file_bytes);
+		const auto schematic = structures::load_schem_cached(*file);
+		if (!schematic || schematic->width != drawing.size[0] ||
+				schematic->height != drawing.size[1] ||
+				schematic->length != drawing.size[2]) {
+			reject("drawing size does not match its listing");
+			continue;
+		}
+
+		const double quarter_value = std::round((args.rotation - drawing.turn) / 90.0);
+		if (std::abs(args.rotation - drawing.turn - quarter_value * 90.0) > 3.0)
+			continue;
+		const int quarters = (static_cast<int>(quarter_value) % 4 + 4) % 4;
+		if (!editor.mg) {
+			reject("world projection is unavailable");
+			continue;
+		}
+		const auto anchor_pos = editor.mg->ll_to_pos({drawing.lat, drawing.lon});
+		const int anchor_x = static_cast<int>(anchor_pos.X);
+		const int anchor_z = static_cast<int>(anchor_pos.Y);
+
+		std::vector<std::pair<int, int>> outline;
+		std::vector<Key> replacements;
+		for (const auto &[kind, id] : drawing.replaces) {
+			replacements.emplace_back(kind, id);
+			for (const auto &element : elements) {
+				if (element.id() == id && element.kind() == kind) {
+					auto geometry = points(element);
+					outline.insert(outline.end(), geometry.begin(), geometry.end());
+					break;
+				}
+			}
+		}
+		if (outline.empty()) {
+			reject("replacement outline is unavailable");
+			continue;
+		}
+
+		// Match the Rust anchor-on-outline guard: the outline's centre must sit
+		// inside the drawing, and at least half the outline's bounding box must
+		// overlap the drawing's turned footprint.
+		std::int64_t sum_x = 0, sum_z = 0;
+		int min_x = std::numeric_limits<int>::max(), min_z = min_x;
+		int max_x = std::numeric_limits<int>::min(), max_z = max_x;
+		for (const auto &[x, z] : outline) {
+			sum_x += x;
+			sum_z += z;
+			min_x = std::min(min_x, x);
+			min_z = std::min(min_z, z);
+			max_x = std::max(max_x, x);
+			max_z = std::max(max_z, z);
+		}
+		const double mean_x = static_cast<double>(sum_x) / outline.size();
+		const double mean_z = static_cast<double>(sum_z) / outline.size();
+		const auto model_point = [&](double x, double z) {
+			const double dx = x - anchor_x, dz = z - anchor_z;
+			switch (quarters) {
+			case 1:
+				return std::pair{drawing.origin[0] + dz, drawing.origin[2] - dx};
+			case 2:
+				return std::pair{drawing.origin[0] - dx, drawing.origin[2] - dz};
+			case 3:
+				return std::pair{drawing.origin[0] - dz, drawing.origin[2] + dx};
+			default:
+				return std::pair{drawing.origin[0] + dx, drawing.origin[2] + dz};
+			}
+		};
+		const auto world_point = [&](int x, int z) {
+			const int dx = x - drawing.origin[0];
+			const int dz = z - drawing.origin[2];
+			switch (quarters) {
+			case 1:
+				return std::pair{anchor_x - dz, anchor_z + dx};
+			case 2:
+				return std::pair{anchor_x - dx, anchor_z - dz};
+			case 3:
+				return std::pair{anchor_x + dz, anchor_z - dx};
+			default:
+				return std::pair{anchor_x + dx, anchor_z + dz};
+			}
+		};
+		const auto [middle_x, middle_z] = model_point(mean_x, mean_z);
+		if (middle_x < 0 || middle_z < 0 || middle_x >= drawing.size[0] ||
+				middle_z >= drawing.size[2]) {
+			reject("drawing anchor does not lie on its replacement");
+			continue;
+		}
+		std::array<std::pair<int, int>, 4> corners{};
+		const std::array<std::pair<int, int>, 4> model_corners{
+				{{0, 0}, {drawing.size[0] - 1, 0}, {0, drawing.size[2] - 1},
+						{drawing.size[0] - 1, drawing.size[2] - 1}}};
+		for (std::size_t i = 0; i < corners.size(); ++i) {
+			const int dx = model_corners[i].first - drawing.origin[0];
+			const int dz = model_corners[i].second - drawing.origin[2];
+			switch (quarters) {
+			case 1:
+				corners[i] = {anchor_x - dz, anchor_z + dx};
+				break;
+			case 2:
+				corners[i] = {anchor_x - dx, anchor_z - dz};
+				break;
+			case 3:
+				corners[i] = {anchor_x + dz, anchor_z - dx};
+				break;
+			default:
+				corners[i] = {anchor_x + dx, anchor_z + dz};
+				break;
+			}
+		}
+		int draw_min_x = corners[0].first, draw_max_x = corners[0].first;
+		int draw_min_z = corners[0].second, draw_max_z = corners[0].second;
+		for (const auto &[x, z] : corners) {
+			draw_min_x = std::min(draw_min_x, x);
+			draw_max_x = std::max(draw_max_x, x);
+			draw_min_z = std::min(draw_min_z, z);
+			draw_max_z = std::max(draw_max_z, z);
+		}
+		const auto overlap = [](int a0, int a1, int b0, int b1) -> std::int64_t {
+			return std::max(0, std::min(a1, b1) - std::max(a0, b0) + 1);
+		};
+		const auto shared = overlap(min_x, max_x, draw_min_x, draw_max_x) *
+							overlap(min_z, max_z, draw_min_z, draw_max_z);
+		const auto outline_area =
+				static_cast<std::int64_t>(max_x - min_x + 1) * (max_z - min_z + 1);
+		if (outline_area <= 0 || shared * 2 < outline_area) {
+			reject("drawing does not cover its replacement outline");
+			continue;
+		}
+
+		// Reject a drawing whose support columns span cliffs; otherwise the same
+		// median anchoring used for landmarks can leave a cellar exposed.
+		std::map<std::pair<int, int>, int> lowest;
+		for (const auto &voxel : schematic->voxels) {
+			if (voxel.resolved_block == block_definitions::AIR)
+				continue;
+			auto [it, inserted] = lowest.emplace(std::pair{voxel.x, voxel.z}, voxel.y);
+			if (!inserted)
+				it->second = std::min(it->second, voxel.y);
+		}
+		std::vector<int> grounds;
+		const auto step = std::max<std::size_t>(1, (lowest.size() + 511) / 512);
+		std::size_t ordinal = 0;
+		for (const auto &[cell, low] : lowest) {
+			if (low > drawing.origin[1] || ordinal++ % step != 0)
+				continue;
+			const auto [x, z] = world_point(cell.first, cell.second);
+			grounds.push_back(editor.get_ground_level(x, z));
+		}
+		if (grounds.empty()) {
+			reject("drawing has no support columns on its ground layer");
+			continue;
+		}
+		std::sort(grounds.begin(), grounds.end());
+		const auto tenth = grounds.size() / 10;
+		if (grounds[grounds.size() - 1 - tenth] - grounds[tenth] > 2 &&
+				existing_decision != true) {
+			reject("ground under the drawing is too uneven");
+			continue;
+		}
+		std::vector<Key> drawing_suppression = replacements;
+		for (const auto &element : elements) {
+			if (!replaceable(element) ||
+					std::find(replacements.begin(), replacements.end(),
+							Key{std::string(element.kind()), element.id()}) !=
+							replacements.end())
+				continue;
+			const auto geometry = points(element);
+			if (geometry.empty())
+				continue;
+			std::int64_t sx = 0, sz = 0;
+			for (const auto &[x, z] : geometry) {
+				sx += x;
+				sz += z;
+			}
+			const auto [mx, mz] = model_point(
+					static_cast<double>(sx / static_cast<std::int64_t>(geometry.size())),
+					static_cast<double>(sz / static_cast<std::int64_t>(geometry.size())));
+			if (lowest.contains({static_cast<int>(mx), static_cast<int>(mz)}))
+				drawing_suppression.emplace_back(
+						std::string(element.kind()), element.id());
+		}
+		if (!settle_entry_decision(decision_id, true, "placed"))
+			continue;
+
+		auto dynamic = std::make_shared<Landmark>();
+		dynamic->owned_name = std::make_shared<const std::string>(drawing.name);
+		dynamic->owned_qid = std::make_shared<const std::string>("entry/" + drawing.id);
+		dynamic->owned_schematic_path =
+				std::make_shared<const std::string>(file->string());
+		dynamic->name = dynamic->owned_name->c_str();
+		dynamic->qid = dynamic->owned_qid->c_str();
+		dynamic->schematic_path = dynamic->owned_schematic_path->c_str();
+		dynamic->osm_ids = std::move(replacements);
+		dynamic->latitude = drawing.lat;
+		dynamic->longitude = drawing.lon;
+		dynamic->anchor_x = drawing.origin[0];
+		dynamic->anchor_z = drawing.origin[2];
+		dynamic->ground_y = drawing.origin[1];
+		dynamic->suppress_half_x = drawing.size[0] / 2.0;
+		dynamic->suppress_half_z = drawing.size[2] / 2.0;
+		dynamic->reach_m = std::max(drawing.size[0], drawing.size[2]);
+		dynamic->height = drawing.size[1] - drawing.origin[1];
+		dynamic->turn = args.rotation;
+		dynamic->drawing_rotation = quarters * 90.0;
+		Placement placement;
+		placement.landmark = dynamic.get();
+		placement.world_x = anchor_x;
+		placement.world_z = anchor_z;
+		placement.dynamic_owner = std::move(dynamic);
+		plan.placements.push_back(std::move(placement));
+		for (const auto &key : drawing_suppression)
+			plan.suppressed.push_back(key);
+		const auto regions = models_3d::region_keys_around(
+				anchor_x, anchor_z, plan.placements.back().landmark->reach_m);
+		plan.deferred_regions.insert(
+				plan.deferred_regions.end(), regions.begin(), regions.end());
+	}
+	std::sort(plan.suppressed.begin(), plan.suppressed.end());
+	plan.suppressed.erase(std::unique(plan.suppressed.begin(), plan.suppressed.end()),
+			plan.suppressed.end());
+	std::sort(plan.deferred_regions.begin(), plan.deferred_regions.end());
+	plan.deferred_regions.erase(
+			std::unique(plan.deferred_regions.begin(), plan.deferred_regions.end()),
+			plan.deferred_regions.end());
+}
+
+void add_entry_relief_assets(PrescanResult &plan,
+		const std::vector<ProcessedElement> &elements, WorldEditor &editor,
+		const Args &args, const std::filesystem::path &entries_seed)
+{
+	if (!placed(args) || args.scale != 1.0 || !editor.mg)
+		return;
+	const auto entries = building_values::entry_reliefs_in(elements, entries_seed);
+	for (const auto &entry : entries) {
+		// A drawing already accepted for this entry takes precedence. Refused
+		// drawings leave the relief as the Rust pipeline's next candidate.
+		if (read_entry_decision("entry/" + entry.id) == true ||
+				read_entry_decision("relief/" + entry.id) == false)
+			continue;
+		const bool overlap = std::any_of(
+				entry.replaces.begin(), entry.replaces.end(), [&](const auto &key) {
+					return std::find(plan.suppressed.begin(), plan.suppressed.end(),
+								   key) != plan.suppressed.end();
+				});
+		if (overlap)
+			continue;
+		std::vector<std::pair<double, double>> front_world;
+		std::vector<std::pair<int, int>> front_nodes;
+		double anchor_x = 0.0, anchor_z = 0.0;
+		try {
+			const auto anchor = editor.mg->ll_to_pos({entry.lat, entry.lon});
+			anchor_x = static_cast<double>(anchor.X);
+			anchor_z = static_cast<double>(anchor.Y);
+		} catch (...) {
+			continue;
+		}
+		front_world.reserve(entry.front.size());
+		front_nodes.reserve(entry.front.size());
+		bool projected = true;
+		for (const auto &[lat, lon] : entry.front) {
+			try {
+				const auto pos = editor.mg->ll_to_pos({lat, lon});
+				const double x = static_cast<double>(pos.X);
+				const double z = static_cast<double>(pos.Y);
+				if (!std::isfinite(x) || !std::isfinite(z)) {
+					projected = false;
+					break;
+				}
+				front_world.emplace_back(x, z);
+				front_nodes.emplace_back(
+						static_cast<int>(std::floor(x)), static_cast<int>(std::floor(z)));
+			} catch (...) {
+				projected = false;
+				break;
+			}
+		}
+		if (!projected || front_world.size() < 2 || !std::isfinite(anchor_x) ||
+				!std::isfinite(anchor_z))
+			continue;
+		double chain_length = 0.0;
+		bool near_anchor = true;
+		for (std::size_t i = 0; i < front_world.size(); ++i) {
+			const auto &[x, z] = front_world[i];
+			near_anchor &= std::hypot(x - anchor_x, z - anchor_z) <= 600.0;
+			if (i > 0)
+				chain_length += std::hypot(
+						x - front_world[i - 1].first, z - front_world[i - 1].second);
+		}
+		const double off_grid = building_values::entry_relief_off_grid(
+				front_world.front(), front_world.back());
+		if (!near_anchor || chain_length < 1.0 || chain_length > 1100.0 ||
+				!std::isfinite(off_grid) || off_grid > 45.0)
+			continue;
+		const auto wall_columns = entry.span ? building_values::entry_relief_wall_columns(
+													   front_world, *entry.span)
+											 : std::size_t{0};
+		const building_values::EntryReliefVariant *variant = nullptr;
+		for (const auto &candidate : entry.variants) {
+			if (candidate.columns && entry.span && *candidate.columns < wall_columns)
+				continue;
+			if (!variant || candidate.columns.value_or(0) < variant->columns.value_or(0))
+				variant = &candidate;
+		}
+		if (!variant)
+			continue;
+		// Do not fetch or retain a relief unless one of the replaced building
+		// outlines in this extract contains its complete ordered front.
+		bool has_front_outline = false;
+		std::vector<std::pair<int, int>> matched_ring;
+		for (const auto &[kind, id] : entry.replaces) {
+			for (const auto &element : elements) {
+				if (element.kind() != kind || element.id() != id)
+					continue;
+				const auto holds = [&](const std::vector<ProcessedNode> &nodes) {
+					std::vector<std::pair<int, int>> ring;
+					ring.reserve(nodes.size());
+					for (const auto &node : nodes)
+						ring.emplace_back(node.x, node.z);
+					const bool on_ring =
+							building_values::entry_relief_on_ring(front_nodes, ring);
+					if (on_ring)
+						matched_ring = std::move(ring);
+					return on_ring;
+				};
+				if (element.is_way()) {
+					has_front_outline = holds(element.as_way().nodes);
+				} else if (element.is_relation()) {
+					std::vector<std::vector<ProcessedNode>> outer;
+					for (const auto &member : element.as_relation().members)
+						if (member.role == ProcessedMemberRole::Outer && member.way)
+							outer.push_back(member.way->nodes);
+					merge_way_segments(outer);
+					for (const auto &ring : outer)
+						if (holds(ring)) {
+							has_front_outline = true;
+							break;
+						}
+				}
+				if (has_front_outline)
+					break;
+			}
+			if (has_front_outline)
+				break;
+		}
+		if (!has_front_outline)
+			continue;
+		std::string error;
+		const auto file = building_values::fetch_entry_relief(*variant, &error);
+		if (!file)
+			continue;
+		const auto data = building_values::read_entry_relief(*file);
+		if (!data || (variant->columns && *variant->columns != data->columns))
+			continue;
+		// The manifest's span is authoritative; the payload's along_m endpoints
+		// are only a fallback for older entry lists.
+		auto adjusted_data = std::make_shared<building_values::EntryReliefData>(*data);
+		if (entry.span)
+			adjusted_data->span = *entry.span;
+		std::string plan_error;
+		auto relief_plan = building_values::plan_entry_relief(
+				adjusted_data, front_world, front_nodes, matched_ring, &plan_error);
+		const std::string decision_id = "relief/" + entry.id;
+		if (!relief_plan) {
+			(void)settle_entry_decision(decision_id, false, plan_error);
+			continue;
+		}
+		std::vector<int> shown_ground;
+		shown_ground.reserve(relief_plan->shown.size());
+		for (const auto &shown : relief_plan->shown) {
+			const int x = relief_plan->along_x ? shown.c : relief_plan->out * shown.t;
+			const int z = relief_plan->along_x ? relief_plan->out * shown.t : shown.c;
+			shown_ground.push_back(editor.get_ground_level(x, z));
+		}
+		if (!shown_ground.empty()) {
+			std::sort(shown_ground.begin(), shown_ground.end());
+			const auto tenth = shown_ground.size() / 10;
+			if (shown_ground[shown_ground.size() - 1 - tenth] - shown_ground[tenth] > 2) {
+				(void)settle_entry_decision(
+						decision_id, false, "the ground under its front is too uneven");
+				continue;
+			}
+		}
+		if (!settle_entry_decision(decision_id, true, "placed"))
+			continue;
+		building_values::EntryReliefAsset asset;
+		asset.entry = entry;
+		asset.variant = *variant;
+		asset.file = *file;
+		asset.data = adjusted_data;
+		asset.plan = std::make_shared<const building_values::EntryReliefPlan>(
+				std::move(*relief_plan));
+		asset.eave = adjusted_data->eave;
+		asset.front_world = std::move(front_world);
+		asset.front_nodes = std::move(front_nodes);
+		plan.entry_reliefs.push_back(std::move(asset));
+	}
+}
+
 bool place(WorldEditor &editor, const Placement &placement, double scale,
 		double rotation_degrees)
 {
@@ -1251,8 +1858,10 @@ bool place(WorldEditor &editor, const Placement &placement, double scale,
 	// Rust's turned catalogue assets are already authored square to the world
 	// when their `turn` matches the requested rotation; free-turn assets follow
 	// the map rotation as before.
-	const double model_rotation_degrees =
-			placement.landmark->turn ? 0.0 : rotation_degrees;
+	const double model_rotation_degrees = placement.landmark->drawing_rotation
+												  ? *placement.landmark->drawing_rotation
+										  : placement.landmark->turn ? 0.0
+																	 : rotation_degrees;
 	std::shared_ptr<const structures::PalettizedSchematic> schematic;
 	std::shared_ptr<const structures::PalettizedSchematic> shared_schematic;
 	try {

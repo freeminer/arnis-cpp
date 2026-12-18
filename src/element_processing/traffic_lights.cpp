@@ -520,9 +520,14 @@ char group_of(double direction_x, double direction_z)
 bool is_signal(const tags_t &tags)
 {
 	const auto highway = tags.find("highway");
-	const auto crossing = tags.find("crossing");
 	return (highway != tags.end() && highway->second == "traffic_signals") ||
-		   (crossing != tags.end() && crossing->second == "traffic_signals");
+		   crossing_signalled(tags);
+}
+
+bool crossing_signalled(const tags_t &tags)
+{
+	return tags.get("crossing") == "traffic_signals" ||
+		   tags.get("crossing:signals") == "yes";
 }
 
 bool is_vehicular(const std::string &highway)

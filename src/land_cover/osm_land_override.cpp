@@ -7,15 +7,19 @@
 #include "../element_processing/way_segments.h"
 #include "../element_processing/waterways.h"
 #include "../element_processing/swimming_pools.h"
+#include "../overture.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <deque>
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <numbers>
 #include <tuple>
+#include <unordered_map>
 
 namespace arnis::highways
 {
@@ -37,6 +41,13 @@ void set_bit(std::vector<std::uint64_t> &mask, std::size_t index)
 	mask[index >> 6] |= std::uint64_t{1} << (index & 63);
 }
 
+int band_cells(double cells_per_meter)
+{
+	if (!std::isfinite(cells_per_meter) || cells_per_meter <= 0.0)
+		return 1;
+	return std::clamp(static_cast<int>(std::lround(15.0 * cells_per_meter)), 1, 64);
+}
+
 bool enabled_tag(const tags_t &tags, const char *key)
 {
 	const auto it = tags.find(key);
@@ -47,16 +58,91 @@ bool enabled_tag(const tags_t &tags, const char *key)
 bool is_water_area_way(const tags_t &tags)
 {
 	const auto natural = tags.get("natural"), landuse = tags.get("landuse"),
-			   waterway = tags.get("waterway");
+			   waterway = tags.get("waterway"), leisure = tags.get("leisure"),
+			   amenity = tags.get("amenity");
 	return natural == "water" || landuse == "reservoir" || waterway == "dock" ||
-		   waterway == "riverbank" || enabled_tag(tags, "water");
+		   waterway == "riverbank" || landuse == "basin" || leisure == "marina" ||
+		   amenity == "fountain" || enabled_tag(tags, "water");
 }
 
 bool is_water_area_relation(const tags_t &tags)
 {
 	const auto natural = tags.get("natural"), landuse = tags.get("landuse");
 	return natural == "water" || natural == "bay" || landuse == "reservoir" ||
-		   enabled_tag(tags, "water");
+		   landuse == "basin" || tags.get("leisure") == "marina" ||
+		   tags.get("amenity") == "fountain" || enabled_tag(tags, "water");
+}
+
+bool is_extra_water_area(const tags_t &tags)
+{
+	return tags.get("leisure") == "marina" || tags.get("amenity") == "fountain" ||
+		   tags.get("natural") == "bay" || tags.get("landuse") == "basin";
+}
+
+bool is_water_point(const tags_t &tags)
+{
+	return tags.get("amenity") == "fountain" || tags.get("natural") == "water";
+}
+
+bool building(const tags_t &tags);
+
+bool is_dry_pitch(const tags_t &tags)
+{
+	const auto leisure = tags.get("leisure");
+	if (leisure != "pitch" && !(leisure == "track" && tags.get("area") == "yes"))
+		return false;
+	if (tags.get("surface") == "water")
+		return false;
+	const auto sport = tags.get("sport");
+	for (const auto *wet : {"swimming", "water_polo", "diving", "canoe", "rowing",
+				 "surfing", "water_ski", "scuba_diving"}) {
+		for (std::size_t start = 0; start <= sport.size();) {
+			const auto end = sport.find(';', start);
+			const auto token = sport.substr(
+					start, end == std::string::npos ? std::string::npos : end - start);
+			if (token == wet)
+				return false;
+			if (end == std::string::npos)
+				break;
+			start = end + 1;
+		}
+	}
+	return true;
+}
+
+bool is_unmapped_land_area(const tags_t &tags)
+{
+	if (tags.contains("bridge") || tags.contains("man_made") ||
+			tags.get("location") == "underground")
+		return false;
+	const auto kind = tags.get("building");
+	if (!kind.empty() && building(tags)) {
+		const auto above_ground = [&](const char *key) {
+			const auto text = tags.get(key);
+			if (text.empty())
+				return false;
+			try {
+				std::string value = text;
+				if (!value.empty() && value.back() == 'm')
+					value.pop_back();
+				return std::stod(value) > 0.0;
+			} catch (...) {
+				return false;
+			}
+		};
+		if (above_ground("min_level") || above_ground("building:min_level") ||
+				above_ground("min_height"))
+			return false;
+		return kind != "roof" && kind != "canopy" && kind != "carport" &&
+			   kind != "houseboat" && kind != "boathouse" && kind != "bridge";
+	}
+	if (tags.contains("building:part"))
+		return false;
+	const bool road = tags.contains("area:highway") ||
+					  (tags.contains("highway") && tags.get("area") == "yes");
+	const bool parking =
+			tags.get("amenity") == "parking" && tags.get("parking") != "underground";
+	return road || parking || tags.get("place") == "square" || is_dry_pitch(tags);
 }
 
 bool building(const tags_t &tags)
@@ -234,6 +320,309 @@ void fill_ring(std::vector<std::uint64_t> &mask, const std::vector<ProcessedNode
 		const GridMap &map)
 {
 	fill_rings(mask, std::vector<std::vector<ProcessedNode>>{ring}, map);
+}
+
+std::vector<std::uint64_t> water_bits(const LandCoverData &data)
+{
+	const auto count = data.width * data.height;
+	std::vector<std::uint64_t> bits((count + 63) / 64);
+	for (std::size_t z = 0; z < data.height; ++z)
+		for (std::size_t x = 0; x < data.width; ++x)
+			if (data.grid[z][x] == LC_WATER)
+				set_bit(bits, z * data.width + x);
+	return bits;
+}
+
+template <typename F>
+void for_neighbours(std::size_t index, std::size_t width, std::size_t height, F &&fn)
+{
+	const auto x = index % width, z = index / width;
+	if (x > 0)
+		fn(index - 1);
+	if (x + 1 < width)
+		fn(index + 1);
+	if (z > 0)
+		fn(index - width);
+	if (z + 1 < height)
+		fn(index + width);
+}
+
+void assign_nearest_land(LandCoverData &data, const std::vector<std::size_t> &cells,
+		const std::vector<std::uint64_t> &dropped)
+{
+	const auto width = data.width, height = data.height;
+	std::vector<std::size_t> queue;
+	queue.reserve(cells.size());
+	std::vector<std::uint64_t> pending = dropped;
+	for (const auto i : cells) {
+		std::optional<std::size_t> source;
+		for_neighbours(i, width, height, [&](std::size_t j) {
+			if (source || bit(dropped, j))
+				return;
+			const auto cls = data.grid[j / width][j % width];
+			if (cls != 0 && cls != LC_WATER)
+				source = j;
+		});
+		if (source) {
+			data.grid[i / width][i % width] = data.grid[*source / width][*source % width];
+			pending[i >> 6] &= ~(std::uint64_t{1} << (i & 63));
+			queue.push_back(i);
+		}
+	}
+	for (std::size_t head = 0; head < queue.size(); ++head) {
+		const auto i = queue[head];
+		const auto cls = data.grid[i / width][i % width];
+		for_neighbours(i, width, height, [&](std::size_t j) {
+			if (!bit(pending, j))
+				return;
+			data.grid[j / width][j % width] = cls;
+			pending[j >> 6] &= ~(std::uint64_t{1} << (j & 63));
+			queue.push_back(j);
+		});
+	}
+	for (const auto i : cells)
+		if (bit(pending, i))
+			data.grid[i / width][i % width] = LC_BUILT_UP;
+	for (const auto i : cells) {
+		const auto word = i >> 6, mask = std::uint64_t{1} << (i & 63);
+		if (word < data.inland_water_bits.size())
+			data.inland_water_bits[word] &= ~mask;
+	}
+}
+
+struct BasinBounds
+{
+	std::size_t x0, z0, x1, z1;
+};
+
+void refill_basin_heights(std::vector<std::vector<float>> &heights,
+		const std::vector<std::vector<std::uint8_t>> &grid,
+		const std::vector<std::uint8_t> &unknown, std::size_t width, std::size_t height,
+		std::size_t taper_cells)
+{
+	constexpr int MAX_RELAX_ROUNDS = 2000;
+	constexpr float RELAX_TOLERANCE = 0.01f;
+	if (width == 0 || height == 0)
+		return;
+	const auto count = width * height;
+	if (unknown.size() < count || grid.size() < height || heights.size() < height ||
+			std::any_of(grid.begin(), grid.begin() + height,
+					[&](const auto &row) { return row.size() < width; }) ||
+			std::any_of(heights.begin(), heights.begin() + height,
+					[&](const auto &row) { return row.size() < width; }))
+		return;
+	const auto visit_neighbours = [=](std::size_t i, const auto &visit) {
+		const auto x = i % width, z = i / width;
+		// Keep the same deterministic east, west, south, north order as Rust.
+		if (x + 1 < width)
+			visit(i + 1);
+		if (x > 0)
+			visit(i - 1);
+		if (z + 1 < height)
+			visit(i + width);
+		if (z > 0)
+			visit(i - width);
+	};
+	const auto known = [&](std::size_t i) {
+		return !unknown[i] && grid[i / width][i % width] != LC_WATER &&
+			   std::isfinite(heights[i / width][i % width]);
+	};
+	std::vector<std::uint8_t> seen(count, 0), filled(count, 0);
+	std::vector<std::size_t> patch, order;
+	std::deque<std::pair<std::size_t, std::size_t>> queue;
+	std::vector<float> before;
+	patch.reserve(width * height / 16);
+	order.reserve(width * height / 16);
+	before.reserve(width * height / 16);
+	for (std::size_t start = 0; start < count; ++start) {
+		if (!unknown[start] || seen[start])
+			continue;
+		patch.clear();
+		seen[start] = 1;
+		patch.push_back(start);
+		for (std::size_t head = 0; head < patch.size(); ++head)
+			visit_neighbours(patch[head], [&](std::size_t j) {
+				if (unknown[j] && !seen[j]) {
+					seen[j] = 1;
+					patch.push_back(j);
+				}
+			});
+
+		order.clear();
+		before.clear();
+		queue.clear();
+		for (const auto i : patch) {
+			float sum = 0.0f, neighbours = 0.0f;
+			visit_neighbours(i, [&](std::size_t j) {
+				if (known(j)) {
+					sum += heights[j / width][j % width];
+					neighbours += 1.0f;
+				}
+			});
+			if (neighbours == 0.0f)
+				continue;
+			before.push_back(heights[i / width][i % width]);
+			heights[i / width][i % width] = sum / neighbours;
+			filled[i] = 1;
+			order.push_back(i);
+			queue.emplace_back(i, 1);
+		}
+		std::size_t depth = 1;
+		while (!queue.empty()) {
+			const auto [i, d] = queue.front();
+			queue.pop_front();
+			depth = std::max(depth, d);
+			visit_neighbours(i, [&](std::size_t j) {
+				if (unknown[j] && !filled[j]) {
+					filled[j] = 1;
+					order.push_back(j);
+					before.push_back(heights[j / width][j % width]);
+					heights[j / width][j % width] = heights[i / width][i % width];
+					queue.emplace_back(j, d + 1);
+				}
+			});
+		}
+		if (order.empty())
+			continue;
+
+		struct Side
+		{
+			bool refilled;
+			std::uint32_t slot;
+			float fixed;
+		};
+		std::unordered_map<std::size_t, std::uint32_t> slot;
+		slot.reserve(order.size());
+		for (std::size_t k = 0; k < order.size(); ++k)
+			slot.emplace(order[k], static_cast<std::uint32_t>(k));
+		std::vector<std::size_t> starts;
+		std::vector<Side> sides;
+		starts.reserve(order.size() + 1);
+		for (const auto i : order) {
+			starts.push_back(sides.size());
+			visit_neighbours(i, [&](std::size_t j) {
+				if (filled[j])
+					sides.push_back({true, slot.at(j), 0.0f});
+				else if (known(j))
+					sides.push_back({false, 0, heights[j / width][j % width]});
+			});
+		}
+		starts.push_back(sides.size());
+		std::vector<float> surface;
+		surface.reserve(order.size());
+		for (const auto i : order)
+			surface.push_back(heights[i / width][i % width]);
+		const float omega = std::clamp(
+				2.0f / (1.0f + std::sin(static_cast<float>(std::numbers::pi) /
+										(2.0f * static_cast<float>(depth) + 2.0f))),
+				1.0f, 1.95f);
+		for (int pass = 0; pass < MAX_RELAX_ROUNDS; ++pass) {
+			float largest = 0.0f;
+			for (std::size_t k = 0; k < surface.size(); ++k) {
+				float sum = 0.0f, neighbours = 0.0f;
+				for (std::size_t j = starts[k]; j < starts[k + 1]; ++j) {
+					const auto &side = sides[j];
+					sum += side.refilled ? surface[side.slot] : side.fixed;
+					neighbours += 1.0f;
+				}
+				if (neighbours == 0.0f)
+					continue;
+				const float step = omega * (sum / neighbours - surface[k]);
+				surface[k] += step;
+				largest = std::max(largest, std::abs(step));
+			}
+			if (largest < RELAX_TOLERANCE)
+				break;
+		}
+		for (std::size_t k = 0; k < order.size(); ++k)
+			heights[order[k] / width][order[k] % width] = surface[k];
+		const float taper = static_cast<float>(std::max<std::size_t>(1, taper_cells));
+		for (std::size_t k = 0; k < order.size(); ++k) {
+			const auto i = order[k], x = i % width, z = i / width;
+			const auto edge = std::min({x, z, width - 1 - x, height - 1 - z});
+			const float weight = std::min(1.0f, static_cast<float>(edge) / taper);
+			auto &value = heights[z][x];
+			value = before[k] + weight * (value - before[k]);
+		}
+	}
+}
+
+void refill_dropped_heights(std::vector<std::vector<float>> &heights,
+		const std::vector<std::vector<std::uint8_t>> &grid,
+		const std::vector<std::uint64_t> &was_water,
+		const std::vector<std::uint64_t> &dropped,
+		const std::vector<BasinBounds> &regions, std::size_t width, std::size_t height,
+		double cells_per_meter, double blocks_per_meter)
+{
+	if (heights.size() < height || grid.size() < height ||
+			std::any_of(heights.begin(), heights.begin() + height,
+					[&](const auto &row) { return row.size() < width; }) ||
+			std::any_of(grid.begin(), grid.begin() + height,
+					[&](const auto &row) { return row.size() < width; }))
+		return;
+	const auto count = width * height;
+	const auto reach =
+			static_cast<std::size_t>(std::clamp(std::lround(25.0 * cells_per_meter), 0L,
+					static_cast<long>(std::numeric_limits<std::uint16_t>::max() - 1)));
+	const float cliff = static_cast<float>(15.0 * blocks_per_meter);
+	std::vector<std::uint8_t> unknown(count, 0);
+	for (std::size_t i = 0; i < count; ++i)
+		unknown[i] = bit(dropped, i);
+	for (const auto &region : regions) {
+		const auto pad = 2 * reach + 2;
+		const auto x0 = region.x0 > pad ? region.x0 - pad : 0;
+		const auto z0 = region.z0 > pad ? region.z0 - pad : 0;
+		const auto x1 = std::min(width - 1, region.x1 + pad);
+		const auto z1 = std::min(height - 1, region.z1 + pad);
+		const auto ww = x1 - x0 + 1, wh = z1 - z0 + 1;
+		const auto local = [=](std::size_t x, std::size_t z) {
+			return (z - z0) * ww + x - x0;
+		};
+		std::vector<std::uint16_t> distance(
+				ww * wh, std::numeric_limits<std::uint16_t>::max());
+		std::vector<float> level(ww * wh, 0.0f);
+		std::vector<std::uint8_t> by_dropped(ww * wh, 0);
+		std::deque<std::size_t> queue;
+		for (std::size_t z = z0; z <= z1; ++z)
+			for (std::size_t x = x0; x <= x1; ++x) {
+				const auto i = z * width + x;
+				if (!bit(was_water, i))
+					continue;
+				const auto k = local(x, z);
+				distance[k] = 0;
+				level[k] = heights[z][x];
+				by_dropped[k] = bit(dropped, i);
+				queue.push_back(k);
+			}
+		while (!queue.empty()) {
+			const auto k = queue.front();
+			queue.pop_front();
+			if (distance[k] >= reach)
+				continue;
+			for_neighbours(k, ww, wh, [&](std::size_t j) {
+				if (distance[j] != std::numeric_limits<std::uint16_t>::max())
+					return;
+				distance[j] = distance[k] + 1;
+				level[j] = level[k];
+				by_dropped[j] = by_dropped[k];
+				queue.push_back(j);
+			});
+		}
+		const auto inner_pad = reach;
+		const auto ix0 = region.x0 > inner_pad ? region.x0 - inner_pad : 0;
+		const auto iz0 = region.z0 > inner_pad ? region.z0 - inner_pad : 0;
+		const auto ix1 = std::min(width - 1, region.x1 + inner_pad);
+		const auto iz1 = std::min(height - 1, region.z1 + inner_pad);
+		for (std::size_t z = iz0; z <= iz1; ++z)
+			for (std::size_t x = ix0; x <= ix1; ++x) {
+				const auto k = local(x, z), i = z * width + x;
+				const float h = heights[z][x];
+				if (distance[k] > 0 && distance[k] <= reach && by_dropped[k] &&
+						std::isfinite(h) && h - level[k] <= cliff)
+					unknown[i] = 1;
+			}
+	}
+	refill_basin_heights(heights, grid, unknown, width, height, reach);
 }
 
 void pool_changes(const LandCoverData &data,
@@ -533,5 +922,451 @@ void apply_osm_land_override(LandCoverData &data, std::size_t world_width,
 		data.water_distance = compute_water_distance(data.grid, data.width, data.height);
 		data.invalidate_water_blend_grid();
 	}
+}
+
+std::size_t drop_unmapped_water(LandCoverData &data,
+		std::vector<std::vector<float>> *terrain, std::size_t world_width,
+		std::size_t world_height, const std::vector<ProcessedElement> &elements,
+		const XZBBox &bbox, double scale, double blocks_per_meter,
+		std::optional<int> channel_width_cap, const CoordinateBitmap *roads_at_grade)
+{
+	const auto width = data.width, height = data.height;
+	if (width < 2 || height < 2 || world_width < 2 || world_height < 2 ||
+			data.grid.size() < height ||
+			std::any_of(data.grid.begin(), data.grid.begin() + height,
+					[&](const auto &row) { return row.size() < width; }))
+		return 0;
+	const auto water = water_bits(data);
+	if (std::none_of(water.begin(), water.end(), [](std::uint64_t w) { return w != 0; }))
+		return 0;
+	const auto count = width * height;
+	const GridMap map{bbox.min_x(), bbox.min_z(), double(width - 1) / (world_width - 1),
+			double(height - 1) / (world_height - 1), width, height};
+	std::vector<std::uint64_t> areas(water.size()), channels(water.size()),
+			land(water.size()), over_water(water.size());
+	for (const auto &element : elements) {
+		if (overture::OVERTURE_ID_HIGH_BIT & element.id())
+			continue;
+		if (element.is_node()) {
+			const auto &node = element.as_node();
+			if (is_water_point(node.tags)) {
+				const int gx = map.x(node.x), gz = map.z(node.z);
+				if (gx >= 0 && gz >= 0 && gx < int(width) && gz < int(height))
+					set_bit(areas, std::size_t(gz) * width + gx);
+			}
+			continue;
+		}
+		if (element.is_relation()) {
+			const auto &relation = element.as_relation();
+			if (is_water_area_relation(relation.tags) ||
+					is_extra_water_area(relation.tags))
+				fill_rings(areas, relation_rings(relation, bbox), map);
+			else if (is_unmapped_land_area(relation.tags))
+				fill_rings(land, relation_rings(relation, bbox), map);
+			continue;
+		}
+		if (!element.is_way())
+			continue;
+		const auto &way = element.as_way();
+		if (way.nodes.size() < 2)
+			continue;
+		if (const auto half = over_water_half_width(way, scale)) {
+			stamp_line(over_water, way.nodes, *half, map, bbox);
+			if (closed(way.nodes))
+				if (auto ring = clipping::clip_water_ring_to_bbox(way.nodes, bbox))
+					fill_ring(over_water, *ring, map);
+			continue;
+		}
+		if (is_water_area_way(way.tags) || is_extra_water_area(way.tags)) {
+			if (closed(way.nodes))
+				if (auto ring = clipping::clip_water_ring_to_bbox(way.nodes, bbox))
+					fill_ring(areas, *ring, map);
+			continue;
+		}
+		const auto waterway = way.tags.get("waterway");
+		if (way.tags.contains("waterway")) {
+			if (waterways::is_channel_waterway(waterway) &&
+					!waterways::is_underground_waterway(way.tags)) {
+				const auto w = waterways::capped_waterway_width(
+						waterway, way.tags, scale, channel_width_cap);
+				waterways::channel_cells(
+						way.nodes, w, roads_at_grade, bbox, [&](int x, int z) {
+							const int gx = map.x(x), gz = map.z(z);
+							if (gx >= 0 && gz >= 0 && gx < int(width) && gz < int(height))
+								set_bit(channels, std::size_t(gz) * width + gx);
+						});
+			}
+			continue;
+		}
+		if (const auto half = land_line_half_width(way, scale))
+			stamp_line(land, way.nodes, *half, map, bbox);
+		if (is_unmapped_land_area(way.tags) && closed(way.nodes))
+			if (auto ring = clipping::clip_water_ring_to_bbox(way.nodes, bbox))
+				fill_ring(land, *ring, map);
+	}
+	for (std::size_t i = 0; i < land.size(); ++i)
+		land[i] &= ~over_water[i];
+	const int band = band_cells(data.cells_per_meter);
+	const auto near_area = dilate(areas, data.grid, width, height, band, true);
+	const auto near_channel = dilate(channels, data.grid, width, height, band, true);
+	std::vector<std::uint64_t> unmapped(water.size());
+	for (std::size_t i = 0; i < water.size(); ++i)
+		unmapped[i] =
+				water[i] & ~(areas[i] | near_area[i] | channels[i] | near_channel[i]);
+	const double cell_m2 = data.cells_per_meter * data.cells_per_meter;
+	if (!std::isfinite(cell_m2) || cell_m2 <= 0.0)
+		return 0;
+	const auto raw_max_cells = 50000.0 * cell_m2;
+	const std::size_t max_cells =
+			raw_max_cells >= double(count)
+					? count
+					: static_cast<std::size_t>(std::max(0.0, raw_max_cells));
+	std::vector<std::uint64_t> seen(unmapped.size());
+	struct Candidate
+	{
+		std::size_t start;
+		BasinBounds bounds;
+	};
+	std::vector<Candidate> candidates;
+	std::vector<std::size_t> stack;
+	const auto open = [&](std::size_t i) { return bit(unmapped, i) && !bit(seen, i); };
+	for (std::size_t start = 0; start < count; ++start) {
+		if (!open(start))
+			continue;
+		const auto sx = start % width, sz = start / width;
+		BasinBounds bounds{sx, sz, sx, sz};
+		std::size_t component_cells = 0;
+		bool keep = true;
+		stack.push_back(start);
+		while (!stack.empty()) {
+			const auto seed = stack.back();
+			stack.pop_back();
+			if (!open(seed))
+				continue;
+			const auto z = seed / width, row = z * width;
+			std::size_t x0 = seed % width, x1 = x0;
+			while (x0 > 0 && open(row + x0 - 1))
+				--x0;
+			while (x1 + 1 < width && open(row + x1 + 1))
+				++x1;
+			for (std::size_t x = x0; x <= x1; ++x)
+				set_bit(seen, row + x);
+			component_cells += x1 - x0 + 1;
+			if (keep) {
+				const bool edge = x0 == 0 || x1 + 1 == width || z == 0 || z + 1 == height;
+				bool channel_edge = false;
+				if (!edge) {
+					channel_edge =
+							bit(channels, row + x0 - 1) || bit(channels, row + x1 + 1);
+					for (auto x = x0; !channel_edge && x <= x1; ++x)
+						channel_edge = bit(channels, row - width + x) ||
+									   bit(channels, row + width + x);
+				}
+				keep = !edge && !channel_edge && component_cells <= max_cells;
+				bounds.x0 = std::min(bounds.x0, x0);
+				bounds.x1 = std::max(bounds.x1, x1);
+				bounds.z0 = std::min(bounds.z0, z);
+				bounds.z1 = std::max(bounds.z1, z);
+			}
+			for (const auto nz : {z > 0 ? z - 1 : height, z + 1}) {
+				if (nz >= height)
+					continue;
+				const auto next_row = nz * width;
+				for (std::size_t x = x0; x <= x1;) {
+					if (!open(next_row + x)) {
+						++x;
+						continue;
+					}
+					stack.push_back(next_row + x);
+					while (x <= x1 && open(next_row + x))
+						++x;
+				}
+			}
+		}
+		if (keep)
+			candidates.push_back({start, bounds});
+	}
+	std::vector<std::size_t> dropped, queue;
+	std::vector<BasinBounds> regions;
+	for (const auto &candidate : candidates) {
+		queue.clear();
+		queue.push_back(candidate.start);
+		seen[candidate.start >> 6] &= ~(std::uint64_t{1} << (candidate.start & 63));
+		std::size_t land_cells = 0;
+		for (std::size_t head = 0; head < queue.size(); ++head) {
+			const auto i = queue[head];
+			land_cells += bit(land, i);
+			for_neighbours(i, width, height, [&](std::size_t j) {
+				if (bit(unmapped, j) && bit(seen, j)) {
+					seen[j >> 6] &= ~(std::uint64_t{1} << (j & 63));
+					queue.push_back(j);
+				}
+			});
+		}
+		const double required_share = queue.size() / cell_m2 > 5000.0 ? 0.5 : 0.3;
+		if (!queue.empty() &&
+				static_cast<double>(land_cells) / queue.size() >= required_share) {
+			dropped.insert(dropped.end(), queue.begin(), queue.end());
+			regions.push_back(candidate.bounds);
+		}
+	}
+	if (dropped.empty())
+		return 0;
+	std::vector<std::uint64_t> dropped_bits(water.size());
+	for (const auto i : dropped)
+		set_bit(dropped_bits, i);
+	assign_nearest_land(data, dropped, dropped_bits);
+	if (terrain)
+		refill_dropped_heights(*terrain, data.grid, water, dropped_bits, regions, width,
+				height, data.cells_per_meter, blocks_per_meter);
+	data.water_distance = compute_water_distance(data.grid, width, height);
+	data.invalidate_water_blend_grid();
+	std::cerr << "Unmapped water: returned " << dropped.size()
+			  << " cells under mapped OSM land to land\n";
+	return dropped.size();
+}
+
+std::size_t level_walled_basins(LandCoverData &data,
+		std::vector<std::vector<float>> &terrain, std::size_t terrain_width,
+		std::size_t terrain_height, std::size_t world_width, std::size_t world_height,
+		double blocks_per_meter, const std::vector<ProcessedElement> &elements,
+		const XZBBox &bbox,
+		const std::function<bool(const std::string &, std::uint64_t)> &built)
+{
+	const auto width = data.width, height = data.height;
+	if (width < 2 || height < 2 || world_width < 2 || world_height < 2 ||
+			terrain_width < width || terrain_height < height || terrain.size() < height ||
+			std::any_of(terrain.begin(), terrain.begin() + height,
+					[&](const auto &row) { return row.size() < width; }))
+		return 0;
+	const auto count = width * height;
+	const GridMap map{bbox.min_x(), bbox.min_z(), double(width - 1) / (world_width - 1),
+			double(height - 1) / (world_height - 1), width, height};
+	std::vector<std::uint64_t> inside((count + 63) / 64);
+	for (const auto &element : elements) {
+		const auto &tags = element.tags();
+		if ((tags.get("amenity") != "fountain" && tags.get("natural") != "water") ||
+				!built(std::string(element.kind()), element.id()))
+			continue;
+		if (element.is_way()) {
+			const auto &way = element.as_way();
+			if (closed(way.nodes))
+				if (auto ring = clipping::clip_water_ring_to_bbox(way.nodes, bbox))
+					fill_ring(inside, *ring, map);
+		} else if (element.is_relation()) {
+			fill_rings(inside, relation_rings(element.as_relation(), bbox), map);
+		}
+	}
+	if (std::none_of(
+				inside.begin(), inside.end(), [](std::uint64_t w) { return w != 0; }))
+		return 0;
+	const auto water = water_bits(data);
+	const int band = band_cells(data.cells_per_meter);
+	const auto near = dilate(inside, data.grid, width, height, band, true);
+	const auto by_basin = [&](std::size_t i) { return bit(inside, i) || bit(near, i); };
+	const double cell_m2 = data.cells_per_meter * data.cells_per_meter;
+	if (!std::isfinite(cell_m2) || cell_m2 <= 0.0)
+		return 0;
+	const auto max_cells = static_cast<std::size_t>(50000.0 * cell_m2);
+	std::vector<std::uint64_t> seen((count + 63) / 64), basin(seen.size());
+	std::vector<std::vector<std::size_t>> parts;
+	std::vector<std::size_t> queue;
+	for (std::size_t start = 0; start < count; ++start) {
+		if (!bit(inside, start) || !bit(water, start) || bit(seen, start))
+			continue;
+		queue.clear();
+		queue.push_back(start);
+		set_bit(seen, start);
+		bool touches_edge = false;
+		std::size_t beyond = 0;
+		for (std::size_t head = 0; head < queue.size(); ++head) {
+			const auto i = queue[head], x = i % width, z = i / width;
+			touches_edge |= x == 0 || z == 0 || x + 1 == width || z + 1 == height;
+			beyond += !by_basin(i);
+			for_neighbours(i, width, height, [&](std::size_t j) {
+				if (bit(water, j) && !bit(seen, j)) {
+					set_bit(seen, j);
+					queue.push_back(j);
+				}
+			});
+		}
+		if (touches_edge || beyond * 20 > queue.size() || queue.size() > max_cells)
+			continue;
+		for (const auto i : queue)
+			set_bit(basin, i);
+		parts.push_back(queue);
+	}
+	if (parts.empty())
+		return 0;
+
+	constexpr double coastal_pull_m = 25.0;
+	constexpr double max_pull_drop_m = 15.0;
+	const auto reach = static_cast<std::size_t>(
+			std::clamp(std::lround(coastal_pull_m * data.cells_per_meter), 0L,
+					static_cast<long>(std::numeric_limits<std::uint16_t>::max() - 1)));
+	const float cliff = static_cast<float>(max_pull_drop_m * blocks_per_meter);
+	for (const auto &part : parts) {
+		std::vector<std::uint8_t> unknown(count, 0), own(count, 0);
+		std::size_t x0 = width - 1, z0 = height - 1, x1 = 0, z1 = 0;
+		for (const auto i : part) {
+			unknown[i] = own[i] = 1;
+			x0 = std::min(x0, i % width);
+			x1 = std::max(x1, i % width);
+			z0 = std::min(z0, i / width);
+			z1 = std::max(z1, i / width);
+		}
+		// Include the land the coastal-water pass pulled down, but only when the
+		// nearest original water source was in this basin and within its pull reach.
+		const auto pad = reach + 2;
+		const auto wx0 = x0 > pad ? x0 - pad : 0, wz0 = z0 > pad ? z0 - pad : 0;
+		const auto wx1 = std::min(width - 1, x1 + pad),
+				   wz1 = std::min(height - 1, z1 + pad);
+		const auto ww = wx1 - wx0 + 1, wh = wz1 - wz0 + 1;
+		std::vector<std::uint16_t> distance(
+				ww * wh, std::numeric_limits<std::uint16_t>::max());
+		std::vector<std::uint8_t> basin_source(ww * wh, 0);
+		std::vector<float> source_level(ww * wh, 0.0f);
+		std::deque<std::size_t> frontier;
+		const auto local = [=](std::size_t x, std::size_t z) {
+			return (z - wz0) * ww + x - wx0;
+		};
+		for (std::size_t z = wz0; z <= wz1; ++z)
+			for (std::size_t x = wx0; x <= wx1; ++x) {
+				const auto i = z * width + x;
+				if (!bit(water, i))
+					continue;
+				const auto k = local(x, z);
+				distance[k] = 0;
+				basin_source[k] = own[i];
+				source_level[k] = terrain[z][x];
+				frontier.push_back(k);
+			}
+		while (!frontier.empty()) {
+			const auto k = frontier.front();
+			frontier.pop_front();
+			if (distance[k] >= reach)
+				continue;
+			for_neighbours(k, ww, wh, [&](std::size_t j) {
+				if (distance[j] != std::numeric_limits<std::uint16_t>::max())
+					return;
+				distance[j] = distance[k] + 1;
+				basin_source[j] = basin_source[k];
+				source_level[j] = source_level[k];
+				frontier.push_back(j);
+			});
+		}
+		for (std::size_t z = wz0; z <= wz1; ++z)
+			for (std::size_t x = wx0; x <= wx1; ++x) {
+				const auto k = local(x, z), i = z * width + x;
+				if (!own[i] && bit(water, i))
+					continue;
+				if (distance[k] > 0 && distance[k] <= reach && basin_source[k] &&
+						std::isfinite(terrain[z][x]) &&
+						terrain[z][x] - source_level[k] <= cliff &&
+						data.grid[z][x] != LC_WATER)
+					unknown[i] = 1;
+			}
+		refill_basin_heights(terrain, data.grid, unknown, width, height, reach);
+
+		const std::size_t rim = static_cast<std::size_t>(
+				std::max(0.0, std::round(6.0 * data.cells_per_meter)));
+		if (reach <= rim)
+			continue;
+		const std::size_t ring = std::max<std::size_t>(1, rim);
+		const auto pad2 = reach + ring;
+		const auto ax0 = x0 > pad2 ? x0 - pad2 : 0, az0 = z0 > pad2 ? z0 - pad2 : 0;
+		const auto ax1 = std::min(width - 1, x1 + pad2),
+				   az1 = std::min(height - 1, z1 + pad2);
+		const auto aw = ax1 - ax0 + 1, ah = az1 - az0 + 1;
+		std::vector<std::uint16_t> dist(
+				aw * ah, std::numeric_limits<std::uint16_t>::max());
+		std::deque<std::size_t> q;
+		const auto slot = [=](std::size_t x, std::size_t z) {
+			return (z - az0) * aw + x - ax0;
+		};
+		for (std::size_t z = az0; z <= az1; ++z)
+			for (std::size_t x = ax0; x <= ax1; ++x)
+				if (own[z * width + x] || bit(inside, z * width + x)) {
+					dist[slot(x, z)] = 0;
+					q.push_back(slot(x, z));
+				}
+		while (!q.empty()) {
+			const auto k = q.front();
+			q.pop_front();
+			if (dist[k] >= reach + ring)
+				continue;
+			const auto x = ax0 + k % aw, z = az0 + k / aw;
+			const auto visit = [&](std::size_t nx, std::size_t nz) {
+				const auto j = slot(nx, nz);
+				if (dist[j] == std::numeric_limits<std::uint16_t>::max()) {
+					dist[j] = dist[k] + 1;
+					q.push_back(j);
+				}
+			};
+			if (x > ax0)
+				visit(x - 1, z);
+			if (x < ax1)
+				visit(x + 1, z);
+			if (z > az0)
+				visit(x, z - 1);
+			if (z < az1)
+				visit(x, z + 1);
+		}
+		std::vector<float> rim_heights;
+		for (std::size_t z = az0; z <= az1; ++z)
+			for (std::size_t x = ax0; x <= ax1; ++x) {
+				const auto d = dist[slot(x, z)];
+				if (d > reach && d <= reach + ring && data.grid[z][x] != LC_WATER &&
+						std::isfinite(terrain[z][x]))
+					rim_heights.push_back(terrain[z][x]);
+			}
+		float level = 0.0f;
+		if (!rim_heights.empty()) {
+			auto mid = rim_heights.begin() + rim_heights.size() / 2;
+			std::nth_element(rim_heights.begin(), mid, rim_heights.end());
+			level = *mid;
+		} else {
+			for (const auto i : part)
+				level += terrain[i / width][i % width];
+			level /= static_cast<float>(part.size());
+		}
+		if (!std::isfinite(level))
+			continue;
+		for (std::size_t z = az0; z <= az1; ++z)
+			for (std::size_t x = ax0; x <= ax1; ++x) {
+				const auto d = dist[slot(x, z)];
+				if (d > reach || (!own[z * width + x] && data.grid[z][x] == LC_WATER))
+					continue;
+				auto &h = terrain[z][x];
+				if (!std::isfinite(h) || std::abs(h - level) > cliff)
+					continue;
+				const float blend =
+						d <= rim ? 1.0f
+								 : (reach > rim ? float(reach - d) / float(reach - rim)
+												: 0.0f);
+				const auto edge = std::min({x, z, width - 1 - x, height - 1 - z});
+				const float edge_weight = std::min(
+						1.0f, float(edge) / float(std::max<std::size_t>(1, reach)));
+				h += blend * edge_weight * (level - h);
+			}
+	}
+	std::vector<std::size_t> stray;
+	for (std::size_t i = 0; i < count; ++i)
+		if (bit(basin, i) && !bit(inside, i))
+			stray.push_back(i);
+	if (!stray.empty()) {
+		std::vector<std::uint64_t> stray_bits((count + 63) / 64);
+		for (const auto i : stray)
+			set_bit(stray_bits, i);
+		assign_nearest_land(data, stray, stray_bits);
+		data.water_distance = compute_water_distance(data.grid, width, height);
+	}
+	data.invalidate_water_blend_grid();
+	std::size_t cells = 0;
+	for (const auto &part : parts)
+		cells += part.size();
+	std::cerr << "Walled basins: leveled " << parts.size()
+			  << " bundled-landmark basin(s) (" << cells << " water cells)\n";
+	return cells;
 }
 }

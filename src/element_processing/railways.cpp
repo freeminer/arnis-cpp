@@ -9,6 +9,8 @@
 #include <array>
 #include <limits>
 #include <map>
+#include <numeric>
+#include <set>
 
 using std::array;
 using std::get;
@@ -33,6 +35,7 @@ using std::vector;
 #include "bridges.h"
 #include "advtrains.h"
 #include "highway_tunnels.h"
+#include "stations.h"
 #include "tunnel_grade.h"
 #include "rail_track.h"
 #undef stoi
@@ -318,6 +321,144 @@ bool is_at_grade_track(const ProcessedWay &way)
 	return way.nodes.size() >= 2 && rail_track_types().contains(railway) &&
 		   way.tags.get("area") != "yes" && !is_rail_bridge(way) &&
 		   !wants_rail_tunnel(way);
+}
+
+std::optional<TrackLevel> level_in(const ProcessedWay &way, const RailJoins &joins)
+{
+	return joins.has_laid_levels() ? joins.laid_level(way.id) : track_level(way);
+}
+
+std::unordered_map<std::uint64_t, TrackLevel> laid_levels(
+		const std::vector<ProcessedElement> &elements, const WorldEditor &editor,
+		const cartesian::XZBBox &area, double scale)
+{
+	std::unordered_map<std::uint64_t, TrackLevel> laid;
+	std::vector<const ProcessedWay *> tunnels;
+	std::unordered_set<std::uint64_t> open_nodes;
+	for (const auto &element : elements) {
+		if (!element.is_way())
+			continue;
+		const auto &way = element.as_way();
+		const auto level = track_level(way);
+		if (!level)
+			continue;
+		if (*level == TrackLevel::Tunnel) {
+			tunnels.push_back(&way);
+		} else {
+			laid.emplace(way.id, TrackLevel::Surface);
+			for (const auto &node : way.nodes)
+				open_nodes.insert(node.id);
+		}
+	}
+	const auto connected_runs = [](const std::vector<const ProcessedWay *> &ways) {
+		std::vector<std::size_t> parent(ways.size());
+		std::iota(parent.begin(), parent.end(), 0);
+		const auto find = [&](std::size_t i, auto &&self) -> std::size_t {
+			if (parent[i] != i)
+				parent[i] = self(parent[i], self);
+			return parent[i];
+		};
+		std::unordered_map<std::uint64_t, std::size_t> first;
+		for (std::size_t i = 0; i < ways.size(); ++i)
+			for (const auto &node : ways[i]->nodes) {
+				const auto [it, inserted] = first.emplace(node.id, i);
+				if (inserted)
+					continue;
+				auto a = find(i, find), b = find(it->second, find);
+				if (a != b)
+					parent[std::max(a, b)] = std::min(a, b);
+			}
+		std::unordered_map<std::size_t, std::vector<std::size_t>> grouped;
+		for (std::size_t i = 0; i < ways.size(); ++i)
+			grouped[find(i, find)].push_back(i);
+		std::vector<std::vector<std::size_t>> runs;
+		for (auto &[root, run] : grouped) {
+			(void)root;
+			runs.push_back(std::move(run));
+		}
+		std::sort(runs.begin(), runs.end());
+		return runs;
+	};
+	const auto bore_fits = [&](const ProcessedWay &way) {
+		const int roof = world_editor::min_y() + 1 + INTERIOR_HEIGHT + 1;
+		const auto cells = track_cells(way);
+		return std::any_of(cells.cells.begin(), cells.cells.end(), [&](const auto &cell) {
+			for (int dx = -WALL_RADIUS; dx <= WALL_RADIUS; ++dx)
+				for (int dz = -WALL_RADIUS; dz <= WALL_RADIUS; ++dz) {
+					const int x = cell.first + dx, z = cell.second + dz;
+					const int terrain = editor.terrain_level(x, z).value_or(
+							editor.get_ground_level(x, z));
+					if (terrain <= roof)
+						return false;
+				}
+			return true;
+		});
+	};
+	const auto mapped_under_ground = [](const ProcessedWay &way) {
+		const bool open =
+				(way.tags.contains("cutting") && way.tags.get("cutting") != "no") ||
+				(way.tags.contains("embankment") && way.tags.get("embankment") != "no");
+		const auto depth = stations::depth_key(way.tags);
+		return !open && (way.tags.get("tunnel") == "yes" ||
+								way.tags.get("location") == "underground" ||
+								(depth && *depth < 0));
+	};
+
+	std::vector<const ProcessedWay *> cramped;
+	for (const auto &run : connected_runs(tunnels)) {
+		if (std::any_of(run.begin(), run.end(),
+					[&](std::size_t i) { return bore_fits(*tunnels[i]); })) {
+			for (const auto i : run)
+				laid.emplace(tunnels[i]->id, TrackLevel::Tunnel);
+			continue;
+		}
+		for (const auto i : run) {
+			const auto *way = tunnels[i];
+			if (mapped_under_ground(*way)) {
+				cramped.push_back(way);
+			} else {
+				laid.emplace(way->id, TrackLevel::Surface);
+				for (const auto &node : way->nodes)
+					open_nodes.insert(node.id);
+			}
+		}
+	}
+	constexpr double UNDERPASS_MAX_M = 256.0;
+	for (const auto &run : connected_runs(cramped)) {
+		std::unordered_map<std::uint64_t, std::size_t> uses;
+		std::vector<std::uint64_t> ends;
+		std::set<std::pair<int, int>> cells;
+		bool nodes_valid = true;
+		for (const auto i : run) {
+			const auto *way = cramped[i];
+			if (way->nodes.empty()) {
+				nodes_valid = false;
+				continue;
+			}
+			for (const auto &node : way->nodes)
+				++uses[node.id];
+			ends.push_back(way->nodes.front().id);
+			ends.push_back(way->nodes.back().id);
+			for (const auto &cell : track_cells(*way).cells)
+				cells.insert(cell);
+		}
+		ends.erase(std::remove_if(ends.begin(), ends.end(),
+						   [&](std::uint64_t id) { return uses[id] != 1; }),
+				ends.end());
+		const bool endpoints_open = std::all_of(ends.begin(), ends.end(),
+				[&](std::uint64_t id) { return open_nodes.contains(id); });
+		const bool inside_area =
+				std::all_of(cells.begin(), cells.end(), [&](const auto &cell) {
+					return area.contains(cartesian::XZPoint{cell.first, cell.second});
+				});
+		const bool underpass = nodes_valid && ends.size() >= 2 && endpoints_open &&
+							   double(cells.size()) <= UNDERPASS_MAX_M * scale &&
+							   inside_area;
+		if (underpass)
+			for (const auto i : run)
+				laid.emplace(cramped[i]->id, TrackLevel::Surface);
+	}
+	return laid;
 }
 
 bool renders_as_rail_bridge(const ProcessedWay &way)
@@ -846,13 +987,13 @@ optional<Block> advtrains_slope_rail(
 }
 
 void add_tunnel_footprint(const std::vector<ProcessedElement> &elements,
-		const XZBBox &xzbbox, CoordinateBitmap &footprint)
+		const RailJoins &joins, const XZBBox &xzbbox, CoordinateBitmap &footprint)
 {
 	bool has_tunnel = false;
 	for (const auto &element : elements)
 		if (element.is_way()) {
 			const auto &way = element.as_way();
-			if (renders_as_rail_tunnel(way)) {
+			if (level_in(way, joins) == TrackLevel::Tunnel) {
 				has_tunnel = true;
 				break;
 			}
@@ -865,7 +1006,7 @@ void add_tunnel_footprint(const std::vector<ProcessedElement> &elements,
 		if (!element.is_way())
 			continue;
 		const auto &way = element.as_way();
-		if (!renders_as_rail_tunnel(way))
+		if (level_in(way, joins) != TrackLevel::Tunnel)
 			continue;
 		for (const auto &[x, z] : build_connected_centerline(way))
 			for (int dx = -WALL_RADIUS; dx <= WALL_RADIUS; ++dx)
@@ -1529,7 +1670,7 @@ std::unordered_map<std::uint64_t, TunnelBore> plan_rail_tunnels(
 	};
 	std::vector<Track> tracks;
 	for (const auto &element : elements)
-		if (element.is_way() && track_level(element.as_way()) == TrackLevel::Tunnel) {
+		if (element.is_way() && level_in(element.as_way(), joins) == TrackLevel::Tunnel) {
 			auto raster = track_cells(element.as_way());
 			if (!raster.cells.empty())
 				tracks.push_back({&element.as_way(), std::move(raster)});
@@ -2209,9 +2350,10 @@ void generate_railways(WorldEditor &editor, const ProcessedWay &element,
 	// Match Rust's track_level gate before interpreting bridge/tunnel tags. Without
 	// this, non-track railway features (for example platforms or signals carrying
 	// bridge=yes) could fall through into at-grade or bridge track generation.
-	const auto level = track_level(element);
+	const auto level = level_in(element, rail_joins);
 	if (!level)
 		return;
+	const bool surfaced = track_level(element) == TrackLevel::Tunnel;
 
 	auto it = element.tags.find("railway");
 	if (it == element.tags.end())
@@ -2236,12 +2378,12 @@ void generate_railways(WorldEditor &editor, const ProcessedWay &element,
 	}
 	if (element.nodes.size() < 2)
 		return;
-	if (is_rail_bridge(element)) {
+	if (is_rail_bridge(element) && !surfaced) {
 		generate_rail_bridge(editor, element, bridge_outlines, bridge_structures,
 				bridge_surface, rail_joins);
 	} else {
 		generate_at_grade_rail(editor, element, rail_joins, bridge_structures);
-		if (catenary_wanted(element)) {
+		if (catenary_wanted(element) && !surfaced) {
 			// fm: Follow the selected backend's track, including native rerouting.
 			const auto points = build_connected_centerline(element);
 			// ===

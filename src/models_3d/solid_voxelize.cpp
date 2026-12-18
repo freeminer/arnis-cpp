@@ -54,19 +54,33 @@ bool finite_triangle(const std::array<std::array<float, 3>, 3> &triangle)
 				return false;
 	return true;
 }
+int restore_axis(int value, int offset)
+{
+	const auto sum = static_cast<long long>(value) + offset;
+	return static_cast<int>(
+			std::clamp(sum, static_cast<long long>(std::numeric_limits<int>::min()),
+					static_cast<long long>(std::numeric_limits<int>::max())));
+}
 } // namespace
 
 std::vector<Voxel> voxelize_solid_triangles(
 		const std::vector<std::array<std::array<float, 3>, 3>> &triangles,
 		const WorldTransform &transform, Block block)
 {
+	std::array<int, 3> origin{};
+	const auto local_transform = transform.framed(origin);
 	std::vector<std::array<std::array<float, 3>, 3>> world;
 	world.reserve(triangles.size());
 	for (const auto &triangle : triangles) {
 		auto mapped = triangle;
 		for (auto &point : mapped)
-			point = transform.apply(point);
-		if (finite_triangle(mapped))
+			point = local_transform.apply(point);
+		constexpr float FAR = 8'388'608.0f;
+		if (finite_triangle(mapped) &&
+				std::all_of(mapped.begin(), mapped.end(), [](const auto &p) {
+					return std::all_of(p.begin(), p.end(),
+							[](float v) { return std::abs(v) <= FAR; });
+				}))
 			world.push_back(mapped);
 	}
 
@@ -131,8 +145,12 @@ std::vector<Voxel> voxelize_solid_triangles(
 
 	std::vector<Voxel> result;
 	result.reserve(cells.size());
-	for (const auto &cell : cells)
-		result.push_back({{cell.x, cell.y, cell.z}, block});
+	for (const auto &cell : cells) {
+		result.push_back(
+				{{restore_axis(cell.x, origin[0]), restore_axis(cell.y, origin[1]),
+						 restore_axis(cell.z, origin[2])},
+						block});
+	}
 	return result;
 }
 } // namespace arnis::models_3d

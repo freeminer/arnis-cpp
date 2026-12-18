@@ -8,6 +8,7 @@
 #include <unordered_set>
 #include <vector>
 #include "../../../arnis_adapter.h"
+#include "../building_values.h"
 #include "../floodfill_cache.h"
 #include "../fm_rail_passages.h"
 #include "building_facade.h"
@@ -173,7 +174,8 @@ void generate_building_from_relation(WorldEditor &editor,
 		const PartyTops *party_tops = nullptr,
 		const std::unordered_map<std::uint64_t, std::uint64_t> *relation_part_groups =
 				nullptr,
-		const building_eras::EraIndex *era_index = nullptr);
+		const building_eras::EraIndex *era_index = nullptr,
+		const std::vector<building_values::EntryReliefAsset> *entry_reliefs = nullptr);
 std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *editor,
 		const ProcessedWay &element, const Args &args,
 		const std::optional<int> &relation_levels);
@@ -190,6 +192,7 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 		const railways::RailPassages *rail_passages = nullptr,
 		const NeighbourHeights *neighbour_heights = nullptr,
 		const InsetPlan *inset_plan = nullptr, const PartyTops *party_tops = nullptr,
-		const building_eras::EraIndex *era_index = nullptr);
+		const building_eras::EraIndex *era_index = nullptr,
+		const std::vector<building_values::EntryReliefAsset> *entry_reliefs = nullptr);
 }
 }

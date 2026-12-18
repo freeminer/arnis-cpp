@@ -552,8 +552,7 @@ bool renders_as_highway_tunnel(const ProcessedWay &way)
 		return false;
 	if (way.tags.get("indoor") == "yes" || way.tags.get("area") == "yes")
 		return false;
-	if (const auto it = way.tags.find("level");
-			it != way.tags.end() && strict_parse::i32(it->second).value_or(0) < 0)
+	if (below_street_level(way.tags))
 		return false;
 	const auto type = way.tags.get("highway");
 	return type != "street_lamp" && type != "crossing" && type != "bus_stop" &&

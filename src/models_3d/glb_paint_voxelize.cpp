@@ -25,6 +25,20 @@ struct PositionHash
 	}
 };
 
+int add_offset(int value, int offset)
+{
+	const auto sum = static_cast<long long>(value) + offset;
+	return static_cast<int>(
+			std::clamp(sum, static_cast<long long>(std::numeric_limits<int>::min()),
+					static_cast<long long>(std::numeric_limits<int>::max())));
+}
+Position restore_frame(Position p, const std::array<int, 3> &offset)
+{
+	for (int i = 0; i < 3; ++i)
+		p[i] = add_offset(p[i], offset[i]);
+	return p;
+}
+
 struct Accum
 {
 	std::array<float, 3> rgb{};
@@ -254,10 +268,12 @@ std::vector<std::pair<std::array<int, 3>, VoxelPaint>> voxelize_glb_paint(
 {
 	std::unordered_map<Position, Accum, PositionHash> accum;
 	TriangleVoxelVisitCache visits;
+	std::array<int, 3> origin{};
+	const auto local_transform = transform.framed(origin);
 	for_each_glb_paint_triangle(bytes, [&](const GlbPaintTriangle &triangle) {
 		auto transformed = triangle;
 		for (auto &point : transformed.vertices)
-			point = transform.apply(point);
+			point = local_transform.apply(point);
 		if (!std::all_of(transformed.vertices.begin(), transformed.vertices.end(),
 					[](const Vec3 &p) {
 						return std::all_of(p.begin(), p.end(),
@@ -342,8 +358,69 @@ std::vector<std::pair<std::array<int, 3>, VoxelPaint>> voxelize_glb_paint(
 				paint.rgb[c] = static_cast<std::uint8_t>(std::lround(
 						std::clamp(a.rgb[c] / a.weight, 0.0f, 1.0f) * 255.0f));
 		}
-		output.emplace_back(p, paint);
+		output.emplace_back(restore_frame(p, origin), paint);
 	}
 	return output;
+}
+
+std::pair<std::vector<std::pair<std::array<int, 3>, VoxelMaterialShares>>,
+		std::vector<GlbMaterial>>
+voxelize_glb_materials(
+		const std::vector<std::uint8_t> &bytes, const WorldTransform &transform)
+{
+	// Keep the exact same coverage cutoff/rescue rules as the painted voxelizer;
+	// this second pass only records authored-material votes for retained cells.
+	const auto painted = voxelize_glb_paint(bytes, transform);
+	std::unordered_map<Position, std::unordered_map<std::uint32_t, float>, PositionHash>
+			votes;
+	std::vector<GlbMaterial> materials;
+	TriangleVoxelVisitCache visits;
+	std::array<int, 3> origin{};
+	const auto local_transform = transform.framed(origin);
+	for_each_glb_paint_triangle(bytes, [&](const GlbPaintTriangle &source) {
+		auto triangle = source;
+		for (auto &point : triangle.vertices)
+			point = local_transform.apply(point);
+		if (!std::all_of(triangle.vertices.begin(), triangle.vertices.end(),
+					[](const Vec3 &p) {
+						return std::all_of(p.begin(), p.end(),
+								[](float x) { return std::isfinite(x); });
+					}))
+			return;
+		if (triangle.material_index != UINT32_MAX) {
+			const auto index = static_cast<std::size_t>(triangle.material_index);
+			if (materials.size() <= index)
+				materials.resize(index + 1);
+			materials[index] = {triangle.material_name, triangle.material_srgb_factor};
+		}
+		const auto frame =
+				triangle.has_uv ? Frame::make(triangle.vertices) : std::nullopt;
+		const float density = texel_density(triangle);
+		visits.visit(triangle.vertices, [&](Position cell) {
+			const auto sample = frame ? shade_footprint(triangle, *frame, cell, density)
+									  : shade_sample(triangle,
+												{1.0f / 3, 1.0f / 3, 1.0f / 3}, density);
+			votes[restore_frame(cell, origin)][triangle.material_index] +=
+					sample.coverage;
+		});
+	});
+
+	std::vector<std::pair<Position, VoxelMaterialShares>> output;
+	output.reserve(painted.size());
+	for (const auto &[position, unused] : painted) {
+		(void)unused;
+		VoxelMaterialShares shares;
+		if (const auto it = votes.find(position); it != votes.end()) {
+			shares.reserve(it->second.size());
+			for (const auto &[index, share] : it->second)
+				shares.emplace_back(index, share);
+			std::sort(shares.begin(), shares.end(),
+					[](const auto &a, const auto &b) { return a.first < b.first; });
+		}
+		output.emplace_back(position, std::move(shares));
+	}
+	std::sort(output.begin(), output.end(),
+			[](const auto &a, const auto &b) { return a.first < b.first; });
+	return {std::move(output), std::move(materials)};
 }
 } // namespace arnis::models_3d

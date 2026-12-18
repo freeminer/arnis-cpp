@@ -38,6 +38,7 @@
 #include "building_region.h"
 #include "connected_blocks.h"
 #include "../mapillary/facades.h"
+#include "../landmarks.h"
 #include "building_facade.h"
 #include "rooftops.h"
 #include "surfaces.h"
@@ -55,6 +56,7 @@
 #include "subprocessor/interior/uses.h"
 #include "subprocessor/interior/index.h"
 #include "../structures/structures.h"
+#include "../structures/schem_decoder.h"
 #include "../structures/starship.h"
 #include "../deterministic_rng.h"
 #include "../unicode_text.h"
@@ -192,8 +194,9 @@ Block rust_category_wall_block(
 		BuildingCategory category, ArchEra era, biome::Climate climate, ChaCha8Rng &rng);
 std::optional<Block> rust_regional_wall_block(BuildingCategory category, ArchEra era,
 		biome::Climate climate, building_style::MaterialRegion region, int height,
-		double scale, bool attached, bool historic_fortification, bool civic_religious,
-		std::uint64_t district, ChaCha8Rng &rng);
+		double scale, bool attached, bool house_lot, bool business,
+		bool historic_fortification, bool civic_religious, std::uint64_t district,
+		ChaCha8Rng &rng);
 
 std::optional<double> parse_roof_direction_degrees(const std::string &value)
 {
@@ -4782,6 +4785,61 @@ std::optional<int> mapped_height_roof_rise(const ProcessedWay &element, RoofType
 	return rounded_rise >= 1 ? std::optional<int>(rounded_rise) : std::nullopt;
 }
 
+bool adobe_country(double lat, double lon)
+{
+	// Approximate the New Mexico state outline and follow the Rio Grande above
+	// El Paso, where the west bank remains in New Mexico and the east bank is Texas.
+	static constexpr std::array<std::pair<double, double>, 5> river = {
+			{{31.784, -106.528}, {31.800, -106.555}, {31.850, -106.620},
+					{31.912, -106.625}, {32.000, -106.618}}};
+	const double east = lat < 36.5 ? -103.04 : -103.0;
+	if (lon < -109.05 || lon >= east || lat >= 37.0)
+		return false;
+	if (lat >= 32.0)
+		return true;
+	if (lon < -108.21)
+		return lat >= 31.33;
+	for (std::size_t i = 1; i < river.size(); ++i) {
+		const auto [south_lat, south_lon] = river[i - 1];
+		const auto [north_lat, north_lon] = river[i];
+		if (lat >= south_lat && lat <= north_lat) {
+			const double bank_lon = south_lon + (north_lon - south_lon) *
+														(lat - south_lat) /
+														(north_lat - south_lat);
+			return lat >= 31.784 && lon < bank_lon;
+		}
+	}
+	return false;
+}
+
+bool is_sunbelt_house(std::string_view kind, int height, std::size_t footprint,
+		double scale, building_style::MaterialRegion materials, double latitude,
+		double longitude, bool attached, bool business, bool residential_land,
+		bool other_grounds, bool own_use)
+{
+	const double footprint_m2 = footprint / (scale * scale);
+	const double height_m = height / scale;
+	const bool untyped_home =
+			(residential_land || (materials == building_style::MaterialRegion::Japan &&
+										 !other_grounds)) &&
+			!own_use && !business && footprint_m2 >= 40.0 && footprint_m2 <= 220.0;
+	const bool house = kind == "house" || kind == "detached" || kind == "bungalow" ||
+					   kind == "villa" ||
+					   (kind == "residential" && footprint_m2 <= 220.0) ||
+					   (kind == "yes" && untyped_home);
+	return materials == building_style::MaterialRegion::NorthAmericaSunbelt &&
+		   !adobe_country(latitude, longitude) && !attached && !business && house &&
+		   height_m <= 11.0;
+}
+
+bool detached_house_type(std::string_view kind)
+{
+	return kind == "house" || kind == "detached" || kind == "semidetached_house" ||
+		   kind == "bungalow" || kind == "villa" || kind == "cabin" || kind == "hut" ||
+		   kind == "farm" || kind == "farm_auxiliary" || kind == "barn" ||
+		   kind == "stable" || kind == "cowshed" || kind == "sty" || kind == "sheepfold";
+}
+
 // For mapped-height buildings, resolve the same automatic roof choice before
 // the shell is emitted. The later roof pass consumes this choice rather than
 // rerolling after the wall height has been shortened.
@@ -4789,7 +4847,8 @@ std::optional<RoofType> mapped_height_auto_roof(const ProcessedWay &element,
 		const std::string &building_type, BuildingCategory category, ArchEra era,
 		biome::Climate climate, building_style::MaterialRegion materials,
 		std::size_t footprint, int height, double scale, bool attached, bool enclosed,
-		bool part_has_explicit_top, std::uint64_t seed)
+		bool part_has_explicit_top, std::uint64_t seed, double latitude, double longitude,
+		bool business, bool residential_land, bool other_grounds, bool own_use)
 {
 	if (element.tags.contains("roof:shape") || part_has_explicit_top || enclosed)
 		return std::nullopt;
@@ -4932,7 +4991,8 @@ std::optional<RoofType> mapped_height_auto_roof(const ProcessedWay &element,
 		const bool north_american_flat =
 				dominant_region == building_style::BuildingRegion::NorthAmerica &&
 				(attached || height >= 13.0 * scale ||
-						(!house && footprint > 300.0 * scale_sq));
+						(!detached_house_type(building_type) &&
+								(business || footprint > 300.0 * scale_sq)));
 		if (north_american_flat)
 			return RoofType::Flat;
 		RoofType automatic_roof = RoofType::Flat;
@@ -4963,9 +5023,16 @@ std::optional<RoofType> mapped_height_auto_roof(const ProcessedWay &element,
 							  climate == biome::Climate::IceCap)
 							? .95
 							: .90;
+			const bool sunbelt = is_sunbelt_house(building_type, height, footprint, scale,
+					materials, latitude, longitude, attached, business, residential_land,
+					other_grounds, own_use);
 			if (footprint <= max_footprint_for_gabled &&
-					rng.random_bool(gable_probability)) {
-				automatic_roof = RoofType::Gabled;
+					rng.random_bool(sunbelt ? std::max(.93, gable_probability)
+											: gable_probability)) {
+				automatic_roof = sunbelt && element_rng(seed ^ 0x5B170F00D1E50001ULL)
+														 .random_bool(.5)
+										 ? RoofType::Hipped
+										 : RoofType::Gabled;
 				make_roof = true;
 			}
 		}
@@ -8895,8 +8962,21 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 		const interior_uses::InteriorUseIndex *interior_index,
 		const railways::RailPassages *rail_passages,
 		const NeighbourHeights *neighbour_heights, const InsetPlan *inset_plan,
-		const PartyTops *party_tops, const building_eras::EraIndex *era_index)
+		const PartyTops *party_tops, const building_eras::EraIndex *era_index,
+		const std::vector<building_values::EntryReliefAsset> *entry_reliefs)
 {
+	std::vector<std::pair<int, int>> outline_nodes;
+	outline_nodes.reserve(element.nodes.size());
+	for (const auto &node : element.nodes)
+		outline_nodes.emplace_back(node.x, node.z);
+	const building_values::EntryReliefAsset *entry_relief = nullptr;
+	if (entry_reliefs)
+		for (const auto &candidate : *entry_reliefs)
+			if (building_values::entry_relief_on_ring(
+						candidate.front_nodes, outline_nodes)) {
+				entry_relief = &candidate;
+				break;
+			}
 	const auto packed_group_seed = style_seed.value_or(element.id);
 	const auto outline_year = packed_group_seed != element.id
 									  ? osm_parser::year_from_seed(packed_group_seed)
@@ -9331,8 +9411,8 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 				if (!near_.empty()) {
 					std::sort(near_.begin(), near_.end());
 					const auto n = near_.size();
-					const double median =
-							n % 2 ? near_[n / 2] : (near_[n / 2 - 1] + near_[n / 2]) / 2.0;
+					const double median = n % 2 ? near_[n / 2]
+												: (near_[n / 2 - 1] + near_[n / 2]) / 2.0;
 					const double cycle = std::max(1, floor_cycle);
 					const double own_storeys =
 							std::max(1.0, std::round((own_m - 2.0) / cycle));
@@ -9417,6 +9497,24 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 						return editor->garden_land->residential.contains(
 								p.first, p.second);
 					});
+	const bool on_other_grounds =
+			editor->garden_land &&
+			std::any_of(cached_floor_area.begin(), cached_floor_area.end(),
+					[&](const auto &p) {
+						return editor->garden_land->grounds.contains(p.first, p.second);
+					});
+	const bool own_use =
+			element.tags.contains("shop") || element.tags.contains("amenity") ||
+			element.tags.contains("office") || element.tags.contains("craft") ||
+			element.tags.contains("tourism");
+	static const std::vector<interior_uses::Tenant> no_roof_tenants;
+	const auto &roof_tenants =
+			interior_index ? interior_index->tenants(element.id) : no_roof_tenants;
+	const bool roof_business =
+			std::any_of(roof_tenants.begin(), roof_tenants.end(), [](const auto &tenant) {
+				return tenant.use.is_street_tenant() ||
+					   tenant.use.kind == interior_uses::UseKind::Office;
+			});
 	const bool overture_home =
 			mapped_home_type ||
 			(mapped_type == "yes" && footprint_m2 <= 250.0 && on_residential_land);
@@ -9562,7 +9660,8 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 			mapped_auto_roof = mapped_height_auto_roof(element, roof_building_type,
 					category, era, climate, wall_region, cached_footprint_size,
 					building_height, args.scale, roof_auto_attached, roof_enclosed,
-					part_has_explicit_top, group_seed);
+					part_has_explicit_top, group_seed, wall_lat, wall_lon, roof_business,
+					on_residential_land, on_other_grounds, own_use);
 			if (mapped_auto_roof)
 				if (const auto rise = mapped_height_roof_rise(element, *mapped_auto_roof,
 							condition, building_height, cached_footprint_size,
@@ -9682,9 +9781,19 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 		if (category == BuildingCategory::GlassySkyscraper ||
 				category == BuildingCategory::GlassCornerSkyscraper)
 			return rust_category_wall_block(category, era, climate, rng);
+		double twice_outline_area = 0.0;
+		for (std::size_t i = 1; i < element.nodes.size(); ++i)
+			twice_outline_area +=
+					static_cast<double>(element.nodes[i - 1].x) * element.nodes[i].z -
+					static_cast<double>(element.nodes[i].x) * element.nodes[i - 1].z;
+		const bool wall_house_lot =
+				std::abs(twice_outline_area) / (2.0 * scale_factor * scale_factor) <=
+						300.0 &&
+				!element.tags.contains("shop") && !element.tags.contains("office") &&
+				!element.tags.contains("amenity");
 		if (auto regional = rust_regional_wall_block(category, era, climate, wall_region,
-					style_building_height, scale_factor, wall_attached,
-					historic_fortification,
+					style_building_height, scale_factor, wall_attached, wall_house_lot,
+					roof_business, historic_fortification,
 					category == BuildingCategory::Religious && masonry_civic(wall_region),
 					wall_district, rng))
 			return *regional;
@@ -13210,8 +13319,7 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 										category != BuildingCategory::Hospital &&
 										category != BuildingCategory::Historic &&
 										qualifies_for_auto_roof;
-			const auto [lat, lon] = editor->geo_anchor();
-			const auto materials = building_style::material_region_at(lat, lon);
+			const auto materials = wall_region;
 			const auto dominant_region = building_style::building_region(materials);
 			const double footprint_m2 = static_cast<double>(cached_footprint_size) /
 										(args.scale * args.scale);
@@ -13398,8 +13506,10 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 				const bool north_american_flat =
 						dominant_region == building_style::BuildingRegion::NorthAmerica &&
 						(attached || building_height >= 13.0 * args.scale ||
-								(!house && footprint_size >
-												   300.0 * args.scale * args.scale));
+								(!detached_house_type(btype) &&
+										(roof_business ||
+												footprint_size > 300.0 * args.scale *
+																		 args.scale)));
 				if (north_american_flat) {
 					// Preserve the flat roof choice for attached and mid-rise stock.
 				} else if (btype == "apartments" && big_block) {
@@ -13430,9 +13540,19 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 									  climate == biome::Climate::IceCap)
 									? .95
 									: .90;
+					const bool sunbelt = is_sunbelt_house(btype, building_height,
+							footprint_size, args.scale, materials, wall_lat, wall_lon,
+							attached, roof_business, on_residential_land,
+							on_other_grounds, own_use);
 					if (footprint_size <= max_footprint_for_gabled &&
-							roof_rng.random_bool(gable_probability)) {
-						automatic_roof = RoofType::Gabled;
+							roof_rng.random_bool(
+									sunbelt ? std::max(.93, gable_probability)
+											: gable_probability)) {
+						automatic_roof =
+								sunbelt && element_rng(group_seed ^ 0x5B170F00D1E50001ULL)
+														.random_bool(.5)
+										? RoofType::Hipped
+										: RoofType::Gabled;
 						make_roof = true;
 					}
 				}
@@ -14202,6 +14322,210 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 					start_y_offset + building_height + abs_terrain_offset + 1);
 		greenhouses::plant_rows(*editor, cached_floor_area, along_x,
 				start_y_offset + abs_terrain_offset, element.id);
+	}
+	if (entry_relief && entry_relief->data && entry_relief->plan) {
+		const auto &relief = *entry_relief->data;
+		const auto &plan = *entry_relief->plan;
+		const int base = start_y_offset + abs_terrain_offset + 1;
+		const auto world_cell = [&](int c, int t, int d) {
+			const int depth = plan.out * (t + d);
+			return plan.along_x ? std::pair{c, depth} : std::pair{depth, c};
+		};
+		const auto resolve_state = [&](const std::string &name) {
+			auto block = structures::resolve_schem_block_with_properties(name);
+			if (block.properties && plan.turns)
+				block = BlockWithProperties(
+						block.block, structures::rotate_schem_properties(
+											 *block.properties, plan.turns));
+			return block;
+		};
+		const auto resolve_rotated_state = [&](const std::string &name, unsigned turns) {
+			auto block = structures::resolve_schem_block_with_properties(name);
+			if (block.properties && turns)
+				block = BlockWithProperties(block.block,
+						structures::rotate_schem_properties(*block.properties, turns));
+			return block;
+		};
+		const std::unordered_set<std::pair<int, int>, PairHash> relief_front(
+				plan.plain_cells.begin(), plan.plain_cells.end());
+		std::set<std::tuple<int, int, int>> relief_authored_cells;
+		const auto place_cell = [&](int x, int y, int z, std::uint16_t cell) {
+			if (cell == 0)
+				return;
+			if (sibling_cells.contains({x, z}) ||
+					(building_footprints && building_footprints->contains(x, z) &&
+							!current_footprint.contains({x, z}) &&
+							!relief_front.contains({x, z})))
+				return;
+			relief_authored_cells.emplace(x, y, z);
+			if (cell > relief.palette.size()) {
+				if (std::find(plan.protected_sides.begin(), plan.protected_sides.end(),
+							std::pair{x, z}) == plan.protected_sides.end())
+					editor->clear_block_absolute(x, y, z);
+				return;
+			}
+			auto block = resolve_state(relief.palette[cell - 1]);
+			if (block.block == block_definitions::AIR) {
+				if (std::find(plan.protected_sides.begin(), plan.protected_sides.end(),
+							std::pair{x, z}) == plan.protected_sides.end())
+					editor->clear_block_absolute(x, y, z);
+			} else {
+				editor->set_block_with_properties_absolute(
+						block, x, y, z, std::nullopt, std::nullopt);
+			}
+		};
+		// Rebuild the relief-owned facade ring in its authored wall/band material,
+		// while leaving windows, doors, fixtures and stateful blocks intact.
+		auto wall = resolve_state(relief.wall);
+		auto band = relief.band ? std::optional<BlockWithProperties>(
+										  resolve_state(relief.band->first))
+								: std::nullopt;
+		const int shell_rows = relief.eave + (relief.flat ? 2 : 0);
+		static constexpr std::string_view not_wall[] = {"glass", "stairs", "slab",
+				"_wall", "pane", "door", "fence", "bars", "lantern", "torch", "button",
+				"sign", "banner", "carpet", "leaves", "flower", "pot", "chain", "rod",
+				"detector", "cauldron", "campfire", "candle", "ladder", "vine", "rail",
+				"lamp"};
+		for (const auto &[x, z] : plan.plain_cells)
+			for (int row = 0; row < shell_rows; ++row) {
+				const int y = base + row;
+				const auto block = editor->get_block_absolute(x, y, z);
+				if (!block || *block == block_definitions::AIR)
+					continue;
+				const auto name = editor->block_name(*block).value_or("");
+				const auto state = editor->get_block_with_properties_absolute(x, y, z);
+				if (name == "light" ||
+						std::any_of(std::begin(not_wall), std::end(not_wall),
+								[&](std::string_view word) {
+									return name.find(word) != std::string::npos;
+								}) ||
+						(state && (state->properties || state->nbt_properties)))
+					continue;
+				const auto &paint = band && relief.band->second > 0 &&
+													(row % relief.band->second) ==
+															relief.band->second - 1
+											? *band
+											: wall;
+				if (paint.block != *block)
+					editor->set_block_with_properties_absolute(
+							paint, x, y, z, std::nullopt, std::nullopt);
+			}
+		// Lay authored relief cells after procedural facade/roof passes, matching
+		// Rust's final overlay order. Empty cells do not erase the generator's
+		// wall; explicitly authored air palette states do.
+		for (const auto &shown : plan.shown)
+			for (int d = relief.d_min; d <= relief.d_max; ++d) {
+				const auto [x, z] = world_cell(shown.c, shown.t, d);
+				for (std::size_t row = 0; row < relief.rows; ++row)
+					place_cell(x, base + static_cast<int>(row), z,
+							relief.at(shown.u + relief.margin, row, d));
+			}
+		for (const auto &[c, t, column] : plan.margins)
+			for (int d = std::max(1, relief.d_min); d <= relief.d_max; ++d) {
+				const auto [x, z] = world_cell(c, t, d);
+				for (std::size_t row = 0; row < relief.rows; ++row)
+					place_cell(x, base + static_cast<int>(row), z,
+							relief.at(column, row, d));
+			}
+		for (const auto &closure : plan.closures) {
+			if (sibling_cells.contains({closure.x, closure.z}) ||
+					(building_footprints &&
+							building_footprints->contains(closure.x, closure.z) &&
+							!current_footprint.contains({closure.x, closure.z}) &&
+							!relief_front.contains({closure.x, closure.z})))
+				continue;
+			const auto existing =
+					editor->get_block_absolute(closure.x, base + closure.row, closure.z);
+			if (existing && *existing != block_definitions::AIR)
+				continue;
+			const auto block =
+					closure.wall_fallback
+							? resolve_rotated_state(
+									  relief.wall, (plan.turns + closure.extra_turns) % 4)
+							: (closure.cell > 0 && closure.cell <= relief.palette.size()
+											  ? resolve_rotated_state(
+														relief.palette[closure.cell - 1],
+														(plan.turns +
+																closure.extra_turns) %
+																4)
+											  : BlockWithProperties(
+														block_definitions::AIR));
+			if (block.block != block_definitions::AIR)
+				editor->set_block_with_properties_absolute(block, closure.x,
+						base + closure.row, closure.z, std::nullopt, std::nullopt);
+			relief_authored_cells.emplace(closure.x, base + closure.row, closure.z);
+		}
+		for (std::size_t part_index = 0;
+				part_index < relief.parts.size() && part_index < plan.raised_parts.size();
+				++part_index) {
+			const auto &part = relief.parts[part_index];
+			const auto [c, t] = plan.raised_parts[part_index];
+			const int middle = part.u0 + static_cast<int>(part.size[0] / 2);
+			for (std::size_t u = 0; u < part.size[0]; ++u) {
+				const int column =
+						c + plan.dir * (part.u0 + static_cast<int>(u) - middle);
+				for (std::size_t depth = 0; depth < part.size[2]; ++depth) {
+					const int d =
+							part.d_front - static_cast<int>(part.size[2] - 1 - depth);
+					const auto [x, z] = world_cell(column, t, d);
+					for (std::size_t row = 0; row < part.size[1]; ++row)
+						place_cell(x, base + part.y0 + static_cast<int>(row), z,
+								part.at(u, row, depth));
+				}
+			}
+		}
+		// Reconcile authored panes, fences and walls against the completed relief
+		// layout. Neighbours from this layout take precedence over existing blocks,
+		// matching the Rust joined() pass and preserving explicit open sides.
+		static constexpr int join_dx[] = {0, 0, 1, -1};
+		static constexpr int join_dz[] = {-1, 1, 0, 0};
+		static constexpr std::string_view join_side[] = {
+				"north", "south", "east", "west"};
+		for (const auto &[x, y, z] : relief_authored_cells) {
+			const auto authored = editor->get_block_with_properties_absolute(x, y, z);
+			if (!authored || !connected_blocks::is_connectable(*editor, authored->block))
+				continue;
+			std::array<bool, 4> sides{};
+			for (std::size_t side = 0; side < sides.size(); ++side) {
+				const int nx = x + join_dx[side], nz = z + join_dz[side];
+				if (relief_authored_cells.contains({nx, y, nz})) {
+					const auto neighbour = editor->get_block_absolute(nx, y, nz);
+					sides[side] = neighbour && *neighbour != block_definitions::AIR &&
+								  (connected_blocks::joins(
+										   *editor, authored->block, *neighbour) ||
+										  landmarks::sturdy(*editor, *neighbour));
+				} else if (authored->properties) {
+					const auto it =
+							authored->properties->find(std::string(join_side[side]));
+					sides[side] = it != authored->properties->end() &&
+								  it->second != "false" && it->second != "none";
+				}
+			}
+			auto fresh = connected_blocks::joined(*editor, authored->block, sides);
+			if (authored->properties && fresh.properties) {
+				auto properties = *fresh.properties;
+				for (const auto key : {"north", "south", "east", "west"}) {
+					const auto old = authored->properties->find(key);
+					const auto current = properties.find(key);
+					if (old != authored->properties->end() && old->second == "tall" &&
+							current != properties.end() && current->second == "low")
+						current->second = "tall";
+				}
+				for (const auto key : {"up", "waterlogged"}) {
+					const auto old = authored->properties->find(key);
+					if (old != authored->properties->end() && old->second == "true")
+						if (auto current = properties.find(key);
+								current != properties.end())
+							current->second = "true";
+				}
+				fresh = BlockWithProperties(fresh.block, std::move(properties));
+				fresh.nbt_properties = authored->nbt_properties;
+			}
+			if (fresh.block != authored->block ||
+					fresh.properties != authored->properties)
+				editor->set_block_with_properties_absolute(
+						fresh, x, y, z, std::nullopt, std::nullopt);
+		}
 	}
 	mapillary::facades::collect_displays(*editor, element.id, start_y_offset,
 			abs_terrain_offset, building_height, args.facade_px);
@@ -15597,7 +15921,8 @@ void generate_building_from_relation(WorldEditor &editor,
 				*group_members,
 		const railways::RailPassages *rail_passages, const PartyTops *party_tops,
 		const std::unordered_map<std::uint64_t, std::uint64_t> *relation_part_groups,
-		const building_eras::EraIndex *era_index)
+		const building_eras::EraIndex *era_index,
+		const std::vector<building_values::EntryReliefAsset> *entry_reliefs)
 {
 	if (is_underground_building(relation.tags)) {
 		return;
@@ -15651,7 +15976,7 @@ void generate_building_from_relation(WorldEditor &editor,
 		generate_buildings(&editor, merged_way, args, relation_levels, flood_fill_cache,
 				building_passages, hole_polygons.empty() ? nullptr : &hole_polygons,
 				style_seed, road_mask, building_footprints, group_members, interior_index,
-				rail_passages, nullptr, nullptr, party_tops, era_index);
+				rail_passages, nullptr, nullptr, party_tops, era_index, entry_reliefs);
 	}
 }
 

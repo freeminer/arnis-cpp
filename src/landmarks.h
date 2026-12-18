@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -10,6 +11,8 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include "building_values.h"
 
 namespace arnis
 {
@@ -57,6 +60,12 @@ struct Landmark
 	// Optional overlay authored in the same schematic box; it fills only cells
 	// left empty by the model's own columns.
 	const char *shared_schematic_path = nullptr;
+	// Entry drawings are downloaded into the shared cache and may need a
+	// quarter-turn independent of the world's residual rotation.
+	std::optional<double> drawing_rotation = std::nullopt;
+	std::shared_ptr<const std::string> owned_name;
+	std::shared_ptr<const std::string> owned_qid;
+	std::shared_ptr<const std::string> owned_schematic_path;
 };
 
 // Projection is owned by the map host.  Supplying resolved world anchors
@@ -78,15 +87,18 @@ struct Placement
 {
 	const Landmark *landmark = nullptr;
 	int world_x = 0, world_z = 0;
+	std::shared_ptr<const Landmark> dynamic_owner;
 };
 struct PrescanResult
 {
 	std::vector<Placement> placements;
+	std::vector<building_values::EntryReliefAsset> entry_reliefs;
 	std::vector<std::pair<std::string, std::uint64_t>> suppressed;
 	std::vector<std::pair<int, int>> deferred_regions;
 };
 
 const std::vector<Landmark> &catalogue();
+bool sturdy(const world_editor::WorldEditor &editor, Block block);
 bool has_landmark(const std::string &qid);
 std::unordered_set<std::uint64_t> replaced_doors(
 		const std::vector<ProcessedElement> &elements,
@@ -95,6 +107,9 @@ std::unordered_set<std::uint64_t> replaced_doors(
 // Shared gate for prescan, elevation fitting and placement, matching Rust's
 // landmarks::placed: only enabled landmark props in object-building runs count.
 bool placed(const Args &args);
+// True when this generation run places a bundled landmark that replaces the
+// given OSM element (used by ground reconciliation before landmark stamping).
+bool builds(const Args &args, const std::string &kind, std::uint64_t id);
 // Fill cells enclosed by true mask cells. The mask is row-major: z * span_x + x.
 std::vector<std::uint8_t> fill_enclosed(
 		const std::vector<std::uint8_t> &mask, std::size_t span_x, std::size_t span_z);
@@ -111,5 +126,13 @@ bool place(world_editor::WorldEditor &, const Placement &, double scale,
 		double rotation_degrees = 0.0);
 std::size_t place_all(world_editor::WorldEditor &, const PrescanResult &, double scale,
 		double rotation_degrees = 0.0);
+// Add validated, cached building-entry drawings to the ordinary landmark
+// placement plan so tile deferral and suppression use the same path.
+void add_entry_drawings(PrescanResult &, const std::vector<ProcessedElement> &,
+		world_editor::WorldEditor &, const Args &,
+		const std::filesystem::path &entries_seed);
+void add_entry_relief_assets(PrescanResult &, const std::vector<ProcessedElement> &,
+		world_editor::WorldEditor &, const Args &,
+		const std::filesystem::path &entries_seed);
 
 } // namespace arnis::landmarks

@@ -569,6 +569,8 @@ struct Args
 	FacadeDetail facade_detail{FacadeDetail::Standard};
 	std::uint32_t facade_px{16};
 	std::optional<std::string> building_facades_dir{std::nullopt};
+	// Optional Rust-compatible JSON side file with surveyed building facts.
+	std::optional<std::filesystem::path> building_values;
 
 	// Enable roof generation (optional)
 	bool roof{true};

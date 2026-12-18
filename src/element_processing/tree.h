@@ -136,6 +136,8 @@ Habitat habitat_for_tree_type(TreeType type);
 
 struct Tree
 {
+	static constexpr int EAVE_REACH = 2;
+
 	Block log_block;
 	int log_height;
 	Block leaves_block;
@@ -195,6 +197,10 @@ struct Tree
 	static std::vector<Block> get_functional_blocks();
 	static bool canopy_might_intersect_building(
 			int x, int z, const BuildingFootprintBitmap *building_footprints);
+	static bool is_trim(const WorldEditor &editor, const Block &block);
+	static std::optional<int> eave_top(const WorldEditor &editor,
+			const BuildingFootprintBitmap &footprints, int x, int z, int base_y,
+			int top_y);
 };
 
 }

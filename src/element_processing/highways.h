@@ -54,6 +54,8 @@ bool stamps_bridge_square(const ProcessedWay &way);
 std::optional<int> kept_core(const ProcessedWay &way, const std::string &highway_type,
 		double scale, bool narrow_to_paths, const std::function<bool(int, int)> &on_path);
 std::optional<std::string> surface_highway_type(const ProcessedWay &way);
+bool below_street_level(const crate::tags_t &tags);
+bool area_under_ground(const crate::tags_t &tags);
 bool tunnel_renders_at_surface(
 		const ProcessedWay &way, const world_editor::WorldEditor *editor, double scale);
 CoordinateBitmap collect_road_surface_coords(

@@ -8,6 +8,7 @@
 #include <cmath>
 #include <initializer_list>
 #include <limits>
+#include <string_view>
 
 namespace arnis
 {
@@ -170,6 +171,39 @@ static const std::array<std::pair<Coord, Coord>, 5> MANGROVE_LEAVES_FILL = {{
 }};
 
 constexpr int MAX_CANOPY_RADIUS = 3;
+
+bool Tree::is_trim(const WorldEditor &editor, const Block &block)
+{
+	const auto name = editor.block_name(block);
+	if (!name)
+		return false;
+	const auto separator = name->find(':');
+	const std::string_view short_name =
+			separator == std::string::npos
+					? std::string_view(*name)
+					: std::string_view(*name).substr(separator + 1);
+	return short_name.ends_with("_slab") || short_name.ends_with("_stairs") ||
+		   short_name.ends_with("_trapdoor");
+}
+
+std::optional<int> Tree::eave_top(const WorldEditor &editor,
+		const BuildingFootprintBitmap &footprints, int x, int z, int base_y, int top_y)
+{
+	bool near_footprint = false;
+	for (int dx = -EAVE_REACH; dx <= EAVE_REACH && !near_footprint; ++dx)
+		for (int dz = -EAVE_REACH; dz <= EAVE_REACH; ++dz)
+			if (footprints.contains(x + dx, z + dz)) {
+				near_footprint = true;
+				break;
+			}
+	if (!near_footprint)
+		return std::nullopt;
+	const auto y = editor.highest_block_between(x, z, base_y, top_y);
+	if (!y)
+		return std::nullopt;
+	const auto block = editor.get_block_absolute(x, *y, z);
+	return block && is_trim(editor, *block) ? y : std::nullopt;
+}
 
 Tree Tree::get_tree(TreeType kind)
 {
@@ -765,9 +799,9 @@ bool Tree::canopy_might_intersect_building(
 {
 	if (!building_footprints)
 		return false;
-	for (int check_x = x - MAX_CANOPY_RADIUS; check_x <= x + MAX_CANOPY_RADIUS; ++check_x)
-		for (int check_z = z - MAX_CANOPY_RADIUS; check_z <= z + MAX_CANOPY_RADIUS;
-				++check_z)
+	constexpr int reach = MAX_CANOPY_RADIUS + EAVE_REACH;
+	for (int check_x = x - reach; check_x <= x + reach; ++check_x)
+		for (int check_z = z - reach; check_z <= z + reach; ++check_z)
 			if (building_footprints->contains(check_x, check_z))
 				return true;
 	return false;
@@ -903,14 +937,22 @@ void Tree::create_of_type(WorldEditor &editor, const Coord &pos, TreeType tree_t
 		constexpr int span = MAX_CANOPY_RADIUS * 2 + 1;
 		return (dx + MAX_CANOPY_RADIUS) * span + (dz + MAX_CANOPY_RADIUS);
 	};
-	if (check_canopy_collision && building_footprints)
+	if (check_canopy_collision && building_footprints) {
 		for (int dx = -MAX_CANOPY_RADIUS; dx <= MAX_CANOPY_RADIUS; ++dx)
-			for (int dz = -MAX_CANOPY_RADIUS; dz <= MAX_CANOPY_RADIUS; ++dz)
-				if (building_footprints->contains(pos.x + dx, pos.z + dz))
+			for (int dz = -MAX_CANOPY_RADIUS; dz <= MAX_CANOPY_RADIUS; ++dz) {
+				if (building_footprints->contains(pos.x + dx, pos.z + dz)) {
 					roof_tops[roof_index(dx, dz)] =
 							editor.highest_block_between(pos.x + dx, pos.z + dz, base_y,
 										  base_y + canopy_top)
 									.value_or(base_y + canopy_top);
+				} else {
+					const int cx = pos.x + dx, cz = pos.z + dz;
+					if (const auto y = Tree::eave_top(editor, *building_footprints, cx,
+								cz, base_y, base_y + canopy_top))
+						roof_tops[roof_index(dx, dz)] = *y;
+				}
+			}
+	}
 	auto blocked_by_roof = [&](int x, int y, int z) {
 		if (!check_canopy_collision || !building_footprints)
 			return false;

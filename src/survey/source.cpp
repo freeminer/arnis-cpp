@@ -1,6 +1,7 @@
 #include "source.h"
 
 #include "bavaria.h"
+#include "brandenburg.h"
 #include "canada.h"
 #include "france.h"
 #include "switzerland.h"
@@ -14,8 +15,9 @@ namespace arnis::survey::source
 {
 const std::vector<Source> &sources()
 {
-	static const std::vector<Source> providers{bavaria(), france(), netherlands(),
-			switzerland(), nrw(), estonia(), luxembourg(), usa(), canada(), latvia()};
+	static const std::vector<Source> providers{bavaria(), brandenburg(), france(),
+			netherlands(), switzerland(), nrw(), estonia(), luxembourg(), usa(), canada(),
+			latvia()};
 	return providers;
 }
 

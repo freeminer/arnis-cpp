@@ -772,7 +772,8 @@ WallPool regional_wall_pool(building_style::MaterialRegion region, WallTypology 
 }
 
 std::optional<WallTypology> wall_typology(BuildingCategory category, ArchEra era,
-		int height, double scale, building_style::MaterialRegion region, bool attached)
+		int height, double scale, building_style::MaterialRegion region, bool attached,
+		bool house_lot, bool business)
 {
 	using R = building_style::MaterialRegion;
 	const bool modern = era == ArchEra::PostWarPanel || era == ArchEra::Contemporary;
@@ -780,9 +781,11 @@ std::optional<WallTypology> wall_typology(BuildingCategory category, ArchEra era
 	const bool high_rise = static_cast<double>(height) >= 30.0 * scale;
 	const bool american = region == R::NorthAmerica || region == R::NorthAmericaSunbelt ||
 						  region == R::Canada;
-	const bool small_house = category == BuildingCategory::Default &&
-							 building_style::roof_habit(region).has_value() &&
-							 !attached && static_cast<double>(height) <= 11.0 * scale;
+	const bool house_walls = building_style::roof_habit(region).has_value() || american ||
+							 region == R::Nordic;
+	const bool small_house = category == BuildingCategory::Default && house_walls &&
+							 house_lot && !attached && !business &&
+							 double(height) <= 11.0 * scale;
 	switch (category) {
 	case BuildingCategory::House:
 		return modern && !american ? WallTypology::Modern : WallTypology::House;
@@ -875,8 +878,9 @@ Block pick_district_wall(WallPool pool, BuildingCategory category, biome::Climat
 
 std::optional<Block> rust_regional_wall_block(BuildingCategory category, ArchEra era,
 		biome::Climate climate, building_style::MaterialRegion region, int height,
-		double scale, bool attached, bool historic_fortification, bool civic_religious,
-		std::uint64_t district, ChaCha8Rng &rng)
+		double scale, bool attached, bool house_lot, bool business,
+		bool historic_fortification, bool civic_religious, std::uint64_t district,
+		ChaCha8Rng &rng)
 {
 	std::optional<WallTypology> typology;
 	if (category == BuildingCategory::Historic) {
@@ -885,7 +889,8 @@ std::optional<Block> rust_regional_wall_block(BuildingCategory category, ArchEra
 	} else if (category == BuildingCategory::Religious && civic_religious) {
 		typology = WallTypology::Civic;
 	} else {
-		typology = wall_typology(category, era, height, scale, region, attached);
+		typology = wall_typology(
+				category, era, height, scale, region, attached, house_lot, business);
 	}
 	if (!typology)
 		return std::nullopt;

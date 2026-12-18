@@ -131,6 +131,9 @@ private:
 	double scale_{1.0};
 };
 
+/// Available clear width in the middle of a two-way carriageway, excluding traffic lanes.
+std::optional<double> middle_clearance(const ProcessedWay &way, int half, double scale);
+
 /// Place a parked vehicle with the shared vehicle item-model assets. `max_height`
 /// limits its roof clearance; `seed` controls model, livery, placement and entity id.
 void place_parked_model(world_editor::WorldEditor &editor, int x, int y, int z,

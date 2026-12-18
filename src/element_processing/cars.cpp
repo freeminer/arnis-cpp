@@ -635,6 +635,19 @@ std::map<std::pair<int, int>, std::vector<std::pair<std::size_t, std::size_t>>> 
 
 } // namespace
 
+std::optional<double> middle_clearance(const ProcessedWay &way, int half, double scale)
+{
+	const auto highway = way.tags.get("highway");
+	if (road_markings::oneway_sign(highway, way.tags) != 0)
+		return std::nullopt;
+	half = std::min(half, road_width::road_halves(highway, way.tags, scale).lanes);
+	const auto [forward, backward] = lanes_each_way(way, half, 0);
+	const auto inner = [&](std::size_t count) {
+		return lane_offset(half, count, 0, true);
+	};
+	return std::min(inner(forward), inner(backward)) - CAR_HALF_WIDTH;
+}
+
 bool drivable(const tags_t &tags)
 {
 	return drivable_impl(tags);

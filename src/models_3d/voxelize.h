@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <functional>
+#include <string>
 #include "../../../arnis_block.h"
 namespace arnis::world_editor
 {
@@ -47,6 +48,15 @@ struct GlbPaintTriangle
 	bool has_uv = false;
 	bool has_vertex_color = false;
 	bool uncolored = false;
+	// Original glTF material identity. Unassigned primitives use UINT32_MAX.
+	std::uint32_t material_index = UINT32_MAX;
+	std::optional<std::string> material_name;
+	std::array<std::uint8_t, 3> material_srgb_factor{255, 255, 255};
+};
+struct GlbMaterial
+{
+	std::optional<std::string> name;
+	std::array<std::uint8_t, 3> factor{255, 255, 255};
 };
 struct VoxelPaint
 {
@@ -91,6 +101,9 @@ public:
 			double world_yaw, float anchor_x, float anchor_y, float anchor_z);
 	WorldTransform pitched(double) const;
 	std::array<float, 3> apply(std::array<float, 3>) const;
+	// Shift distant anchors close to zero before f32 voxelization. `offset`
+	// restores absolute block coordinates in returned voxel positions.
+	WorldTransform framed(std::array<int, 3> &offset) const;
 };
 std::vector<Voxel> voxelize_points(const std::vector<std::array<float, 3>> &,
 		const std::vector<std::array<float, 3>> &, const WorldTransform &);
@@ -117,6 +130,12 @@ std::vector<Voxel> voxelize_glb_with_palette(const std::vector<std::uint8_t> &,
 		const std::vector<std::pair<std::array<float, 3>, Block>> &palette);
 std::vector<std::pair<std::array<int, 3>, VoxelPaint>> voxelize_glb_paint(
 		const std::vector<std::uint8_t> &, const WorldTransform &);
+// For catalogue models, retain each surviving voxel's weighted coverage by
+// authored glTF material, alongside the model material table.
+using VoxelMaterialShares = std::vector<std::pair<std::uint32_t, float>>;
+std::pair<std::vector<std::pair<std::array<int, 3>, VoxelMaterialShares>>,
+		std::vector<GlbMaterial>>
+voxelize_glb_materials(const std::vector<std::uint8_t> &, const WorldTransform &);
 void visit_triangle_voxels(const std::array<std::array<float, 3>, 3> &,
 		const std::function<void(std::array<int, 3>)> &);
 class TriangleVoxelVisitCache

@@ -599,17 +599,58 @@ std::optional<std::string> surface_highway_type(const ProcessedWay &way)
 			highway_type == "bus_stop" || way.tags.get("area") == "yes" ||
 			way.tags.get("indoor") == "yes" || way.tags.get("aeroway") == "jet_bridge")
 		return std::nullopt;
-	if (const auto level = crate::strict_parse::i32(way.tags.get("level"));
-			level && *level < 0)
+	if (below_street_level(way.tags))
 		return std::nullopt;
 	return highway_type;
+}
+
+bool below_street_level(const crate::tags_t &tags)
+{
+	const auto levels = tags.get("level");
+	if (levels.empty())
+		return false;
+	std::size_t start = 0;
+	while (start <= levels.size()) {
+		const auto end = levels.find(';', start);
+		const auto part = std::string_view(levels).substr(
+				start, end == std::string::npos ? std::string::npos : end - start);
+		const auto parsed = crate::strict_parse::f64(part);
+		if (part.empty() || !parsed || !std::isfinite(*parsed) || *parsed >= 0.0)
+			return false;
+		if (end == std::string::npos)
+			break;
+		start = end + 1;
+	}
+	return true;
+}
+
+bool area_under_ground(const crate::tags_t &tags)
+{
+	const auto location = tags.get("location");
+	const auto tunnel = tags.get("tunnel");
+	if (location == "underground" || tunnel == "yes")
+		return true;
+	bool deep = false;
+	if (tags.contains("level")) {
+		deep = below_street_level(tags);
+	} else if (const auto layer = crate::strict_parse::f64(tags.get("layer"))) {
+		deep = *layer < 0.0;
+	}
+	if (!deep)
+		return false;
+	for (const auto key : {"indoor", "covered", "tunnel"}) {
+		if (tags.contains(key) && tags.get(key) != "no")
+			return true;
+	}
+	return false;
 }
 
 bool tunnel_renders_at_surface(
 		const ProcessedWay &way, const world_editor::WorldEditor *editor, double scale)
 {
 	return !renders_as_highway_tunnel(way) ||
-		   (editor && !tunnel_bore_fits(*editor, way, scale));
+		   (way.tags.get("location") != "underground" && editor &&
+				   !tunnel_bore_fits(*editor, way, scale));
 }
 
 bool is_pedestrian_way_tags(const crate::tags_t &tags)
@@ -1629,12 +1670,8 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 			element.tags().at("indoor") == "yes")
 		layer_value = 0;
 
-	auto it_level = element.tags().find("level");
-	if (it_level != element.tags().end()) {
-		if (const auto level_val = crate::strict_parse::i32(it_level->second);
-				level_val && *level_val < 0)
-			return;
-	}
+	if (crate::highways::below_street_level(element.tags()))
+		return;
 
 	if (highway_type == "footway" || highway_type == "pedestrian") {
 		block_range = 1;
@@ -2778,6 +2815,44 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 							} else {
 								editor.set_block(stripe_block, stripe_x, stripe_y,
 										stripe_z, stripe_hosts, std::nullopt);
+							}
+						}
+					}
+				}
+				if (segment_norm > 0.0f) {
+					if (const auto *islands = markings.islands(way.id)) {
+						for (const auto &row : *islands) {
+							if (row.t != tds)
+								continue;
+							const float ux = dx_segment / segment_norm;
+							const float uz = dz_segment / segment_norm;
+							const int radius = row.half + 1;
+							const int island_y =
+									use_absolute_y ? current_y
+									: flatten_width
+											? flattened_ground_y_at(x, z) + current_y
+											: current_y;
+							for (int ix = -radius; ix <= radius; ++ix) {
+								for (int iz = -radius; iz <= radius; ++iz) {
+									const float along = ix * ux + iz * uz;
+									const float across = ix * perp_x + iz * perp_z;
+									if (std::abs(along) > 0.5f ||
+											std::abs(across) > row.half + 0.5f)
+										continue;
+									const int island_x = x + ix;
+									const int island_z = z + iz;
+									if (use_absolute_y || flatten_width)
+										editor.set_block_absolute(
+												crate::block_definitions::
+														SMOOTH_STONE_SLAB,
+												island_x, island_y + 1, island_z,
+												std::nullopt, std::nullopt);
+									else
+										editor.set_block(crate::block_definitions::
+																 SMOOTH_STONE_SLAB,
+												island_x, island_y + 1, island_z,
+												std::nullopt, std::nullopt);
+								}
 							}
 						}
 					}
@@ -3951,7 +4026,8 @@ crate::CoordinateBitmap collect_square_cells(
 		if (element.is_relation()) {
 			const auto &relation = element.as_relation();
 			if (relation.tags.get("type") != "multipolygon" ||
-					relation.tags.get("highway") != "pedestrian")
+					relation.tags.get("highway") != "pedestrian" ||
+					area_under_ground(relation.tags))
 				continue;
 			std::vector<std::vector<ProcessedNode>> outer, inner;
 			for (const auto &member : relation.members) {
@@ -3976,6 +4052,8 @@ crate::CoordinateBitmap collect_square_cells(
 			continue;
 		const auto &way = element.as_way();
 		if (way.tags.get("highway") != "pedestrian")
+			continue;
+		if (area_under_ground(way.tags))
 			continue;
 		if (way.tags.get("area") == "yes") {
 			fill_ring(way.nodes, cells, false);

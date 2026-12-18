@@ -1,5 +1,6 @@
 #include "data_processing.h"
 #include "building_sources.h"
+#include "building_values.h"
 #include "biome.h"
 // fm: Optional full-source bridge analysis shared by streamed chunks.
 #include "element_processing/fm_bridge_context.h"
@@ -2159,7 +2160,8 @@ void generate_building_from_relation(WorldEditor &editor,
 		const railways::RailPassages *rail_passages,
 		const buildings::PartyTops *party_tops,
 		const std::unordered_map<std::uint64_t, std::uint64_t> *relation_part_groups,
-		const building_eras::EraIndex *era_index);
+		const building_eras::EraIndex *era_index,
+		const std::vector<building_values::EntryReliefAsset> *entry_reliefs);
 std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *editor,
 		ProcessedWay element, const Args &args,
 		const std::optional<int> &relation_levels);
@@ -2175,7 +2177,8 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 		const railways::RailPassages *rail_passages,
 		const buildings::NeighbourHeights *neighbour_heights,
 		const buildings::InsetPlan *inset_plan, const buildings::PartyTops *party_tops,
-		const building_eras::EraIndex *era_index);
+		const building_eras::EraIndex *era_index,
+		const std::vector<building_values::EntryReliefAsset> *entry_reliefs);
 }
 
 namespace highways
@@ -2308,7 +2311,8 @@ CoordinateBitmap collect_rail_bed(
 		const std::vector<ProcessedElement> &elements, const XZBBox &xzbbox, int reach);
 constexpr int BALLAST_REACH = 3;
 void add_tunnel_footprint(const std::vector<ProcessedElement> &elements,
-		const XZBBox &xzbbox, CoordinateBitmap &footprint);
+		const railways::RailJoins &joins, const XZBBox &xzbbox,
+		CoordinateBitmap &footprint);
 std::vector<highways::TunnelLight> carve_rail_tunnel_interior(WorldEditor &editor,
 		const std::vector<std::tuple<int, int, int, bool>> &rail_tunnel_points);
 }
@@ -2460,14 +2464,28 @@ bool generate_world(WorldEditor &editor,
 	const auto &parsed_generation_input = skip_osm		   ? no_osm_elements
 										  : seasonal_input ? *seasonal_input
 														   : input_elements;
+	std::optional<building_values::Run> building_value_run;
+	std::vector<ProcessedElement> building_value_input;
+	const std::vector<ProcessedElement> *base_generation_input = &parsed_generation_input;
+	if (!skip_osm && args.buildings &&
+			(args.building_values || (args.use_3d && !args.skip_objects()))) {
+		if (auto values = building_values::Run::load_for_elements(args.building_values,
+					assets::path("building_entries.json"), parsed_generation_input,
+					args.use_3d && !args.skip_objects())) {
+			building_value_input = parsed_generation_input;
+			values->apply_map(building_value_input, editor, args.scale);
+			building_value_run.emplace(std::move(*values));
+			base_generation_input = &building_value_input;
+		}
+	}
 	std::vector<ProcessedElement> reconciled_input;
-	const std::vector<ProcessedElement> *generation_input = &parsed_generation_input;
+	const std::vector<ProcessedElement> *generation_input = base_generation_input;
 	// Host-parsed OSM is reconciled once in osmium.cpp and arrives with prepared
 	// building metadata. Direct library callers take the equivalent parser stage
 	// here, before any survey/Overture source can raise an outline over its parts.
 	if (!skip_osm && args.buildings) {
-		reconciled_input = parsed_generation_input;
-		if (prepared_buildings) {
+		reconciled_input = *generation_input;
+		if (prepared_buildings && !building_value_run) {
 			apply_part_inheritance(reconciled_input, *prepared_buildings);
 		} else {
 			const auto building_data = prepare_building_data(reconciled_input);
@@ -2475,6 +2493,25 @@ bool generate_world(WorldEditor &editor,
 			lower_outlines_under_parts(reconciled_input, building_data);
 		}
 		generation_input = &reconciled_input;
+	}
+	// Rust removes enclosed ESA-water shadows before any building source is
+	// matched against water. Running the pass here keeps laser/Overture garden
+	// footprints from being rejected by water that OSM maps as streets/buildings.
+	if (!skip_osm && editor.ground && editor.ground->has_land_cover()) {
+		const auto [drop_min_x, drop_min_z] = editor.get_min_coords();
+		const auto [drop_max_x, drop_max_z] = editor.get_max_coords();
+		const ::XZBBox drop_bbox(drop_min_x, drop_min_z, drop_max_x, drop_max_z);
+		const auto dropped = editor.ground->drop_unmapped_water(*generation_input,
+				drop_bbox, args.scale,
+				water_detail::channel_width_cap(args.water_detail, args.scale));
+		if (dropped > 0)
+			std::cout << "  Restored " << dropped
+					  << " unmapped water-shadow cells under OSM land\n";
+		const auto levelled =
+				editor.ground->level_walled_basins(*generation_input, drop_bbox, args);
+		if (levelled > 0)
+			std::cout << "  Leveled " << levelled
+					  << " water cells in bundled-landmark basins\n";
 	}
 	std::vector<ProcessedElement> survey_height_elements;
 	bool survey_heights_applied = false;
@@ -2893,6 +2930,8 @@ bool generate_world(WorldEditor &editor,
 			std::cout << "  Left out " << result.on_paved
 					  << " garden features on roads, tracks, squares or car parks\n";
 	}
+	if (building_value_run)
+		building_value_run->apply_measured(ordered_source_elements, editor);
 	const std::vector<ProcessedElement> &land_cover_elements = ordered_source_elements;
 	std::vector<ProcessedElement> building_filtered_elements = land_cover_elements;
 	mode_filter::retain_for_mode(
@@ -3117,6 +3156,8 @@ bool generate_world(WorldEditor &editor,
 	models_3d::RemoteModelProvider wikidata_provider(
 			cache::provider_cache_root("wikidata"));
 	models_3d::three_dmr::Client three_dmr_provider(cache::provider_cache_root("3dmr"));
+	models_3d::catalogue::Client catalogue_provider(
+			cache::provider_cache_root("model_catalogue"));
 	// Landmarks use their matched OSM feature's projected centre as the world
 	// anchor when the host does not supply a mapgen projection. Prefer the
 	// canonical geographic anchor, as Rust does, so an absent or clipped OSM
@@ -3220,15 +3261,22 @@ bool generate_world(WorldEditor &editor,
 										   args.scale, args.rotation, {},
 										   editor.elevation_blocks_per_meter())
 								 : landmarks::PrescanResult{};
+	// Building-entry drawings use the same landmark placement plan as bundled
+	// models, so replacement suppression and deferred-region holds are visible
+	// to every later generator pass.
+	landmarks::add_entry_drawings(
+			landmark_plan, elements, editor, args, assets::path("building_entries.json"));
+	landmarks::add_entry_relief_assets(
+			landmark_plan, elements, editor, args, assets::path("building_entries.json"));
 	auto provider_suppression = landmark_plan.suppressed;
 	// Match Rust's prescan ordering: 3DMR claims first, then Wikidata claims,
 	// before stadiums decide which remaining OSM geometry they can replace.
 	const auto model_pipeline =
-			args.use_3d
-					? std::optional<models_3d::Models3dPipeline>(
-							  models_3d::Models3dPipeline::prescan(elements, args.scale,
-									  args.rotation, provider_suppression))
-					: std::nullopt;
+			args.use_3d ? std::optional<models_3d::Models3dPipeline>(
+								  models_3d::Models3dPipeline::prescan(elements, args,
+										  generation_geographic_bbox, catalogue_provider,
+										  provider_suppression))
+						: std::nullopt;
 	// Mirror Rust's offline preflight: a missing external 3D model must fail
 	// before the terrain and structures have been partially written.
 	if (args.offline && model_pipeline) {
@@ -4008,7 +4056,13 @@ bool generate_world(WorldEditor &editor,
 				parked_model_looks.begin(), parked_model_looks.end());
 		mapillary::atlas::reserve(vehicle_models::atlas_px(generation_vehicle_looks));
 	}
-	auto rail_joins = railways::RailJoins::build(elements, railways::track_level);
+	auto laid_levels = railways::laid_levels(elements, editor, own_rect, args.scale);
+	auto rail_joins = railways::RailJoins::build(elements, [&](const ProcessedWay &way) {
+		const auto it = laid_levels.find(way.id);
+		return it == laid_levels.end() ? std::nullopt
+									   : std::optional<railways::TrackLevel>(it->second);
+	});
+	rail_joins.set_laid_levels(std::move(laid_levels));
 	// Rust extends the shared rail graph to the One World boundary before station
 	// layout, so halls and tunnel pins see the same clipped endpoints as track
 	// rendering in every adjacent area.
@@ -4043,7 +4097,7 @@ bool generate_world(WorldEditor &editor,
 	// fm: Share the resolved network with tile workers, including standalone callers.
 	editor.native_rail_network = railways::advtrains::prepare_network(elements, editor);
 	// ===
-	railways::add_tunnel_footprint(elements, xzbbox, tunnel_footprint);
+	railways::add_tunnel_footprint(elements, rail_joins, xzbbox, tunnel_footprint);
 	// Centreline bitmap prevents catenary masts from being stamped into a
 	// neighbouring parallel track, matching the Rust railway pass.
 	auto rail_mask = railways::collect_at_grade_rail_mask(elements, xzbbox);
@@ -4262,7 +4316,8 @@ bool generate_world(WorldEditor &editor,
 										element_tiles.size() >= 3;
 	const std::size_t model_unit_count =
 			model_pipeline ? model_pipeline->three_dmr().placements.size() +
-									 model_pipeline->wikidata().placements.size()
+									 model_pipeline->wikidata().placements.size() +
+									 model_pipeline->catalogue_models().placements.size()
 						   : 0;
 	const std::size_t plane_unit_count = plane_candidates.size();
 	const std::size_t stadium_unit_count = stadium_plan.placement_count();
@@ -4764,7 +4819,8 @@ bool generate_world(WorldEditor &editor,
 								interior_use_index ? &*interior_use_index : nullptr,
 								&rail_passages, &building_neighbour_heights,
 								&attached_building_insets, &party_tops,
-								building_era_index ? &*building_era_index : nullptr);
+								building_era_index ? &*building_era_index : nullptr,
+								&landmark_plan.entry_reliefs);
 					}
 					if (editor.signage_enabled())
 						signage::generate_building_signage(editor, way, anchor);
@@ -5010,7 +5066,8 @@ bool generate_world(WorldEditor &editor,
 								&road_mask, &building_footprints, &building_group_members,
 								&rail_passages, &party_tops,
 								&building_data.relation_part_groups,
-								building_era_index ? &*building_era_index : nullptr);
+								building_era_index ? &*building_era_index : nullptr,
+								&landmark_plan.entry_reliefs);
 					}
 					break;
 				case element_processing::RelationArea::Water: {

@@ -1,13 +1,17 @@
 #include "voxelize.h"
 #include <tiny_gltf.h>
+#include <stb_image.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace arnis::models_3d
@@ -16,6 +20,154 @@ namespace
 {
 using Matrix = std::array<std::array<float, 4>, 4>; // glTF column-major.
 constexpr Matrix identity{{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}}};
+constexpr std::size_t MAX_GLTF_DOCUMENT = 1U << 20;
+constexpr std::size_t MAX_GLTF_NODES = 65'536;
+constexpr std::size_t MAX_GLTF_TRIANGLES = 2'000'000;
+constexpr std::size_t MAX_GLTF_TEXTURES = 256;
+constexpr std::uint64_t MAX_GLTF_IMAGE_BYTES = 256ULL << 20;
+
+struct ImageDecodeBudget
+{
+	std::uint64_t decoded = 0;
+};
+
+bool bounded_image_loader(tinygltf::Image *image, const int image_idx, std::string *err,
+		std::string *warn, int req_width, int req_height, const unsigned char *bytes,
+		int size, void *user_data)
+{
+	(void)image_idx;
+	if (!image || !user_data || !bytes || size <= 0)
+		return false;
+	int width = 0, height = 0, components = 0;
+	if (!stbi_info_from_memory(bytes, size, &width, &height, &components) || width <= 0 ||
+			height <= 0)
+		return false;
+	const auto w = static_cast<std::uint64_t>(width);
+	const auto h = static_cast<std::uint64_t>(height);
+	if (w > MAX_GLTF_IMAGE_BYTES / 4 / h)
+		return false;
+	const auto decoded = w * h * 4;
+	auto &budget = *static_cast<ImageDecodeBudget *>(user_data);
+	if (decoded > MAX_GLTF_IMAGE_BYTES - budget.decoded)
+		return false;
+	budget.decoded += decoded;
+	return tinygltf::LoadImageData(
+			image, image_idx, err, warn, req_width, req_height, bytes, size, nullptr);
+}
+
+std::size_t gltf_document_size(const std::vector<std::uint8_t> &bytes)
+{
+	if (bytes.size() >= 16 && std::memcmp(bytes.data(), "glTF", 4) == 0) {
+		return std::size_t(bytes[12]) | (std::size_t(bytes[13]) << 8) |
+			   (std::size_t(bytes[14]) << 16) | (std::size_t(bytes[15]) << 24);
+	}
+	return bytes.size();
+}
+
+std::size_t accessor_components(int type)
+{
+	switch (type) {
+	case TINYGLTF_TYPE_SCALAR:
+		return 1;
+	case TINYGLTF_TYPE_VEC2:
+		return 2;
+	case TINYGLTF_TYPE_VEC3:
+		return 3;
+	case TINYGLTF_TYPE_VEC4:
+		return 4;
+	case TINYGLTF_TYPE_MAT2:
+		return 4;
+	case TINYGLTF_TYPE_MAT3:
+		return 9;
+	case TINYGLTF_TYPE_MAT4:
+		return 16;
+	default:
+		return 0;
+	}
+}
+
+std::size_t accessor_component_bytes(int type)
+{
+	switch (type) {
+	case TINYGLTF_COMPONENT_TYPE_BYTE:
+	case TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE:
+		return 1;
+	case TINYGLTF_COMPONENT_TYPE_SHORT:
+	case TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT:
+		return 2;
+	case TINYGLTF_COMPONENT_TYPE_INT:
+	case TINYGLTF_COMPONENT_TYPE_UNSIGNED_INT:
+	case TINYGLTF_COMPONENT_TYPE_FLOAT:
+		return 4;
+	case TINYGLTF_COMPONENT_TYPE_DOUBLE:
+		return 8;
+	default:
+		return 0;
+	}
+}
+
+void validate_glb_model(const tinygltf::Model &model, std::size_t file_size)
+{
+	if (model.textures.size() > MAX_GLTF_TEXTURES)
+		throw std::runtime_error("glTF has more than 256 textures");
+	for (const auto &accessor : model.accessors) {
+		const auto components = accessor_components(accessor.type);
+		const auto component_bytes = accessor_component_bytes(accessor.componentType);
+		if (components && component_bytes &&
+				(accessor.count > file_size / components / component_bytes))
+			throw std::runtime_error("glTF names more accessor data than the file holds");
+	}
+	std::vector<int> roots;
+	if (model.defaultScene >= 0 && std::size_t(model.defaultScene) < model.scenes.size())
+		roots = model.scenes[model.defaultScene].nodes;
+	else
+		for (const auto &scene : model.scenes)
+			roots.insert(roots.end(), scene.nodes.begin(), scene.nodes.end());
+	if (roots.size() > MAX_GLTF_NODES)
+		throw std::runtime_error("glTF nodes loop or do not end");
+	std::vector<int> stack = roots;
+	std::size_t walked = 0, triangles = 0;
+	while (!stack.empty()) {
+		const auto id = stack.back();
+		stack.pop_back();
+		if (id < 0 || std::size_t(id) >= model.nodes.size())
+			throw std::runtime_error("glTF references an invalid node");
+		const auto &node = model.nodes[id];
+		++walked;
+		if (walked + stack.size() > MAX_GLTF_NODES)
+			throw std::runtime_error("glTF nodes loop or do not end");
+		for (const int child : node.children)
+			stack.push_back(child);
+		if (node.mesh < 0 || std::size_t(node.mesh) >= model.meshes.size())
+			continue;
+		for (const auto &primitive : model.meshes[node.mesh].primitives) {
+			const int index =
+					primitive.indices >= 0
+							? primitive.indices
+							: (primitive.attributes.contains("POSITION")
+											  ? primitive.attributes.at("POSITION")
+											  : -1);
+			if (index < 0 || std::size_t(index) >= model.accessors.size())
+				continue;
+			const auto count = model.accessors[index].count / 3;
+			if (count > MAX_GLTF_TRIANGLES - triangles)
+				throw std::runtime_error("glTF has more than 2000000 triangles");
+			triangles += count;
+		}
+	}
+}
+
+void load_checked_glb(const std::vector<std::uint8_t> &bytes, tinygltf::TinyGLTF &loader,
+		tinygltf::Model &model, std::string &err, std::string &warn)
+{
+	if (gltf_document_size(bytes) > MAX_GLTF_DOCUMENT)
+		throw std::runtime_error("glTF document is too long");
+	ImageDecodeBudget image_budget;
+	loader.SetImageLoader(bounded_image_loader, &image_budget);
+	if (!loader.LoadBinaryFromMemory(&model, &err, &warn, bytes.data(), bytes.size()))
+		throw std::runtime_error("GLB parse: " + err);
+	validate_glb_model(model, bytes.size());
+}
 
 Matrix multiply(const Matrix &a, const Matrix &b)
 {
@@ -506,8 +658,7 @@ std::vector<ColoredTriangle> glb_colored_triangles(const std::vector<std::uint8_
 	tinygltf::TinyGLTF loader;
 	tinygltf::Model model;
 	std::string err, warn;
-	if (!loader.LoadBinaryFromMemory(&model, &err, &warn, bytes.data(), bytes.size()))
-		throw std::runtime_error("GLB parse: " + err);
+	load_checked_glb(bytes, loader, model, err, warn);
 	std::vector<ColoredTriangle> out;
 	auto append_mesh = [&](int mesh_id, const Matrix &world) {
 		if (mesh_id < 0 || std::size_t(mesh_id) >= model.meshes.size())
@@ -609,8 +760,7 @@ void for_each_glb_paint_triangle(const std::vector<std::uint8_t> &bytes,
 	tinygltf::TinyGLTF loader;
 	tinygltf::Model model;
 	std::string err, warn;
-	if (!loader.LoadBinaryFromMemory(&model, &err, &warn, bytes.data(), bytes.size()))
-		throw std::runtime_error("GLB parse: " + err);
+	load_checked_glb(bytes, loader, model, err, warn);
 	const auto append_mesh = [&](int mesh_id, const Matrix &world) {
 		if (mesh_id < 0 || std::size_t(mesh_id) >= model.meshes.size())
 			return;
@@ -644,8 +794,14 @@ void for_each_glb_paint_triangle(const std::vector<std::uint8_t> &bytes,
 					std::size_t(primitive.material) < model.materials.size()) {
 				const auto &mat = model.materials[primitive.material];
 				const auto &pbr = mat.pbrMetallicRoughness;
+				base.material_index = static_cast<std::uint32_t>(primitive.material);
+				if (!mat.name.empty())
+					base.material_name = mat.name;
 				for (int c = 0; c < 4; ++c)
 					base.factor[c] = static_cast<float>(pbr.baseColorFactor[c]);
+				for (int c = 0; c < 3; ++c)
+					base.material_srgb_factor[c] = static_cast<std::uint8_t>(
+							std::lround(std::clamp(base.factor[c], 0.0f, 1.0f) * 255.0f));
 				if (mat.alphaMode == "MASK")
 					base.alpha_cutoff = static_cast<float>(mat.alphaCutoff);
 				else if (mat.alphaMode == "BLEND")
@@ -757,8 +913,7 @@ std::pair<std::array<float, 3>, std::array<float, 3>> glb_vertex_bounds(
 	tinygltf::TinyGLTF loader;
 	tinygltf::Model model;
 	std::string err, warn;
-	if (!loader.LoadBinaryFromMemory(&model, &err, &warn, bytes.data(), bytes.size()))
-		throw std::runtime_error("GLB parse: " + err);
+	load_checked_glb(bytes, loader, model, err, warn);
 	std::array<float, 3> minimum{INFINITY, INFINITY, INFINITY};
 	std::array<float, 3> maximum{-INFINITY, -INFINITY, -INFINITY};
 	bool any = false;

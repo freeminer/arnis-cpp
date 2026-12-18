@@ -536,26 +536,32 @@ bool place_schematic_tree(world_editor::WorldEditor &editor, const Schematic &s,
 	// Match Rust's compact per-column array and skip the whole probe when the
 	// footprint does not intersect this crown. Most trees are outside buildings,
 	// so avoiding a map allocation and height scan there is significant.
-	std::optional<std::vector<int>> roof_tops;
+	using RoofTop = std::pair<int, bool>;
+	std::optional<std::vector<RoofTop>> roof_tops;
 	if (footprints) {
 		bool overlaps = false;
-		for (int rx = 0; rx < fw && !overlaps; ++rx)
-			for (int rz = 0; rz < fl; ++rz)
+		constexpr int reach = Tree::EAVE_REACH;
+		for (int rx = -reach; rx < fw + reach && !overlaps; ++rx)
+			for (int rz = -reach; rz < fl + reach; ++rz)
 				if (footprints->contains(anchor_x + rx - cx, anchor_z + rz - cz)) {
 					overlaps = true;
 					break;
 				}
 		if (overlaps) {
-			roof_tops.emplace(
-					static_cast<std::size_t>(fw) * fl, std::numeric_limits<int>::min());
+			roof_tops.emplace(static_cast<std::size_t>(fw) * fl,
+					RoofTop{std::numeric_limits<int>::min(), false});
 			for (int rx = 0; rx < fw; ++rx)
 				for (int rz = 0; rz < fl; ++rz) {
 					const int wx = anchor_x + rx - cx, wz = anchor_z + rz - cz;
-					if (footprints->contains(wx, wz))
-						(*roof_tops)[static_cast<std::size_t>(rx) * fl + rz] =
-								editor.highest_block_between(
-											  wx, wz, base_y, base_y + s.height)
-										.value_or(base_y + s.height);
+					auto &top = (*roof_tops)[static_cast<std::size_t>(rx) * fl + rz];
+					if (footprints->contains(wx, wz)) {
+						top.first = editor.highest_block_between(
+												  wx, wz, base_y, base_y + s.height)
+											.value_or(base_y + s.height);
+					} else if (const auto y = Tree::eave_top(editor, *footprints, wx, wz,
+									   base_y, base_y + s.height)) {
+						top = {*y, true};
+					}
 				}
 		}
 	}
@@ -572,9 +578,11 @@ bool place_schematic_tree(world_editor::WorldEditor &editor, const Schematic &s,
 		const auto [rx, rz] = rotate_xz(v.x, v.z, s.width, s.length, rot);
 		const int wx = anchor_x + rx - cx, wz = anchor_z + rz - cz;
 		const int wy = base_y + v.y;
-		const int roof = roof_tops ? (*roof_tops)[static_cast<std::size_t>(rx) * fl + rz]
-								   : std::numeric_limits<int>::min();
-		if (roof != std::numeric_limits<int>::min() && wy <= roof)
+		const RoofTop roof =
+				roof_tops ? (*roof_tops)[static_cast<std::size_t>(rx) * fl + rz]
+						  : RoofTop{std::numeric_limits<int>::min(), false};
+		if (roof.first != std::numeric_limits<int>::min() && wy <= roof.first &&
+				!(roof.second && is_log(v.block)))
 			continue;
 		const bool log = is_log(v.block);
 		if (!log && (editor.check_for_block_absolute(wx, wy - 1, wz,
@@ -587,8 +595,10 @@ bool place_schematic_tree(world_editor::WorldEditor &editor, const Schematic &s,
 								   editor.is_lc_water(wx, wz))))
 			continue;
 		const Block block = v.block;
-		placed |=
-				editor.try_set_block_absolute(block, wx, wy, wz, std::nullopt, blacklist);
+		const auto existing = editor.get_block_absolute(wx, wy, wz);
+		if (is_log(block) || !existing || !Tree::is_trim(editor, *existing))
+			placed |= editor.try_set_block_absolute(
+					block, wx, wy, wz, std::nullopt, blacklist);
 		if (log) {
 			ground_decoration::clear_undergrowth_under_trunk(editor, wx, wy, wz);
 			const auto cell = std::pair{wx, wz};

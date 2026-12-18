@@ -122,6 +122,7 @@ struct Source
 using Coverage = Source;
 
 const Source &bavaria();
+const Source &brandenburg();
 const Source &france();
 const Source &netherlands();
 const Source &switzerland();

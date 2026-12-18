@@ -7,6 +7,7 @@
 #include "raceways.h"
 #include "stations.h"
 #include "road_width.h"
+#include "cars.h"
 
 #include <algorithm>
 #include <array>
@@ -155,7 +156,7 @@ int oneway_sign_impl(const std::string &highway, const tags_t &tags)
 
 bool is_signal(const ProcessedNode &node)
 {
-	return node.tags.get("highway") == "traffic_signals";
+	return highways::is_signal(node.tags);
 }
 
 bool renders_on_surface(const tags_t &tags)
@@ -177,8 +178,7 @@ bool is_road_class(const std::string &highway)
 
 bool signalled_crossing(const tags_t &tags)
 {
-	return tags.get("crossing") == "traffic_signals" ||
-		   tags.get("crossing:signals") == "yes";
+	return highways::crossing_signalled(tags);
 }
 
 bool is_crossing_way(const tags_t &tags)
@@ -186,11 +186,21 @@ bool is_crossing_way(const tags_t &tags)
 	return tags.get("highway") == "footway" && tags.get("footway") == "crossing";
 }
 
+bool has_island(const tags_t &tags)
+{
+	if (tags.contains("crossing:island"))
+		return tags.get("crossing:island") == "yes";
+	return tags.get("crossing") == "island";
+}
+
 bool describes_crossing(const ProcessedNode &node)
 {
 	const auto highway = node.tags.get("highway");
 	return highway == "crossing" ||
-		   (highway == "traffic_signals" && node.tags.contains("crossing"));
+		   (highway == "traffic_signals" &&
+				   (node.tags.contains("crossing") ||
+						   node.tags.contains("crossing:signals") ||
+						   node.tags.contains("crossing:markings")));
 }
 
 bool raceway_is_pit_lane(const tags_t &tags)
@@ -1012,6 +1022,11 @@ RoadMarkingIndex RoadMarkingIndex::build(const std::vector<ProcessedElement> &el
 	for (const auto *crossing : crossing_ways)
 		for (const auto &node : crossing->nodes)
 			crossing_nodes_for_roads.insert(node.id);
+	std::unordered_set<std::uint64_t> island_nodes;
+	for (const auto *crossing : crossing_ways)
+		if (has_island(crossing->tags) && crossing->nodes.size() > 2)
+			for (std::size_t i = 1; i + 1 < crossing->nodes.size(); ++i)
+				island_nodes.insert(crossing->nodes[i].id);
 	for (const auto &road : roads)
 		for (const auto &node : road.way->nodes)
 			if (crossing_nodes_for_roads.contains(node.id))
@@ -1225,8 +1240,7 @@ RoadMarkingIndex RoadMarkingIndex::build(const std::vector<ProcessedElement> &el
 	for (const auto &[node_id, node_ptr] : road_nodes) {
 		const auto &node = *node_ptr;
 		const auto highway = node.tags.get("highway");
-		if (highway != "crossing" &&
-				!(highway == "traffic_signals" && node.tags.contains("crossing")))
+		if (highway != "crossing" && !describes_crossing(node))
 			continue;
 		const auto paint =
 				crossing_paint(node.tags, std::nullopt, result.signal_crossing_lines);
@@ -1306,6 +1320,56 @@ RoadMarkingIndex RoadMarkingIndex::build(const std::vector<ProcessedElement> &el
 		}
 		if (signalled_crossing(node.tags))
 			signal_crossings.emplace_back(ri, ni, node_id);
+	}
+
+	// Build the raised noses of refuge islands either side of the crossing cut-through.
+	constexpr std::size_t island_junction_gap = 3;
+	const auto junction = [&](std::uint64_t id) {
+		const auto refs = node_uses.find(id);
+		return refs != node_uses.end() && road_arms_at(roads, refs->second).size() > 2;
+	};
+	const std::size_t island_nose =
+			static_cast<std::size_t>(std::max(2.0, std::round(2.5 * scale)));
+	std::unordered_set<std::uint64_t> islands_done;
+	for (std::size_t ri = 0; ri < roads.size(); ++ri) {
+		const auto &road = roads[ri];
+		for (std::size_t ni = 0; ni < road.way->nodes.size(); ++ni) {
+			const auto &node = road.way->nodes[ni];
+			const bool tagged = island_nodes.contains(node.id) ||
+								(describes_crossing(node) && has_island(node.tags));
+			if (!tagged || islands_done.contains(node.id) || junction(node.id))
+				continue;
+			const auto clearance =
+					highways::cars::middle_clearance(*road.way, road.half_width, scale);
+			if (!clearance)
+				continue;
+			const int half = *clearance >= 1.5 ? 1 : *clearance >= 0.5 ? 0 : -1;
+			if (half < 0)
+				continue;
+			islands_done.insert(node.id);
+			const std::size_t cut =
+					crossing_reach.contains(node.id)
+							? std::max<std::size_t>(1, crossing_reach.at(node.id) - 1)
+							: static_cast<std::size_t>(std::max(1.0, std::round(scale)));
+			for (const int dir : {1, -1}) {
+				const auto cells = arm_cells(roads, node_uses, ri, ni, dir,
+						cut + island_nose + island_junction_gap + 1);
+				if (cells.size() < 2)
+					continue;
+				std::size_t last = cells.size() - 1;
+				for (std::size_t i = 1; i < cells.size(); ++i) {
+					const auto *at = node_at(roads, cells[i]);
+					if (at && junction(at->id)) {
+						last = i > island_junction_gap ? i - island_junction_gap : 0;
+						break;
+					}
+				}
+				last = std::min(last, cut + island_nose);
+				for (std::size_t i = cut + 1; i <= last; ++i)
+					result.islands_[roads[cells[i].road].way->id].push_back(
+							{cells[i].t, half});
+			}
+		}
 	}
 
 	// Resolve controls and priority at shared street nodes. This mirrors the Rust
@@ -1742,6 +1806,17 @@ RoadMarkingIndex RoadMarkingIndex::build(const std::vector<ProcessedElement> &el
 								  }),
 				marks.marks.end());
 	}
+	for (auto &[id, rows] : result.islands_) {
+		(void)id;
+		std::sort(rows.begin(), rows.end(), [](const auto &a, const auto &b) {
+			return std::tie(a.t, a.half) < std::tie(b.t, b.half);
+		});
+		rows.erase(std::unique(rows.begin(), rows.end(),
+						   [](const auto &a, const auto &b) {
+							   return a.t == b.t && a.half == b.half;
+						   }),
+				rows.end());
+	}
 	// Like Rust's RoadMarkingIndex, resolve transverse stop marks to the exact
 	// painted cell and local direction only after the marks have been deduplicated.
 	for (const auto &road : roads) {
@@ -1777,6 +1852,12 @@ const std::vector<StopLine> *RoadMarkingIndex::stop_lines(std::uint64_t id) cons
 {
 	const auto it = stop_lines_.find(id);
 	return it == stop_lines_.end() ? nullptr : &it->second;
+}
+
+const std::vector<IslandRow> *RoadMarkingIndex::islands(std::uint64_t id) const
+{
+	const auto it = islands_.find(id);
+	return it == islands_.end() ? nullptr : &it->second;
 }
 
 const std::vector<CarriagewayClip> *RoadMarkingIndex::crossing_clips(

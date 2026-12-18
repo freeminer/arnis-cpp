@@ -12,6 +12,13 @@
 #include <utility>
 #include <vector>
 
+struct XZBBox;
+
+namespace arnis
+{
+class CoordinateBitmap;
+}
+
 namespace arnis::railways
 {
 
@@ -79,6 +86,18 @@ public:
 	using LevelFn = std::function<std::optional<TrackLevel>(const ProcessedWay &)>;
 	static RailJoins build(
 			const std::vector<ProcessedElement> &elements, const LevelFn &level);
+	void set_laid_levels(std::unordered_map<std::uint64_t, TrackLevel> levels)
+	{
+		laid_levels_ = std::move(levels);
+		laid_levels_ready_ = true;
+	}
+	bool has_laid_levels() const { return laid_levels_ready_; }
+	std::optional<TrackLevel> laid_level(std::uint64_t way) const
+	{
+		const auto it = laid_levels_.find(way);
+		return it == laid_levels_.end() ? std::nullopt
+										: std::optional<TrackLevel>(it->second);
+	}
 	std::array<TrackEnd, 2> ends(std::uint64_t way) const;
 	void set_tunnels(std::unordered_map<std::uint64_t, TunnelBore> tunnels)
 	{
@@ -96,11 +115,20 @@ public:
 
 private:
 	std::unordered_map<std::uint64_t, std::array<TrackEnd, 2>> ends_;
+	std::unordered_map<std::uint64_t, TrackLevel> laid_levels_;
+	bool laid_levels_ready_ = false;
 	std::unordered_map<std::uint64_t, TunnelBore> tunnels_;
 	// The One World area whose independently generated neighbors must share
 	// track levels across its boundary.
 	std::optional<cartesian::XZBBox> area_;
 };
+
+std::optional<TrackLevel> level_in(const ProcessedWay &way, const RailJoins &joins);
+std::unordered_map<std::uint64_t, TrackLevel> laid_levels(
+		const std::vector<ProcessedElement> &elements, const WorldEditor &editor,
+		const cartesian::XZBBox &area, double scale);
+void add_tunnel_footprint(const std::vector<ProcessedElement> &elements,
+		const RailJoins &joins, const ::XZBBox &xzbbox, CoordinateBitmap &footprint);
 
 std::unordered_map<std::uint64_t, TunnelBore> plan_rail_tunnels(
 		const std::vector<ProcessedElement> &elements, const WorldEditor &editor,

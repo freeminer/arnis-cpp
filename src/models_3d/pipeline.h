@@ -2,6 +2,7 @@
 #include "provider.h"
 #include "../elevation/cache.h"
 #include "placement_executor.h"
+#include "catalogue/placement.h"
 #include "three_dmr/prescan.h"
 #include "wikidata/prescan.h"
 #include <cstdint>
@@ -13,6 +14,11 @@
 namespace arnis
 {
 class ProcessedElement;
+struct Args;
+namespace geographic
+{
+class LLBBox;
+}
 }
 namespace arnis::world_editor
 {
@@ -29,7 +35,7 @@ struct ModelDiscovery
 {
 	std::vector<std::pair<std::string, std::uint64_t>> suppressed;
 	std::vector<std::pair<int, int>> deferred_regions;
-	std::size_t three_dmr_count = 0, wikidata_count = 0;
+	std::size_t three_dmr_count = 0, wikidata_count = 0, catalogue_count = 0;
 };
 // Library equivalent of Rust's Models3dPipeline.  It deliberately separates
 // discovery from model fetching/voxelization so a mapgen host can keep only
@@ -38,6 +44,7 @@ class Models3dPipeline
 {
 	three_dmr::PrescanResult three_dmr_;
 	wikidata::PrescanResult wikidata_;
+	catalogue::PrescanResult catalogue_;
 	// Claims visible before Wikidata is considered (caller + 3DMR).  Retention
 	// uses this to avoid leaving stale Wikidata claims in `suppressed_`.
 	std::vector<std::pair<std::string, std::uint64_t>> pre_wikidata_suppressed_;
@@ -46,6 +53,10 @@ class Models3dPipeline
 public:
 	static Models3dPipeline prescan(const std::vector<ProcessedElement> &, double scale,
 			double world_rotation = 0.0,
+			const std::vector<std::pair<std::string, std::uint64_t>> &already_suppressed =
+					{});
+	static Models3dPipeline prescan(const std::vector<ProcessedElement> &, const Args &,
+			const geographic::LLBBox &, catalogue::Client &,
 			const std::vector<std::pair<std::string, std::uint64_t>> &already_suppressed =
 					{});
 	// Fetch-aware discovery matches Rust's provider ordering: a Wikidata model
@@ -58,6 +69,7 @@ public:
 					{});
 	const three_dmr::PrescanResult &three_dmr() const { return three_dmr_; }
 	const wikidata::PrescanResult &wikidata() const { return wikidata_; }
+	const catalogue::PrescanResult &catalogue_models() const { return catalogue_; }
 	const std::vector<std::pair<std::string, std::uint64_t>> &suppressed() const
 	{
 		return suppressed_;
