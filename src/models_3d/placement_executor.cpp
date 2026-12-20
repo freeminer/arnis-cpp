@@ -113,9 +113,29 @@ void clear_trees_under_model(
 std::vector<Voxel> voxelize_asset(
 		const ModelAsset &asset, const WorldTransform &transform)
 {
+	// Rust sizes the budget from the model's final placed span. Transforming the
+	// eight source-bounds corners is conservative for rotations and avoids
+	// giving a tiny source model an artificially large work allowance.
+	std::array<float, 3> low{}, high{};
+	low.fill(std::numeric_limits<float>::infinity());
+	high.fill(-std::numeric_limits<float>::infinity());
+	std::array<int, 3> frame_offset{};
+	const auto framed_transform = transform.framed(frame_offset);
+	for (int mask = 0; mask < 8; ++mask) {
+		const std::array<float, 3> corner{(mask & 1) ? asset.max[0] : asset.min[0],
+				(mask & 2) ? asset.max[1] : asset.min[1],
+				(mask & 4) ? asset.max[2] : asset.min[2]};
+		const auto p = framed_transform.apply(corner);
+		for (int axis = 0; axis < 3; ++axis) {
+			low[axis] = std::min(low[axis], p[axis]);
+			high[axis] = std::max(high[axis], p[axis]);
+		}
+	}
+	const float span = std::max({high[0] - low[0], high[1] - low[1], high[2] - low[2]});
+	const Work work = Work::for_span(span, 1.0f);
 	return asset.format == ModelFormat::GLB
-				   ? voxelize_glb(asset.bytes, transform)
-				   : voxelize_stl(parse_binary_stl(asset.bytes), transform);
+				   ? voxelize_glb(asset.bytes, transform, &work)
+				   : voxelize_stl(parse_binary_stl(asset.bytes), transform, &work);
 }
 
 // Rust's Wikidata STL path treats STL as an interchange format rather than
@@ -228,7 +248,16 @@ std::vector<Voxel> voxelize_fitted_stl(const ModelAsset &asset,
 		}
 		fitted.push_back(out);
 	}
-	return voxelize_solid_triangles(fitted, transform, block_definitions::STONE_BRICKS);
+	const float max_span = std::max({(bounds->second[fit->axes[0].first] -
+											 bounds->first[fit->axes[0].first]) *
+											 fit->scale[0],
+			(bounds->second[fit->axes[1].first] - bounds->first[fit->axes[1].first]) *
+					fit->scale[1],
+			(bounds->second[fit->axes[2].first] - bounds->first[fit->axes[2].first]) *
+					fit->scale[2]});
+	const Work work = Work::for_span(max_span, static_cast<float>(blocks_per_meter));
+	return voxelize_solid_triangles(
+			fitted, transform, block_definitions::STONE_BRICKS, &work);
 }
 
 Block named_palette_block(const std::string &name)
@@ -796,9 +825,17 @@ ModelPlacementStats place_three_dmr_prescan(three_dmr::Client &provider,
 					float(ground), float(placement.anchor_z));
 			if (correction && !correction->palette.empty() &&
 					asset->second.format == ModelFormat::GLB) {
+				const float span =
+						std::max({(asset->second.max[0] - asset->second.min[0]) *
+										  float(blocks_per_meter),
+								(asset->second.max[1] - asset->second.min[1]) *
+										float(blocks_per_meter),
+								(asset->second.max[2] - asset->second.min[2]) *
+										float(blocks_per_meter)});
+				const Work work = Work::for_span(span, float(blocks_per_meter));
 				place_grounded_voxels(editor,
-						voxelize_glb_with_palette(
-								asset->second.bytes, transform, correction->palette),
+						voxelize_glb_with_palette(asset->second.bytes, transform,
+								correction->palette, &work),
 						ground, 0, stats);
 			} else {
 				place_grounded(editor, asset->second, transform, ground, 0, stats);

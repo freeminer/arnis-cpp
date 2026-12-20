@@ -279,14 +279,17 @@ std::vector<Voxel> voxelize_triangles(
 		const std::vector<std::array<std::array<float, 3>, 3>> &triangles,
 		const WorldTransform &transform)
 {
+	Work work;
 	std::unordered_map<VoxelKey, std::size_t, VoxelKeyHash> seen;
 	std::vector<Voxel> output;
 	const Block block = block_for_model_color({0.7f, 0.7f, 0.7f});
 	for (const auto &triangle : triangles) {
+		work.spend(64);
 		const auto world = transformed_triangle(triangle, transform);
 		if (!finite(world[0]) || !finite(world[1]) || !finite(world[2]))
 			continue;
 		rasterize_triangle(world, [&](const VoxelKey &key) {
+			work.spend(256);
 			if (seen.emplace(key, output.size()).second)
 				output.push_back({{key.x, key.y, key.z}, block});
 		});
@@ -296,15 +299,19 @@ std::vector<Voxel> voxelize_triangles(
 
 std::vector<Voxel> voxelize_uniform_triangles(
 		const std::vector<std::array<std::array<float, 3>, 3>> &triangles,
-		const WorldTransform &transform, Block block)
+		const WorldTransform &transform, Block block, const Work *budget)
 {
+	Work default_work;
+	const Work &work = budget ? *budget : default_work;
 	std::unordered_map<VoxelKey, std::size_t, VoxelKeyHash> seen;
 	std::vector<Voxel> output;
 	for (const auto &triangle : triangles) {
+		work.spend(64);
 		const auto world = transformed_triangle(triangle, transform);
 		if (!finite(world[0]) || !finite(world[1]) || !finite(world[2]))
 			continue;
 		rasterize_triangle(world, [&](const VoxelKey &key) {
+			work.spend(256);
 			if (seen.emplace(key, output.size()).second)
 				output.push_back({{key.x, key.y, key.z}, block});
 		});
@@ -323,9 +330,11 @@ std::vector<Voxel> voxelize_colored_triangles(
 		const std::vector<ColoredTriangle> &triangles, const WorldTransform &transform,
 		const std::vector<std::pair<std::array<float, 3>, Block>> &palette)
 {
+	Work work;
 	std::unordered_map<VoxelKey, std::size_t, VoxelKeyHash> seen;
 	std::vector<Voxel> output;
 	for (const auto &triangle : triangles) {
+		work.spend(64);
 		const auto world = transformed_triangle(triangle.vertices, transform);
 		if (!finite(world[0]) || !finite(world[1]) || !finite(world[2]))
 			continue;
@@ -361,6 +370,7 @@ std::vector<Voxel> voxelize_colored_triangles(
 			}
 		}
 		rasterize_triangle(world, [&](const VoxelKey &key) {
+			work.spend(256);
 			if (seen.emplace(key, output.size()).second)
 				output.push_back({{key.x, key.y, key.z}, block});
 		});

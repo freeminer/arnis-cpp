@@ -21,6 +21,11 @@ namespace building_eras
 class EraIndex;
 }
 
+namespace bridges
+{
+class BridgeSurfaceMap;
+}
+
 namespace interior_uses
 {
 class InteriorUseIndex;
@@ -193,6 +198,7 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 		const NeighbourHeights *neighbour_heights = nullptr,
 		const InsetPlan *inset_plan = nullptr, const PartyTops *party_tops = nullptr,
 		const building_eras::EraIndex *era_index = nullptr,
-		const std::vector<building_values::EntryReliefAsset> *entry_reliefs = nullptr);
+		const std::vector<building_values::EntryReliefAsset> *entry_reliefs = nullptr,
+		const bridges::BridgeSurfaceMap *bridge_surface = nullptr);
 }
 }

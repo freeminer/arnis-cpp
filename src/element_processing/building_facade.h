@@ -116,6 +116,7 @@ class FacadePlan
 	std::unordered_map<std::pair<int, int>, PointSet, PointHash>
 			directional_party_columns_;
 	PointSet street_columns_;
+	PointSet sun_columns_;
 
 public:
 	std::vector<std::optional<SegmentFacade>> segments;
@@ -131,6 +132,9 @@ public:
 	int party_top(int x, int z) const;
 	bool is_party(int x, int z, int normal_x, int normal_z) const;
 	bool is_street(int x, int z) const;
+	bool is_balcony_front(int x, int z) const;
+	bool has_sun_front() const { return !sun_columns_.empty(); }
+	void set_sun_columns(PointSet columns) { sun_columns_ = std::move(columns); }
 	bool is_door(int x, int z) const;
 	void mark_door_column(int x, int z);
 	void add_party_column(int x, int z, int normal_x, int normal_z, int party_top);

@@ -119,7 +119,7 @@ std::vector<Voxel> voxelize_solid_triangles(
 			return hi < lo ? 0 : std::uint64_t(std::int64_t(hi) - lo) + 1;
 		};
 		const auto nx = span(x0, x1), nz = span(z0, z1);
-		if (nz && nx > std::numeric_limits<std::uint64_t>::max() / nz)
+		if (nz && nx > std::numeric_limits<std::uint64_t>::max() / nz / 8)
 			throw std::runtime_error("it takes too much work");
 		work.spend(8ULL * nx * nz);
 		for (int x = x0; x <= x1; ++x)

@@ -143,6 +143,10 @@ bool FacadePlan::is_street(int x, int z) const
 {
 	return street_columns_.contains({x, z});
 }
+bool FacadePlan::is_balcony_front(int x, int z) const
+{
+	return sun_columns_.empty() ? is_street(x, z) : sun_columns_.contains({x, z});
+}
 bool FacadePlan::is_door(int x, int z) const
 {
 	return !door_columns.empty() && door_columns.contains({x, z});

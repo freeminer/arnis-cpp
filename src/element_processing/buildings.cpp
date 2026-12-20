@@ -52,6 +52,7 @@
 #include "../survey/roofs.h"
 #include "greenhouses.h"
 #include "bridge_towers.h"
+#include "../fm_bridge_supports.h"
 #include "subprocessor/buildings_interior.h"
 #include "subprocessor/interior/uses.h"
 #include "subprocessor/interior/index.h"
@@ -1745,9 +1746,11 @@ enum class FloorRole
 
 enum class BalconyBand
 {
+	Bare,
 	Scattered,
 	EveryBay,
 	Alternating,
+	Run,
 	Filant
 };
 
@@ -1923,7 +1926,8 @@ std::optional<WindowFrameStyle> pick_window_frame(BuildingCategory category, Arc
 
 BalconyBand pick_balcony_band(BuildingCategory category, ArchEra era,
 		building_style::BuildingRegion region, building_style::MaterialRegion materials,
-		int height, int floor_cycle, bool tall, bool has_street, std::uint64_t seed)
+		int height, int floor_cycle, bool tall, bool has_street, std::uint64_t seed,
+		std::uint32_t run_percent = 0)
 {
 	const bool old_europe = region == building_style::BuildingRegion::Europe &&
 							era != ArchEra::PostWarPanel && era != ArchEra::Contemporary;
@@ -1932,6 +1936,9 @@ BalconyBand pick_balcony_band(BuildingCategory category, ArchEra era,
 			height < 3 * floor_cycle || !has_street)
 		return BalconyBand::Scattered;
 	const auto roll = element_rng(seed ^ 0xBA1C041700000009ULL).uniform(100);
+	if (category == BuildingCategory::Residential &&
+			element_rng(seed ^ 0xBA1C041700000041ULL).uniform(100) < run_percent)
+		return BalconyBand::Run;
 	if (tall)
 		return roll < 50 ? BalconyBand::EveryBay : BalconyBand::Alternating;
 	if (old_europe) {
@@ -1978,8 +1985,8 @@ std::pair<BalconyKit, bool> pick_balcony_kit(BuildingCategory category, ArchEra 
 			parapets[rng.uniform(static_cast<std::uint32_t>(parapets.size()))];
 	const bool soviet = materials == MaterialRegion::EastEurope ||
 						materials == MaterialRegion::CentralAsia;
-	const bool stacked =
-			band == BalconyBand::EveryBay || band == BalconyBand::Alternating;
+	const bool stacked = band == BalconyBand::EveryBay ||
+						 band == BalconyBand::Alternating || band == BalconyBand::Run;
 	BalconyKit kit;
 	if (category == BuildingCategory::House) {
 		kit.kind = era == ArchEra::Contemporary && roll < 50 ? BalconyKitKind::Glass
@@ -8963,7 +8970,8 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 		const railways::RailPassages *rail_passages,
 		const NeighbourHeights *neighbour_heights, const InsetPlan *inset_plan,
 		const PartyTops *party_tops, const building_eras::EraIndex *era_index,
-		const std::vector<building_values::EntryReliefAsset> *entry_reliefs)
+		const std::vector<building_values::EntryReliefAsset> *entry_reliefs,
+		const bridges::BridgeSurfaceMap *bridge_surface)
 {
 	std::vector<std::pair<int, int>> outline_nodes;
 	outline_nodes.reserve(element.nodes.size());
@@ -9141,9 +9149,16 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 				early_building_type, min_level, scale_factor, relation_levels,
 				support_floor_cycle, cached_footprint_size, group_seed);
 		(void)ignored_tall;
-		bridge_towers::place_support(*editor, element, cached_floor_area,
+		const auto level_tag = element.tags.get("building:levels");
+		const auto levels = strict_parse::f64(level_tag);
+		const bool mapped_height = parse_building_height_tag(element.tags).has_value() ||
+								   (relation_levels && *relation_levels > min_level) ||
+								   (levels && *levels > min_level);
+		static const CoordinateBitmap no_roads = CoordinateBitmap::new_empty();
+		fm_bridge_supports::generate(*editor, element.tags, cached_floor_area,
 				start_y_offset + abs_terrain_offset, support_height,
-				min_level_offset == 0);
+				min_level_offset == 0, mapped_height, bridge_surface,
+				road_mask ? road_mask : &no_roads);
 		return std::nullopt;
 	}
 	const auto building_tag = element.tags.get("building");
@@ -10033,6 +10048,7 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 	auto awning_rng = element_rng(group_seed ^ 0x0A3B11B60000000BULL);
 	const bool awning_enabled = awning_rng.random_bool(.55);
 	const Block awning_block = awning_options[awning_rng.uniform(5)];
+	std::optional<std::array<Block, 2>> awning_stripes;
 	const auto roof_shape = read_roof_shape(element.tags);
 	const bool sloped_roof =
 			args.roof && roof_shape != "flat" &&
@@ -10056,6 +10072,96 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 	const bool dressed_facade =
 			dressed_fabric(category, era, building_style::building_region(wall_region),
 					wall_region, wall_block, static_cast<int>(storeys), wall_attached);
+	const bool listed_building =
+			(element.tags.contains("heritage") && element.tags.get("heritage") != "no") ||
+			(element.tags.contains("listed_status") &&
+					element.tags.get("listed_status") != "no") ||
+			(element.tags.contains("historic") && element.tags.get("historic") != "no");
+	const bool pre_1914_facade = start_year ? *start_year < 1914
+											: listed_building ||
+													  era == ArchEra::HistoricOrnate ||
+													  era == ArchEra::TraditionalPreWar;
+	const auto wall_block_name = editor->block_name(wall_block).value_or("");
+	const bool timber_facade = wall_block_name.find("planks") != std::string::npos ||
+							   wall_block_name.find("_log") != std::string::npos ||
+							   wall_block_name.find("_wood") != std::string::npos;
+	const bool straight_masonry_front = [&] {
+		for (std::size_t i = 0;
+				i + 1 < element.nodes.size() && i < facade_plan.segments.size(); ++i) {
+			if (!facade_plan.segments[i] ||
+					facade_plan.segments[i]->facade_class ==
+							building_facade::FacadeClass::Party ||
+					facade_plan.segments[i]->len < 6)
+				continue;
+			const int dx = std::abs(element.nodes[i + 1].x - element.nodes[i].x);
+			const int dz = std::abs(element.nodes[i + 1].z - element.nodes[i].z);
+			if (std::min(dx, dz) * 6 <= std::max(dx, dz))
+				return true;
+		}
+		return false;
+	}();
+	const bool segmental_heads =
+			building_style::building_region(wall_region) ==
+					building_style::BuildingRegion::Europe &&
+			dressed_facade && condition == BuildingCondition::Normal && pre_1914_facade &&
+			(window_archetype == WindowArchetype::Portrait ||
+					window_archetype == WindowArchetype::Wide) &&
+			!timber_facade && !is_glass_wall_block(wall_block) &&
+			wall_block_name.find("concrete") == std::string::npos &&
+			building_height >= 4 * floor_cycle && straight_masonry_front &&
+			element_rng(group_seed ^ 0x5E61E00000000001ULL).random_bool(.3);
+	std::optional<int> segmental_attic;
+	if (segmental_heads) {
+		const int course = start_y_offset + grammar_anchor - 1 + floor_cycle + 1;
+		const int top = start_y_offset + building_height;
+		for (int row = top - 2; row >= course + 2; --row) {
+			if (((row - start_y_offset - grammar_anchor) % floor_cycle + floor_cycle) %
+							floor_cycle ==
+					0) {
+				segmental_attic = row;
+				break;
+			}
+		}
+	}
+	// Rust's FacadeKit gives a share of older shopfronts striped awnings.
+	// Keep its random stream independent of the plain awning roll.
+	const auto awning_year = start_year;
+	const int wall_storeys =
+			(building_height - grammar_anchor) / std::max(1, floor_cycle);
+	double longest_wall = 0.0;
+	for (std::size_t i = 1; i < element.nodes.size(); ++i) {
+		const double dx = element.nodes[i].x - element.nodes[i - 1].x;
+		const double dz = element.nodes[i].z - element.nodes[i - 1].z;
+		longest_wall = std::max(longest_wall, std::hypot(dx, dz));
+	}
+	const bool flat_slab = longest_wall >= 40.0 * args.scale && longest_wall > 0.0 &&
+						   static_cast<double>(cached_footprint_size) / longest_wall <=
+								   16.0 * args.scale;
+	const bool postwar_shopfront =
+			awning_year ? *awning_year >= 1945
+						: era == ArchEra::PostWarPanel || era == ArchEra::Contemporary ||
+								  (era == ArchEra::Unknown &&
+										  (!dressed_facade ||
+												  (wall_storeys >= 5 && !wall_attached) ||
+												  (wall_storeys >= 5 && !sloped_roof &&
+														  flat_slab)));
+	if (storefront && !postwar_shopfront) {
+		const double stripe_chance =
+				building_style::building_region(wall_region) ==
+								building_style::BuildingRegion::Europe
+						? .5
+						: .2;
+		auto stripe_rng = element_rng(group_seed ^ 0x57919E0000000001ULL);
+		if (stripe_rng.random_bool(stripe_chance)) {
+			const std::array<std::array<Block, 2>, 3> choices{{
+					{{PALE_OAK_TRAPDOOR, WARPED_TRAPDOOR}},
+					{{PALE_OAK_TRAPDOOR, ACACIA_TRAPDOOR}},
+					{{BIRCH_TRAPDOOR, JUNGLE_TRAPDOOR}},
+			}};
+			awning_stripes = choices[stripe_rng.uniform(
+					static_cast<std::uint32_t>(choices.size()))];
+		}
+	}
 	std::optional<std::pair<Block, int>> top_band;
 	if (!dressed_facade && !sloped_roof && min_level_offset == 0 &&
 			condition == BuildingCondition::Normal &&
@@ -10075,12 +10181,199 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 					(category == BuildingCategory::Hotel &&
 							element_rng(group_seed ^ 0xF10A401E00000003ULL)
 									.random_bool(.2)));
-	const BalconyBand balcony_band = pick_balcony_band(category, era,
-			building_style::building_region(wall_region), wall_region, building_height,
-			floor_cycle, is_tall_building, facade_plan.has_any_street, group_seed);
+	// Rust's sunny-front planner turns Japanese slabs toward the midday sun,
+	// rather than restricting their balcony run to street-facing walls.
+	const auto material_region = wall_region;
+	const int sunny_storeys =
+			(building_height - grammar_anchor) / std::max(1, floor_cycle);
+	building_facade::PointSet recessed_band_columns;
+	const bool japanese_flats =
+			material_region == building_style::MaterialRegion::Japan &&
+			(category == BuildingCategory::Residential ||
+					((category == BuildingCategory::TallBuilding ||
+							 category == BuildingCategory::ModernSkyscraper ||
+							 category == BuildingCategory::ContemporarySkyscraper) &&
+							(building_type == "apartments" ||
+									building_type == "residential" ||
+									building_type == "dormitory")));
+	if (japanese_flats && min_level_offset == 0 && sunny_storeys >= 3 &&
+			!element.nodes.empty() && building_footprints) {
+		double axis_c = 0.0, axis_s = 0.0;
+		for (std::size_t i = 0; i < element.nodes.size(); ++i) {
+			const auto &a = element.nodes[i];
+			const auto &b = element.nodes[(i + 1) % element.nodes.size()];
+			const double dx = double(b.x) - a.x, dz = double(b.z) - a.z;
+			const double len = std::hypot(dx, dz);
+			if (len < 3.0)
+				continue;
+			const double angle = std::atan2(dz, dx);
+			axis_c += len * std::cos(4.0 * angle);
+			axis_s += len * std::sin(4.0 * angle);
+		}
+		const double angle =
+				axis_c == 0.0 && axis_s == 0.0 ? 0.0 : std::atan2(axis_s, axis_c) / 4.0;
+		const double c = std::cos(angle), s = std::sin(angle);
+		auto span = [&](double ux, double uz) {
+			double low = std::numeric_limits<double>::infinity();
+			double high = -std::numeric_limits<double>::infinity();
+			for (const auto &node : element.nodes) {
+				const double p = node.x * ux + node.z * uz;
+				low = std::min(low, p);
+				high = std::max(high, p);
+			}
+			return high - low;
+		};
+		const double along = span(c, s), across_span = span(-s, c);
+		const double long_m = std::max(along, across_span) / scale_factor;
+		const double deep_m = std::min(along, across_span) / scale_factor;
+		if (long_m >= 16.0 && deep_m <= 18.0 && long_m >= 2.0 * deep_m &&
+				std::abs(wall_lat) >= 10.0) {
+			const double rotation = args.rotation * std::numbers::pi / 180.0;
+			const double hemisphere = wall_lat < 0.0 ? -1.0 : 1.0;
+			const std::pair<double, double> sun{
+					-std::sin(rotation) * hemisphere, std::cos(rotation) * hemisphere};
+			const std::pair<double, double> east{std::cos(rotation), std::sin(rotation)};
+			const std::pair<double, double> axis =
+					along >= across_span ? std::pair{c, s} : std::pair{-s, c};
+			const std::pair<double, double> across{-axis.second, axis.first};
+			const auto dot = [](auto a, auto b) {
+				return a.first * b.first + a.second * b.second;
+			};
+			auto toward = [&](auto direction) {
+				const double sign = dot(across, direction) < 0.0 ? -1.0 : 1.0;
+				return std::pair{across.first * sign, across.second * sign};
+			};
+			std::vector<std::pair<double, double>> fronts;
+			if (std::abs(dot(across, sun)) < .2) {
+				const auto e = toward(east);
+				fronts = {e, {-e.first, -e.second}};
+			} else {
+				fronts = {toward(sun)};
+			}
+			for (const auto front : fronts) {
+				building_facade::PointSet columns;
+				std::size_t roomy = 0;
+				std::size_t steep_columns = 0;
+				std::vector<std::pair<int, std::pair<int, int>>> steep_walls;
+				building_facade::PointSet steep_points;
+				for (std::size_t i = 0;
+						i < facade_plan.segments.size() && i + 1 < element.nodes.size();
+						++i) {
+					const auto &segment = facade_plan.segments[i];
+					if (!segment ||
+							segment->facade_class == building_facade::FacadeClass::Party)
+						continue;
+					const auto &a = element.nodes[i];
+					const auto &b = element.nodes[i + 1];
+					const double dx = double(b.x) - a.x, dz = double(b.z) - a.z;
+					const double len = std::hypot(dx, dz);
+					if (len < 1.0)
+						continue;
+					double nx = -dz / len, nz = dx / len;
+					if (nx * segment->normal.first + nz * segment->normal.second < 0.0) {
+						nx = -nx;
+						nz = -nz;
+					}
+					if (nx * front.first + nz * front.second < .9)
+						continue;
+					const int cell_dx = std::abs(b.x - a.x);
+					const int cell_dz = std::abs(b.z - a.z);
+					const bool too_steep = std::min(cell_dx, cell_dz) * 8 >
+										   std::max(cell_dx, cell_dz) * 3;
+					if (too_steep)
+						steep_walls.emplace_back(segment->len, segment->normal);
+					const auto points = bresenham_line(a.x, 0, a.z, b.x, 0, b.z);
+					for (const auto &[x, unused_y, z] : points) {
+						(void)unused_y;
+						if (facade_plan.is_party(x, z) || !columns.emplace(x, z).second)
+							continue;
+						if (too_steep) {
+							++steep_columns;
+							steep_points.emplace(x, z);
+						}
+						bool clear = true;
+						for (int d = 1; d <= 5; ++d) {
+							const int ox = x + segment->normal.first * d;
+							const int oz = z + segment->normal.second * d;
+							if (!building_footprints->in_bounds(ox, oz) ||
+									building_footprints->contains(ox, oz)) {
+								clear = false;
+								break;
+							}
+						}
+						roomy += clear;
+					}
+				}
+				if (roomy >= 8 && roomy * 5 >= columns.size() * 3) {
+					const std::size_t front_column_count = columns.size();
+					facade_plan.set_sun_columns(std::move(columns));
+					if (material_region == building_style::MaterialRegion::Japan &&
+							sunny_storeys >= 3 && !steep_walls.empty() &&
+							steep_columns * 5 >= front_column_count * 3 &&
+							element.tags.get("building:balconies") != "none" &&
+							element_rng(group_seed ^ 0xBA1C041700000041ULL).uniform(100) <
+									90) {
+						const auto longest = std::max_element(steep_walls.begin(),
+								steep_walls.end(), [](const auto &a, const auto &b) {
+									return a.first < b.first;
+								});
+						const auto face = longest->second;
+						for (std::size_t i = 0; i < facade_plan.segments.size() &&
+												i + 1 < element.nodes.size();
+								++i) {
+							const auto &segment = facade_plan.segments[i];
+							if (!segment || segment->normal != face)
+								continue;
+							const auto &a = element.nodes[i];
+							const auto &b = element.nodes[i + 1];
+							const int sx = std::abs(b.x - a.x);
+							const int sz = std::abs(b.z - a.z);
+							if (std::min(sx, sz) * 8 <= std::max(sx, sz) * 3)
+								continue;
+							for (const auto &[x, unused_y, z] :
+									bresenham_line(a.x, 0, a.z, b.x, 0, b.z)) {
+								(void)unused_y;
+								if (steep_points.contains({x, z}))
+									recessed_band_columns.emplace(x, z);
+							}
+						}
+					}
+					break;
+				}
+			}
+		}
+	}
+	const std::uint32_t sunny_run_percent =
+			material_region == building_style::MaterialRegion::Japan &&
+							facade_plan.has_sun_front()
+					? 90u
+					: 0u;
+	const BalconyBand picked_balcony_band =
+			pick_balcony_band(category, era, building_style::building_region(wall_region),
+					wall_region, building_height, floor_cycle, is_tall_building,
+					facade_plan.has_any_street || facade_plan.has_sun_front(), group_seed,
+					sunny_run_percent);
+	const BalconyBand balcony_band = [&] {
+		const auto label = element.tags.get("building:balconies");
+		if (label == "none")
+			return BalconyBand::Bare;
+		if (label == "all" && (category == BuildingCategory::Residential ||
+									  category == BuildingCategory::House))
+			return BalconyBand::EveryBay;
+		return picked_balcony_band;
+	}();
 	const auto [balcony_kit, french_windows] =
 			pick_balcony_kit(category, era, building_style::building_region(wall_region),
 					wall_region, balcony_band, group_seed);
+	const Block recessed_band_slab =
+			balcony_kit.kind == BalconyKitKind::Parapet
+					? ((balcony_kit.parapet == WHITE_CONCRETE ||
+							   balcony_kit.parapet == SMOOTH_QUARTZ)
+									  ? SMOOTH_QUARTZ_SLAB
+									  : SMOOTH_STONE_SLAB)
+					: ((rooftops::hash2(group_seed ^ 0xBA1C5AB5ULL, 0, 0) & 1U) == 0
+									  ? SMOOTH_QUARTZ_SLAB
+									  : SMOOTH_STONE_SLAB);
 	std::set<std::tuple<int, int, int>> balcony_taken;
 	const Block base_course_block = base_course_for_wall(wall_block);
 	const bool has_base_course =
@@ -10924,6 +11217,8 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 										: window_rhythm(window_archetype);
 		if (window_surrounds)
 			++rhythm.pier;
+		else if (segmental_heads)
+			++rhythm.pier;
 		const auto bays = BayLayout::plan(static_cast<int>(points.size()), rhythm);
 		const auto shop_bays = BayLayout::plan(static_cast<int>(points.size()),
 				BayRhythm{3, 1, std::clamp(bays.lead, 1, 2)});
@@ -11151,6 +11446,8 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 			if (closed_retail_upper_floors)
 				facade_rhythm = {1, 5, 3};
 			if (window_surrounds)
+				++facade_rhythm.pier;
+			else if (segmental_heads)
 				++facade_rhythm.pier;
 			const BayLayout facade_bays = BayLayout::plan(
 					static_cast<int>(bresenham_points.size()), facade_rhythm);
@@ -11462,6 +11759,85 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 						editor->set_block_absolute(
 								chosen, bx, h + abs_terrain_offset, bz);
 					}
+					if (segmental_attic && h < *segmental_attic &&
+							bay_slot.kind != building_facade::BaySlot::Kind::Lattice &&
+							bay_slot.kind != building_facade::BaySlot::Kind::End &&
+							outward != std::pair<int, int>{0, 0} && !party_wall_at &&
+							!is_passage && !facade_plan.is_door(bx, bz)) {
+						const auto glazed_below = [&](int px, int pz) {
+							for (const auto &[gx, gz] :
+									{std::pair{px, pz}, std::pair{px - outward.first,
+																pz - outward.second}}) {
+								const auto below = editor->get_block_absolute(
+										gx, h - 1 + abs_terrain_offset, gz);
+								if (below && is_glass_wall_block(*below))
+									return true;
+							}
+							return false;
+						};
+						const auto facing_for = [](int nx, int nz) {
+							if (std::abs(nx) >= std::abs(nz))
+								return nx >= 0 ? "east" : "west";
+							return nz >= 0 ? "south" : "north";
+						};
+						const Block stair = get_stair_block_for_material(wall_block);
+						if (bay_slot.kind == building_facade::BaySlot::Kind::Window &&
+								bay_slot.width >= 2 && glazed_below(bx, bz) &&
+								!is_glass_wall_block(chosen)) {
+							const auto head = cached_prop_block(stair,
+									{{"facing",
+											 facing_for(outward.first, outward.second)},
+											{"half", "top"}, {"shape", "straight"}});
+							editor->set_block_with_properties_absolute(head,
+									bx + outward.first, h + abs_terrain_offset,
+									bz + outward.second,
+									std::optional<std::vector<Block>>{{AIR}},
+									std::nullopt);
+						} else if (bay_slot.kind ==
+								   building_facade::BaySlot::Kind::Pier) {
+							for (const int side : {-1, 1}) {
+								const auto neighbor = std::find_if(
+										facade_window_columns.begin(),
+										facade_window_columns.end(),
+										[&](const FacadeWindowColumn &candidate) {
+											return candidate.run ==
+														   static_cast<int>(
+																   node_index - 1) &&
+												   candidate.position ==
+														   static_cast<int>(point_index) +
+																   side &&
+												   candidate.slot.kind ==
+														   building_facade::BaySlot::
+																   Kind::Window &&
+												   candidate.slot.width >= 2;
+										});
+								if (neighbor == facade_window_columns.end() ||
+										!glazed_below(neighbor->x, neighbor->z))
+									continue;
+								const auto other_side = std::find_if(
+										facade_window_columns.begin(),
+										facade_window_columns.end(),
+										[&](const FacadeWindowColumn &candidate) {
+											return candidate.run == neighbor->run &&
+												   candidate.position ==
+														   neighbor->position - side &&
+												   candidate.slot.is_window();
+										});
+								if (other_side != facade_window_columns.end())
+									continue;
+								const auto head = cached_prop_block(stair,
+										{{"facing", facing_for(-outward.second * side,
+															outward.first * side)},
+												{"shape", "straight"}});
+								editor->set_block_with_properties_absolute(head,
+										bx + outward.first, h + abs_terrain_offset,
+										bz + outward.second,
+										std::optional<std::vector<Block>>{{AIR}},
+										std::nullopt);
+								break;
+							}
+						}
+					}
 					// Rust backs an empty glass shell inside the open floor area,
 					// excluding the rasterized wall ring. For a recessed pane, the
 					// backing belongs one cell farther in than for a flush pane.
@@ -11583,10 +11959,14 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 												std::max(1, floor_cycle));
 								wants_balcony =
 										balcony_fits &&
+										!recessed_band_columns.contains({bx, bz}) &&
 										((balcony_band == BalconyBand::Scattered &&
 												 decoration_roll >= 15 &&
 												 decoration_roll <
 														 (rear_facade ? 18u : 23u)) ||
+												(balcony_band == BalconyBand::Run &&
+														facade_plan.is_balcony_front(
+																bx, bz)) ||
 												(balcony_band == BalconyBand::EveryBay &&
 														facade_plan.is_street(bx, bz)) ||
 												(balcony_band == BalconyBand::
@@ -11698,12 +12078,31 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 									std::abs(outward.first) >= std::abs(outward.second)
 											? (outward.first >= 0 ? "east" : "west")
 											: (outward.second >= 0 ? "south" : "north");
-							const auto awning = cached_prop_block(
-									awning_block, {{"facing", facing}, {"open", "false"},
-														  {"half", "top"}});
-							editor->set_block_with_properties_absolute(awning, ox,
+							const bool stripe_fits =
+									awning_stripes && shop_slot.width >= 3 &&
+									static_cast<int>(point_index) - shop_slot.k >= 1 &&
+									static_cast<int>(point_index) - shop_slot.k +
+													shop_slot.width <=
+											shop_bays.len - 1;
+							const Block awning =
+									stripe_fits ? (*awning_stripes)[shop_slot.k % 2]
+												: awning_block;
+							const auto awning_state = cached_prop_block(
+									awning, {{"facing", facing}, {"open", "false"},
+													{"half", "top"}});
+							editor->set_block_with_properties_absolute(awning_state, ox,
 									h - 1 + abs_terrain_offset, oz,
 									std::vector<Block>{AIR}, std::nullopt);
+							if (stripe_fits && floor_cycle >= 4) {
+								const auto outer = cached_prop_block(
+										awning, {{"facing", facing}, {"open", "false"},
+														{"half", "top"}});
+								editor->set_block_with_properties_absolute(outer,
+										bx + 2 * outward.first,
+										h - 2 + abs_terrain_offset,
+										bz + 2 * outward.second, std::vector<Block>{AIR},
+										std::nullopt);
+							}
 						}
 						if (depth_clear && floor_row == 0 && bay_slot.is_window() &&
 								window_col == (bay_slot.width - 1) / 2 &&
@@ -11775,9 +12174,12 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 									category == BuildingCategory::Residential;
 							const bool balcony =
 									residential && has_windows && above_ground &&
+									!recessed_band_columns.contains({bx, bz}) &&
 									balcony_band != BalconyBand::Filant && balcony_fits &&
-									((balcony_band == BalconyBand::EveryBay &&
-											 street_facing) ||
+									((balcony_band == BalconyBand::Run &&
+											 facade_plan.is_balcony_front(bx, bz)) ||
+											(balcony_band == BalconyBand::EveryBay &&
+													street_facing) ||
 											(balcony_band == BalconyBand::Alternating &&
 													street_facing &&
 													((floor_div(wall_u + window_phase,
@@ -13191,6 +13593,54 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 					passage_height, interior_entries, {{min_x, min_z}, {max_x, max_z}},
 					interior_claims, args.scale, floor_block, group_seed};
 			generate_building_interior(*editor, interior_request);
+		}
+		// Rust's recessed facade band is the fallback when a Japanese slab's
+		// sunny wall is too steep for an exterior balcony run. Apply it after
+		// interior furnishing so the recessed opening remains an outdoor loggia.
+		if (!recessed_band_columns.empty()) {
+			const int band_top = start_y_offset + building_height;
+			const int band_ground_top = start_y_offset + grammar_anchor - 1 + floor_cycle;
+			const int band_top_rows = top_band ? top_band->second : 0;
+			const Block band_glass = window_block == AIR ? GLASS : window_block;
+			for (const auto &column : facade_window_columns) {
+				if (!recessed_band_columns.contains({column.x, column.z}) ||
+						(column.slot.kind != building_facade::BaySlot::Kind::Window &&
+								column.slot.kind !=
+										building_facade::BaySlot::Kind::Pier) ||
+						(column.nx == 0 && column.nz == 0) ||
+						facade_plan.is_party(column.x, column.z) ||
+						facade_plan.is_door(column.x, column.z) ||
+						passage_at(effective_passages, column.x, column.z) ||
+						is_flat_column(column.x, column.z))
+					continue;
+				const bool window_bay =
+						column.slot.kind == building_facade::BaySlot::Kind::Window;
+				for (int h = band_ground_top + 1; h <= band_top; ++h) {
+					const int floor_row =
+							((h - start_y_offset - grammar_anchor) % floor_cycle +
+									floor_cycle) %
+							floor_cycle;
+					const int lintel = h - floor_row + floor_cycle;
+					if (floor_row == 0 || lintel > band_top ||
+							lintel - 1 > band_top - band_top_rows ||
+							facade_plan.party_at(
+									column.x, column.z, h, start_y_offset, floor_cycle))
+						continue;
+					const Block outer = floor_row == 1 ? recessed_band_slab : AIR;
+					editor->set_block_absolute(
+							outer, column.x, h + abs_terrain_offset, column.z);
+					for (int depth = 1; depth <= 2; ++depth) {
+						const int bx = column.x - column.nx * depth;
+						const int bz = column.z - column.nz * depth;
+						if (!current_footprint.contains({bx, bz}) ||
+								wall_ring_cells.contains({bx, bz}))
+							break;
+						const Block inset =
+								window_bay ? (depth == 1 ? AIR : band_glass) : wall_block;
+						editor->set_block_absolute(inset, bx, h + abs_terrain_offset, bz);
+					}
+				}
+			}
 		}
 	}
 

@@ -75,6 +75,7 @@
 #include "element_processing/camp_sites.h"
 #include "element_processing/allotments.h"
 #include "element_processing/road_detail.h"
+#include "fm_street_grid.h"
 #include "element_processing/cemetery.h"
 #include "element_processing/fortifications.h"
 #include "element_processing/building_region.h"
@@ -2178,7 +2179,8 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 		const buildings::NeighbourHeights *neighbour_heights,
 		const buildings::InsetPlan *inset_plan, const buildings::PartyTops *party_tops,
 		const building_eras::EraIndex *era_index,
-		const std::vector<building_values::EntryReliefAsset> *entry_reliefs);
+		const std::vector<building_values::EntryReliefAsset> *entry_reliefs,
+		const bridges::BridgeSurfaceMap *bridge_surface);
 }
 
 namespace highways
@@ -2960,7 +2962,12 @@ bool generate_world(WorldEditor &editor,
 	mode_filter::retain_for_mode(mode_filtered_elements, args.mode, args.buildings);
 	// Prepared host input already has Rust priority ordering; direct callers now
 	// retain that ordering through the full and mode-filtered views above.
-	const auto &elements = mode_filtered_elements;
+	auto &elements = mode_filtered_elements;
+	// Like Rust, put eligible streets on their gently drifting grid lines before
+	// deriving any road, building or bridge masks. One World pieces keep mapped
+	// geometry so neighbouring pieces cannot make different seam decisions.
+	const bool lower_streets =
+			args.lowered_streets && !args.one_world_enabled() && !args.hytale;
 	// Build the authored-trunk index once per generation.  Ground decoration
 	// can then suppress only procedural crowns overlapping mapped trees, while
 	// preserving deterministic results for streamed tiles.
@@ -3497,6 +3504,19 @@ bool generate_world(WorldEditor &editor,
 			editor.ground->save_land_cover_debug_image(
 					"landcover_debug_post_bridge_repair");
 	}
+	if (lower_streets) {
+		const auto moved =
+				fm_street_grid::straighten_streets(elements, [&editor](int x, int z) {
+					if (!editor.ground)
+						return false;
+					const auto point = editor.ground_point(x, z);
+					return editor.ground->cover_class(point) == land_cover::LC_WATER ||
+						   editor.ground->water_distance(point) > 0;
+				});
+		if (moved > 0)
+			std::cout << "  Lowered streets: put " << moved
+					  << " street node(s) on their grid line\n";
+	}
 	// Elements may have been removed above (runway/water footprints), and the
 	// caller's legacy bitmap is bounded to the original extract, not clip_bbox.
 	// Rebuild from the final elements so vegetation and structures agree at seams.
@@ -3529,10 +3549,6 @@ bool generate_world(WorldEditor &editor,
 	const auto &bridge_structures = bridge_context->structures;
 	const auto &bridge_surface = bridge_context->surface;
 	// ===
-	// Rust's lowered-street pass is disabled for One World pieces because each
-	// piece would otherwise make a different decision at shared boundaries.
-	const bool lower_streets =
-			args.lowered_streets && !args.one_world_enabled() && !args.hytale;
 	auto sunk_streets = std::make_shared<CoordinateBitmap>(
 			highways::collect_lowered_street_coords(elements, clip_bbox, wall_footprints,
 					editor, args.scale, lower_streets, &bridge_structures));
@@ -4820,7 +4836,7 @@ bool generate_world(WorldEditor &editor,
 								&rail_passages, &building_neighbour_heights,
 								&attached_building_insets, &party_tops,
 								building_era_index ? &*building_era_index : nullptr,
-								&landmark_plan.entry_reliefs);
+								&landmark_plan.entry_reliefs, &bridge_surface);
 					}
 					if (editor.signage_enabled())
 						signage::generate_building_signage(editor, way, anchor);

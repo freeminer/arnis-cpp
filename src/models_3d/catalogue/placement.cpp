@@ -378,7 +378,10 @@ std::optional<Converted> convert(const std::vector<std::uint8_t> &bytes,
 		const WorldTransform &transform, const Entry &entry, Scale scale,
 		std::string *why)
 {
-	auto [raw, glb_materials] = voxelize_glb_materials(bytes, transform);
+	// Match Rust's per-model budget: the catalogue verdict and conversion scale
+	// together, so larger world scales get the square increase in work allowance.
+	const Work work = Work::at_scale(std::max(scale.across, scale.up));
+	auto [raw, glb_materials] = voxelize_glb_materials(bytes, transform, &work);
 	if (raw.empty()) {
 		if (why)
 			*why = "the model has no voxels";
@@ -612,12 +615,21 @@ PrescanResult prescan(const std::vector<ProcessedElement> &elements, const Args 
 							  << "\": " << fetched.miss->message << '\n';
 				continue;
 			}
-			if (!fits(*fetched.bytes, entry, scale, &reason)) {
-				std::cout << "    Left out catalogue model \"" << shown(entry.title)
-						  << "\": " << reason << '\n';
-				continue;
+			std::optional<Converted> converted;
+			try {
+				if (!fits(*fetched.bytes, entry, scale, &reason)) {
+					std::cout << "    Left out catalogue model \"" << shown(entry.title)
+							  << "\": " << reason << '\n';
+					continue;
+				}
+				converted = convert(*fetched.bytes, transform, entry, scale, &reason);
+			} catch (const std::bad_alloc &) {
+				throw;
+			} catch (const std::exception &error) {
+				reason = error.what();
+			} catch (...) {
+				reason = "it could not be converted";
 			}
-			auto converted = convert(*fetched.bytes, transform, entry, scale, &reason);
 			if (!converted) {
 				if (!reason.empty())
 					std::cout << "    Left out catalogue model \"" << shown(entry.title)

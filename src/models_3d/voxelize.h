@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <vector>
@@ -145,7 +146,7 @@ std::vector<Voxel> voxelize_triangles(
 // geometry formats (notably STL) that carry no reliable vertex/material color.
 std::vector<Voxel> voxelize_uniform_triangles(
 		const std::vector<std::array<std::array<float, 3>, 3>> &, const WorldTransform &,
-		Block);
+		Block, const Work *work = nullptr);
 // Fill closed triangle meshes by pairing vertical-ray crossings per XZ column.
 std::vector<Voxel> voxelize_solid_triangles(
 		const std::vector<std::array<std::array<float, 3>, 3>> &, const WorldTransform &,
@@ -155,14 +156,15 @@ std::vector<Voxel> voxelize_colored_triangles(
 std::vector<Voxel> voxelize_colored_triangles(const std::vector<ColoredTriangle> &,
 		const WorldTransform &,
 		const std::vector<std::pair<std::array<float, 3>, Block>> &palette);
-std::vector<Voxel> voxelize_glb(
-		const std::vector<std::uint8_t> &, const WorldTransform &, const Work *work = nullptr);
+std::vector<Voxel> voxelize_glb(const std::vector<std::uint8_t> &, const WorldTransform &,
+		const Work *work = nullptr);
 std::vector<Voxel> voxelize_glb_with_palette(const std::vector<std::uint8_t> &,
 		const WorldTransform &,
 		const std::vector<std::pair<std::array<float, 3>, Block>> &palette,
 		const Work *work = nullptr);
 std::vector<std::pair<std::array<int, 3>, VoxelPaint>> voxelize_glb_paint(
-		const std::vector<std::uint8_t> &, const WorldTransform &, const Work *work = nullptr);
+		const std::vector<std::uint8_t> &, const WorldTransform &,
+		const Work *work = nullptr);
 // For catalogue models, retain each surviving voxel's weighted coverage by
 // authored glTF material, alongside the model material table.
 using VoxelMaterialShares = std::vector<std::pair<std::uint32_t, float>>;
