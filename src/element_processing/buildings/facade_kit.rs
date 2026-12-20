@@ -458,10 +458,7 @@ pub(super) fn generate_loggias(
             carved.insert(behind);
             for h in config.ground_floor_top() + 1..=top {
                 let r = config.floor_row(h);
-                if r == 0
-                    || !band_storey(config, h)
-                    || col.party_at(h, config.start_y_offset, config.floor_cycle)
-                {
+                if r == 0 || !band_storey(config, h) || config.party_at(h, col) {
                     continue;
                 }
                 // Behind a pier the wall stands on, so no room is seen through pier to pier.
@@ -486,7 +483,7 @@ pub(super) fn generate_loggias(
         let along = if nx != 0 { (0, 1) } else { (1, 0) };
         for h in config.ground_floor_top() + 1..=top {
             let r = config.floor_row(h);
-            if col.party_at(h, config.start_y_offset, config.floor_cycle) {
+            if config.party_at(h, col) {
                 continue;
             }
             let y = h + abs;
@@ -790,6 +787,7 @@ mod tests {
             row_runs: crate::element_processing::buildings::no_row_runs(),
             streets: None,
             eras: None,
+            bridge_decks: None,
         };
         let mut args = args();
         args.interior = interior;
@@ -1091,6 +1089,7 @@ mod tests {
                 row_runs: crate::element_processing::buildings::no_row_runs(),
                 streets: None,
                 eras: None,
+                bridge_decks: None,
             };
             let mut args = args();
             args.interior = false;
@@ -1177,7 +1176,7 @@ mod tests {
             .enumerate()
             .map(|(i, &(x, z))| ProcessedNode {
                 id: i as u64,
-                tags: HashMap::new(),
+                tags: Default::default(),
                 x,
                 z,
             })

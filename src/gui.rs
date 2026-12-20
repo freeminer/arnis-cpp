@@ -2111,6 +2111,15 @@ fn remove_old_plan_masks(dir: &Path, max_age: std::time::Duration) {
 /// "cannot find" error on unsynced/placeholder files. Directories always open in Explorer.
 #[tauri::command]
 fn gui_show_in_folder(path: String) -> Result<(), String> {
+    show_in_file_manager(&path, false)
+}
+
+/// Shows `path` in the system file manager. With `select`, Windows opens the folder holding
+/// it with it highlighted, as Finder and Linux file managers always do; without, it opens a
+/// folder in place and a file with its app, a .mcworld with Minecraft.
+#[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+fn show_in_file_manager(path: &str, select: bool) -> Result<(), String> {
+    let path = path.to_string();
     #[cfg(target_os = "windows")]
     {
         // Explorer opens a file with its default app (e.g. .mcworld with Minecraft Bedrock) and a
@@ -2119,7 +2128,7 @@ fn gui_show_in_folder(path: String) -> Result<(), String> {
         let mut explorer = std::process::Command::new("explorer");
         // OneDrive files can be cloud placeholders / mid-sync that cannot be launched
         // ("Windows cannot find <path>"), so reveal-and-highlight instead of opening.
-        if path.to_lowercase().contains("onedrive") {
+        if select || path.to_lowercase().contains("onedrive") {
             explorer.arg("/select,");
         }
         explorer
@@ -2531,6 +2540,10 @@ fn piece_argv(args: &Args, world_path: &Path, flags: &[String]) -> Vec<std::ffi:
         ("--pedestrians", args.pedestrians),
     ];
     values.extend(switches.iter().filter(|f| f.1).map(|f| f.0.to_string()));
+    // Only when on, so a job started before the setting resumes without a changed one.
+    if args.flood_level > 0.0 {
+        values.push(format!("--flood-level={}", args.flood_level));
+    }
     if let Some(t) = args.timeout {
         values.push(format!("--timeout={}", t.as_secs()));
     }
@@ -2774,6 +2787,29 @@ fn uncached_error(uncached: &[String]) -> Option<String> {
     })
 }
 
+/// Shows a finished world in the file manager, highlighted in the folder that holds it, as
+/// Settings > Application asks. A world the run already showed there is not shown twice.
+fn reveal_finished_world(path: &Path, already_shown: bool) {
+    if already_shown {
+        return;
+    }
+    let Some(path) = path.to_str() else {
+        eprintln!("Warning: the world folder is not opened, its path is not valid text");
+        return;
+    };
+    if let Err(e) = show_in_file_manager(path, true) {
+        eprintln!("Warning: the world folder could not be opened: {e}");
+    }
+}
+
+/// Whether the run itself already showed `path` in the file manager
+/// (`data_processing::reveals_on_its_own`). On Windows its .mcworld was opened with Minecraft
+/// instead, so the file manager has not shown it yet.
+fn shown_by_run(path: &Path, format: WorldFormat) -> bool {
+    data_processing::reveals_on_its_own(path, format)
+        && !(cfg!(target_os = "windows") && format == WorldFormat::BedrockMcWorld)
+}
+
 /// The end of a `--prewarm` run: the caches are filled and no world is kept.
 fn prewarmed(args: &Args, bbox: LLBBox) -> Result<(), String> {
     if let Some(msg) = uncached_error(&crate::net::uncached()) {
@@ -2896,6 +2932,8 @@ fn gui_start_generation(
     hytale_save_path: String,
     world_scale: f64,
     height_multiplier: f64,
+    // Metres; missing reads as off.
+    flood_level: Option<f64>,
     ground_level: i32,
     generation_mode: String,
     winter_enabled: bool,
@@ -2956,8 +2994,11 @@ fn gui_start_generation(
     // The "Meld features" settings as CLI flags (`--name=value`); none when the switch is off.
     flags: Vec<String>,
     selection_shapes: Option<Vec<Vec<(f64, f64)>>>,
+    // Settings > Application; missing reads as off.
+    open_folder: Option<bool>,
 ) -> Result<(), String> {
     use progress::emit_gui_error;
+    let open_folder = open_folder.unwrap_or(false);
     use LLBBox;
     let is_new_world = owns_selected_world(is_new_world, one_world, &flags);
     // The street turn is measured once the map is parsed; until then the world is unturned.
@@ -3090,6 +3131,16 @@ fn gui_start_generation(
         }
     }
     if let Err(e) = crate::args::validate_height_multiplier(height_multiplier) {
+        emit_gui_error(&e);
+        return Err(e);
+    }
+    // A One World's areas would each flood on their own and meet at different levels.
+    let flood_level = if one_world {
+        0.0
+    } else {
+        flood_level.unwrap_or(0.0)
+    };
+    if let Err(e) = crate::args::validate_flood_level(flood_level) {
         emit_gui_error(&e);
         return Err(e);
     }
@@ -3285,6 +3336,7 @@ fn gui_start_generation(
                 downloader: "requests".to_string(),
                 scale: world_scale,
                 height_multiplier,
+                flood_level,
                 projection: crate::projection::ProjectionKind::Local,
                 one_world: false,
                 world_name: None,
@@ -3555,6 +3607,10 @@ fn gui_start_generation(
                     drop(_session_lock);
                     emit_gui_progress_update(100.0, "Done! World generation completed.");
                     println!("{}", "Done! World generation completed.".green().bold());
+                    // The pieces ran in processes of their own, which show nothing.
+                    if open_folder {
+                        reveal_finished_world(&world_path, false);
+                    }
                     return Ok(());
                 }
             }
@@ -3795,7 +3851,7 @@ fn gui_start_generation(
                     .map_err(|e| format!("Rotation failed: {e}"))?;
                 }
 
-                if let Err(e) = data_processing::generate_world_with_options(
+                let written = match data_processing::generate_world_with_options(
                     parsed_elements,
                     xzbbox,
                     bbox,
@@ -3806,9 +3862,12 @@ fn gui_start_generation(
                     osm_parser::PartGroups::new(),
                     osm_parser::RelationPartGroups::new(),
                 ) {
-                    emit_gui_error(&e);
-                    return Err(e);
-                }
+                    Ok(written) => written,
+                    Err(e) => {
+                        emit_gui_error(&e);
+                        return Err(e);
+                    }
+                };
                 crate::one_world::after_run(&args);
                 if let Some(g) = cleanup_guard.as_mut() {
                     g.disarm();
@@ -3818,6 +3877,9 @@ fn gui_start_generation(
                 drop(_session_lock);
                 emit_gui_progress_update(100.0, "Done! World generation completed.");
                 println!("{}", "Done! World generation completed.".green().bold());
+                if open_folder {
+                    reveal_finished_world(&written, shown_by_run(&written, world_format));
+                }
 
                 return Ok(());
             }
@@ -3897,7 +3959,7 @@ fn gui_start_generation(
                 crate::models_3d::catalogue::read_list_meanwhile();
             }
             if crate::models_3d::entries::active(&args) {
-                crate::models_3d::entries::read_list_meanwhile();
+                crate::models_3d::entries::read_list_meanwhile(bbox);
             }
             let (fetch_result, overture_data, ground) = off_worker(fetch_all);
 
@@ -4082,7 +4144,7 @@ fn gui_start_generation(
                         }
                     }
 
-                    if let Err(e) = data_processing::generate_world_with_options(
+                    let written = match data_processing::generate_world_with_options(
                         parsed_elements,
                         xzbbox,
                         bbox,
@@ -4093,11 +4155,14 @@ fn gui_start_generation(
                         part_groups,
                         relation_parts,
                     ) {
-                        eprintln!("World generation failed: {e}");
-                        send_log(LogLevel::Error, &format!("World generation failed: {e}"));
-                        emit_gui_error(&e);
-                        return Err(e);
-                    }
+                        Ok(written) => written,
+                        Err(e) => {
+                            eprintln!("World generation failed: {e}");
+                            send_log(LogLevel::Error, &format!("World generation failed: {e}"));
+                            emit_gui_error(&e);
+                            return Err(e);
+                        }
+                    };
                     crate::one_world::after_run(&args);
                     if let Some(g) = cleanup_guard.as_mut() {
                         g.disarm();
@@ -4107,6 +4172,9 @@ fn gui_start_generation(
                     drop(_session_lock);
                     emit_gui_progress_update(100.0, "Done! World generation completed.");
                     println!("{}", "Done! World generation completed.".green().bold());
+                    if open_folder {
+                        reveal_finished_world(&written, shown_by_run(&written, world_format));
+                    }
 
                     Ok(())
                 }

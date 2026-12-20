@@ -456,7 +456,7 @@ mod tests {
     fn poi(id: u64, x: i32, z: i32, tags: &[(&str, &str)]) -> ProcessedElement {
         ProcessedElement::Node(ProcessedNode {
             id,
-            tags: tag_map(tags),
+            tags: tag_map(tags).into(),
             x,
             z,
         })
@@ -519,6 +519,7 @@ mod tests {
             interior_uses: &index,
             streets: None,
             eras: None,
+            bridge_decks: None,
         };
         let args = interior_args();
         for e in elements {
@@ -1039,6 +1040,7 @@ mod tests {
             interior_uses: InteriorUseIndex::empty(),
             streets: None,
             eras: None,
+            bridge_decks: None,
         };
         generate_buildings(
             &mut editor,

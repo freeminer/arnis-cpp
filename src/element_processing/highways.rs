@@ -1959,6 +1959,22 @@ pub fn carve_highway_tunnel_interior(
                 for y in (cell.road_y + 1)..=top {
                     editor.set_block_absolute(AIR, cx, y, cz, Some(TUNNEL_CARVE), None);
                 }
+                // A cut through the surface takes what grew on it too.
+                if !editor.block_exists_absolute(cx, top, cz)
+                    && editor
+                        .get_block_absolute(cx, top + 1, cz)
+                        .is_some_and(crate::ground_decoration::is_undergrowth)
+                {
+                    editor.set_block_absolute(AIR, cx, top + 1, cz, None, Some(&[]));
+                    editor.set_block_absolute(
+                        AIR,
+                        cx,
+                        top + 2,
+                        cz,
+                        Some(crate::ground_decoration::STACKED_PLANT_PARTS),
+                        None,
+                    );
+                }
             }
         }
     }
@@ -2498,6 +2514,13 @@ fn generate_highways_internal(
             // Where the kerb along a street drops: crossings, and driveways and alleys meeting it.
             let crossing_way = way.tags.get("highway").map(String::as_str) == Some("service")
                 || crosses_the_road(&way.tags);
+            // Beside lowered streets, a footway crossing in the walkway grey is paved like the
+            // sidewalk it joins off the street, so its ends leave no dark patch by the curb.
+            let paved_ends = editor.lowers_streets()
+                && is_walkway(highway_type)
+                && highway_type != "pedestrian"
+                && crosses_the_road(&way.tags)
+                && block_types == [GRAY_CONCRETE];
             // Only what drives on or crosses a sunk street is drawn down with it; sidewalks,
             // cycle tracks and driveways keep their level and leave its cells to it.
             let sinks_with_street = (is_carriageway(highway_type) && highway_type != "service")
@@ -3084,8 +3107,15 @@ fn generate_highways_internal(
                                     // Track paint goes over asphalt whichever was laid first.
                                     let race =
                                         race_paint.and_then(|p| p.at(race_deck, set_x, set_z));
-                                    let effective_block = race
-                                        .unwrap_or_else(|| paving_block(set_x, set_z, block_types));
+                                    let on_street = editor.on_carriageway(set_x, set_z)
+                                        || editor.on_sunk_street(set_x, set_z);
+                                    let palette = if paved_ends && !on_street {
+                                        SIDEWALK_PAVING
+                                    } else {
+                                        block_types
+                                    };
+                                    let effective_block =
+                                        race.unwrap_or_else(|| paving_block(set_x, set_z, palette));
                                     // The parking rows outside the lanes stop at a
                                     // sidewalk mapped alongside, whichever is built first.
                                     let parking_row = !square_stamp
@@ -5408,29 +5438,39 @@ pub fn collect_road_and_carriageway_coords(
                 hold_around(&mut held, c, r);
             }
         }
-        let mut sunk = CoordinateBitmap::new(xzbbox);
         // A street through a building's passage sinks under it too, where its walls open.
-        for through in [false, true] {
-            stamp_highway_surfaces(
-                elements,
-                editor,
-                scale,
-                water_detail,
-                building_footprints,
-                Some(&paths),
-                |e| {
-                    matches!(e, ProcessedElement::Way(w)
-                        if ids.contains(&w.id) && under_a_building(&w.tags) == through)
-                },
-                false,
-                |_, x, z| {
-                    if (through || !building_footprints.contains(x, z)) && !held.contains(&(x, z)) {
-                        sunk.set(x, z);
-                    }
-                },
-                |_, _| {},
-            );
-        }
+        let sink_half = |parity: u64| {
+            let mut part = CoordinateBitmap::new(xzbbox);
+            for through in [false, true] {
+                stamp_highway_surfaces(
+                    elements,
+                    editor,
+                    scale,
+                    water_detail,
+                    building_footprints,
+                    Some(&paths),
+                    |e| {
+                        matches!(e, ProcessedElement::Way(w)
+                            if w.id % 2 == parity
+                                && ids.contains(&w.id)
+                                && under_a_building(&w.tags) == through)
+                    },
+                    false,
+                    |_, x, z| {
+                        if (through || !building_footprints.contains(x, z))
+                            && !held.contains(&(x, z))
+                        {
+                            part.set(x, z);
+                        }
+                    },
+                    |_, _| {},
+                );
+            }
+            part
+        };
+        let (mut sunk, odd) = rayon::join(|| sink_half(0), || sink_half(1));
+        sunk.union_with(&odd);
+        drop(odd);
         // A railway crossing at grade keeps the street at the rails' level.
         let crossing_run = ((30.0 * scale).round() as usize).max(6);
         let mut crossings = Vec::new();
@@ -5473,74 +5513,91 @@ pub fn collect_road_and_carriageway_coords(
                 }
             }
         }
-        // A sidewalk or cycle track mapped over the street's parking rows keeps the curb's
-        // level; only those in the lanes are left to the street.
-        let mut walked = Vec::new();
-        let mut beside = Vec::new();
-        stamp_highway_surfaces(
-            elements,
-            editor,
-            scale,
-            water_detail,
-            building_footprints,
-            Some(&paths),
-            |e| {
-                matches!(e, ProcessedElement::Way(w)
-                    if surface_highway_type(w).is_some_and(|t| !is_carriageway(t))
-                        && !crosses_the_road(&w.tags))
-            },
-            false,
-            |_, x, z| {
-                if sunk.contains(x, z) {
-                    walked.push((x, z));
-                } else if beside_sunk(&sunk, x, z) {
-                    beside.push(pack_xz(x, z));
-                }
-            },
-            |_, _| {},
-        );
-        // Driveways and alleys, never sunk, come down to the curb at the street too.
-        let mut drives = Vec::new();
-        stamp_highway_surfaces(
-            elements,
-            editor,
-            scale,
-            water_detail,
-            building_footprints,
-            Some(&paths),
-            |e| {
-                matches!(e, ProcessedElement::Way(w)
-                    if w.tags.get("highway").is_some_and(|h| h == "service"))
-            },
-            false,
-            |_, x, z| {
-                if !sunk.contains(x, z) && touches_sunk(&sunk, x, z) {
-                    drives.push(pack_xz(x, z));
-                }
-            },
-            |_, _| {},
-        );
-        // A crossing drawn at its own level beside the street is walked on there too.
-        stamp_highway_surfaces(
-            elements,
-            editor,
-            scale,
-            water_detail,
-            building_footprints,
-            Some(&paths),
-            |e| {
-                matches!(e, ProcessedElement::Way(w)
-                    if surface_highway_type(w).is_some_and(|t| !is_carriageway(t))
-                        && crosses_the_road(&w.tags))
-            },
-            false,
-            |_, x, z| {
-                if !sunk.contains(x, z) && beside_sunk(&sunk, x, z) {
-                    beside.push(pack_xz(x, z));
-                }
-            },
-            |_, _| {},
-        );
+        // The three passes below only read the sunk mask, each on a thread of its own.
+        let ((walked, mut beside), (drives, crossing_beside)) = {
+            let sunk = &sunk;
+            // A sidewalk or cycle track mapped over the street's parking rows keeps the curb's
+            // level; only those in the lanes are left to the street.
+            let walks = || {
+                let mut walked = Vec::new();
+                let mut beside = Vec::new();
+                stamp_highway_surfaces(
+                    elements,
+                    editor,
+                    scale,
+                    water_detail,
+                    building_footprints,
+                    Some(&paths),
+                    |e| {
+                        matches!(e, ProcessedElement::Way(w)
+                            if surface_highway_type(w).is_some_and(|t| !is_carriageway(t))
+                                && !crosses_the_road(&w.tags))
+                    },
+                    false,
+                    |_, x, z| {
+                        if sunk.contains(x, z) {
+                            walked.push((x, z));
+                        } else if beside_sunk(sunk, x, z) {
+                            beside.push(pack_xz(x, z));
+                        }
+                    },
+                    |_, _| {},
+                );
+                (walked, beside)
+            };
+            // Driveways and alleys, never sunk, come down to the curb at the street too.
+            let driveways = || {
+                let mut drives = Vec::new();
+                stamp_highway_surfaces(
+                    elements,
+                    editor,
+                    scale,
+                    water_detail,
+                    building_footprints,
+                    Some(&paths),
+                    |e| {
+                        matches!(e, ProcessedElement::Way(w)
+                            if w.tags.get("highway").is_some_and(|h| h == "service"))
+                    },
+                    false,
+                    |_, x, z| {
+                        if !sunk.contains(x, z) && touches_sunk(sunk, x, z) {
+                            drives.push(pack_xz(x, z));
+                        }
+                    },
+                    |_, _| {},
+                );
+                drives
+            };
+            // A crossing drawn at its own level beside the street is walked on there too.
+            let crossing_walks = || {
+                let mut beside = Vec::new();
+                stamp_highway_surfaces(
+                    elements,
+                    editor,
+                    scale,
+                    water_detail,
+                    building_footprints,
+                    Some(&paths),
+                    |e| {
+                        matches!(e, ProcessedElement::Way(w)
+                            if surface_highway_type(w).is_some_and(|t| !is_carriageway(t))
+                                && crosses_the_road(&w.tags))
+                    },
+                    false,
+                    |_, x, z| {
+                        if !sunk.contains(x, z) && beside_sunk(sunk, x, z) {
+                            beside.push(pack_xz(x, z));
+                        }
+                    },
+                    |_, _| {},
+                );
+                beside
+            };
+            rayon::join(walks, || rayon::join(driveways, crossing_walks))
+        };
+        // Sorted and deduplicated after the join, so the order they come in is no matter.
+        beside.extend(crossing_beside);
         (sunk, walked, beside, drives)
     };
     let (
@@ -6391,7 +6448,7 @@ mod tests {
         let way = |id: u64, tags: &[(&str, &str)], from: (i32, i32), to: (i32, i32)| {
             let node = |id: u64, (x, z): (i32, i32)| ProcessedNode {
                 id,
-                tags: HashMap::new(),
+                tags: Default::default(),
                 x,
                 z,
             };
@@ -6517,13 +6574,13 @@ mod tests {
             nodes: vec![
                 ProcessedNode {
                     id: 1,
-                    tags: HashMap::new(),
+                    tags: Default::default(),
                     x: 0,
                     z: 0,
                 },
                 ProcessedNode {
                     id: 2,
-                    tags: HashMap::new(),
+                    tags: Default::default(),
                     x: 9,
                     z: 9,
                 },
@@ -6661,13 +6718,13 @@ mod tests {
             nodes: vec![
                 ProcessedNode {
                     id: 1,
-                    tags: StdMap::new(),
+                    tags: Default::default(),
                     x: 10,
                     z: 50,
                 },
                 ProcessedNode {
                     id: 2,
-                    tags: StdMap::new(),
+                    tags: Default::default(),
                     x: 390,
                     z: 50,
                 },
@@ -6685,7 +6742,7 @@ mod tests {
                 .enumerate()
                 .map(|(i, &(x, z))| ProcessedNode {
                     id: 70 + i as u64,
-                    tags: StdMap::new(),
+                    tags: Default::default(),
                     x,
                     z,
                 })
@@ -7070,13 +7127,13 @@ mod tests {
             nodes: vec![
                 ProcessedNode {
                     id: 3,
-                    tags: StdMap::new(),
+                    tags: Default::default(),
                     x: 200,
                     z: 10,
                 },
                 ProcessedNode {
                     id: 4,
-                    tags: StdMap::new(),
+                    tags: Default::default(),
                     x: 200,
                     z: 90,
                 },
@@ -7118,13 +7175,13 @@ mod tests {
             nodes: vec![
                 ProcessedNode {
                     id: id * 10,
-                    tags: StdMap::new(),
+                    tags: Default::default(),
                     x: from.0,
                     z: from.1,
                 },
                 ProcessedNode {
                     id: id * 10 + 1,
-                    tags: StdMap::new(),
+                    tags: Default::default(),
                     x: to.0,
                     z: to.1,
                 },
@@ -7448,7 +7505,7 @@ mod tests {
                 .iter()
                 .map(|&(nid, x, z)| ProcessedNode {
                     id: nid,
-                    tags: StdMap::new(),
+                    tags: Default::default(),
                     x,
                     z,
                 })
@@ -7837,6 +7894,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_crossing_in_asphalt_is_paved_like_the_sidewalk_beside_lowered_streets() {
+        let xzbbox = XZBBox::rect_from_xz_lengths(200.0, 100.0).unwrap();
+        let road = way_through(
+            1,
+            &[(10, 10, 50), (2, 100, 50), (11, 190, 50)],
+            &[("highway", "secondary")],
+        );
+        let crossing = way_through(
+            2,
+            &[(20, 100, 30), (2, 100, 50), (21, 100, 70)],
+            &[
+                ("highway", "footway"),
+                ("footway", "crossing"),
+                ("surface", "asphalt"),
+            ],
+        );
+        let elements = [&road, &crossing].map(|w| ProcessedElement::Way(w.clone()));
+        // Without lowered streets the crossing keeps its grey.
+        let mut editor = test_editor(&xzbbox);
+        build_marked_ways(&mut editor, &[road.clone(), crossing.clone()]);
+        assert!(editor.check_for_block(100, 0, 31, Some(&[GRAY_CONCRETE])));
+        for order in [[road.clone(), crossing.clone()], [crossing, road]] {
+            let mut editor = test_editor(&xzbbox);
+            editor.set_sunk_streets(std::sync::Arc::new(CoordinateBitmap::new(&xzbbox)));
+            let coords = collect_road_and_carriageway_coords(
+                &elements,
+                &editor,
+                &xzbbox,
+                1.0,
+                Default::default(),
+                &CoordinateBitmap::new_empty(),
+                false,
+                None,
+            );
+            let lanes = std::sync::Arc::new(coords.carriageways);
+            editor.set_carriageway(std::sync::Arc::clone(&lanes));
+            build_marked_ways(&mut editor, &order);
+            let ends: Vec<i32> = (30..=70).filter(|&z| !lanes.contains(100, z)).collect();
+            assert!(!ends.is_empty());
+            for z in ends {
+                assert!(
+                    editor.check_for_block(100, 0, z, Some(SIDEWALK_PAVING)),
+                    "z={z}"
+                );
+            }
+            assert!(!(30..=70).any(|z| editor.check_for_block(100, 0, z, Some(&[GRAY_CONCRETE]))));
+        }
+    }
+
     fn straight_tunnel(tags: &[(&str, &str)]) -> ProcessedWay {
         let mut t = StdMap::new();
         for (k, v) in tags {
@@ -7847,13 +7954,13 @@ mod tests {
             nodes: vec![
                 ProcessedNode {
                     id: 1,
-                    tags: StdMap::new(),
+                    tags: Default::default(),
                     x: 10,
                     z: 50,
                 },
                 ProcessedNode {
                     id: 2,
-                    tags: StdMap::new(),
+                    tags: Default::default(),
                     x: 90,
                     z: 50,
                 },
@@ -7984,7 +8091,7 @@ mod tests {
                 .enumerate()
                 .map(|(i, &(x, z))| ProcessedNode {
                     id: 1 + (i as u64 % 4),
-                    tags: StdMap::new(),
+                    tags: Default::default(),
                     x,
                     z,
                 })
@@ -8072,7 +8179,7 @@ mod tests {
         let mut a = straight_tunnel(&[("highway", "residential"), ("tunnel", "yes")]);
         a.nodes[1] = ProcessedNode {
             id: 2,
-            tags: StdMap::new(),
+            tags: Default::default(),
             x: 50,
             z: 50,
         };
@@ -8080,13 +8187,13 @@ mod tests {
         b.id = 2;
         b.nodes[0] = ProcessedNode {
             id: 2,
-            tags: StdMap::new(),
+            tags: Default::default(),
             x: 50,
             z: 50,
         };
         b.nodes[1] = ProcessedNode {
             id: 3,
-            tags: StdMap::new(),
+            tags: Default::default(),
             x: 90,
             z: 50,
         };
@@ -8349,7 +8456,7 @@ mod tests {
             1,
             ProcessedNode {
                 id: 3,
-                tags: StdMap::new(),
+                tags: Default::default(),
                 x: 100,
                 z: 50,
             },
@@ -8401,7 +8508,7 @@ mod tests {
             1,
             ProcessedNode {
                 id: 3,
-                tags: StdMap::new(),
+                tags: Default::default(),
                 x: 100,
                 z: 50,
             },
@@ -8419,7 +8526,7 @@ mod tests {
             1,
             ProcessedNode {
                 id: 4,
-                tags: StdMap::new(),
+                tags: Default::default(),
                 x: 100,
                 z: 56,
             },
@@ -8459,7 +8566,7 @@ mod tests {
         for (id, x, z) in [(3, 100, 80), (4, 5, 80)] {
             bend.nodes.push(ProcessedNode {
                 id,
-                tags: StdMap::new(),
+                tags: Default::default(),
                 x,
                 z,
             });
@@ -8618,6 +8725,40 @@ mod tests {
             (TUNNEL_COVER_DROP, TUNNEL_COVER_DROP),
             "a road joining two portals descends into both and stays down between"
         );
+    }
+
+    /// Where the carve opens the surface, the grass on it goes as well; under a roof it stays.
+    #[test]
+    fn a_cut_through_the_surface_takes_its_grass() {
+        let xzbbox = XZBBox::rect_from_xz_lengths(40.0, 40.0).unwrap();
+        let mut editor = test_editor(&xzbbox);
+        let cell = |x: i32, carve_top: i32| HighwayTunnelCell {
+            x,
+            z: 20,
+            road_y: -3,
+            half_width: 0,
+            covered: false,
+            carve_top,
+            palette: &[GRAY_CONCRETE],
+            light: false,
+            faces: [None, None],
+        };
+        for x in [10, 20] {
+            for y in -4..0 {
+                editor.set_block_absolute(DIRT, x, y, 20, None, None);
+            }
+            editor.set_block_absolute(GRASS_BLOCK, x, 0, 20, None, None);
+            editor.set_block_absolute(GRASS, x, 1, 20, None, None);
+        }
+        carve_highway_tunnel_interior(&mut editor, &[cell(10, 0), cell(20, -1)]);
+        assert_eq!(editor.get_block_absolute(10, 0, 20), None);
+        assert_eq!(
+            editor.get_block_absolute(10, 1, 20),
+            None,
+            "grass over the cut"
+        );
+        assert_eq!(editor.get_block_absolute(20, 0, 20), Some(GRASS_BLOCK));
+        assert_eq!(editor.get_block_absolute(20, 1, 20), Some(GRASS));
     }
 
     /// A neighbour a block up the ramp carves through this cell's ceiling row, so the
@@ -9035,13 +9176,13 @@ mod tests {
             nodes: vec![
                 ProcessedNode {
                     id: 1,
-                    tags: StdMap::new(),
+                    tags: Default::default(),
                     x: a.0,
                     z: a.1,
                 },
                 ProcessedNode {
                     id: 2,
-                    tags: StdMap::new(),
+                    tags: Default::default(),
                     x: b.0,
                     z: b.1,
                 },
@@ -9859,7 +10000,7 @@ mod tests {
                 .enumerate()
                 .map(|(i, &(x, z))| ProcessedNode {
                     id: id * 100 + i as u64,
-                    tags: HashMap::new(),
+                    tags: Default::default(),
                     x,
                     z,
                 })

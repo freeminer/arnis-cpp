@@ -206,6 +206,8 @@
   "bedrock_save_path_desc": "Directorul în care se salvează fișierul .mcworld.",
   "luanti_save_path_desc": "Directorul în care se creează lumile Luanti.",
   "hytale_save_path_desc": "Directorul în care se creează lumile Hytale.",
+  "open_folder_when_done": "Deschide folderul la final",
+  "open_folder_when_done_desc": "Arată lumea nouă în managerul de fișiere după ce a fost generată.",
   "clear_tile_cache_desc": "Șterge dalele de hartă și texturile fațadelor din cache.",
   "disable_height_limit_desc": "Ridică limita de înălțime când zona are nevoie. Nu este compatibil cu Realms.",
   "aws_only_elevation_desc": "Sursă de altitudine mai veche și mai grosieră, utilă dacă sursa implicită nu funcționează.",
@@ -936,5 +938,11 @@
   "lidar_over_limit": "Datele laser au fost omise: zona are nevoie de circa {mb} MB, mai mult decât Limită de descărcare de {limit} MB. Mărește-o în Setări > Avansat > Date laser.",
   "lowered_streets": "Străzi coborâte",
   "lowered_streets_desc": "Străzile din oraș sunt cu un bloc sub trotuar, cu bordură.",
-  "lowered_streets_tip": "În zonele construite, străzile cu trotuar sunt cu un bloc mai jos decât acesta, mărginite de o bordură de piatră. Intrările în curți, parcările, podurile și drumurile de țară rămân la același nivel."
+  "lowered_streets_tip": "În zonele construite, străzile cu trotuar sunt cu un bloc mai jos decât acesta, mărginite de o bordură de piatră. Intrările în curți, parcările, podurile și drumurile de țară rămân la același nivel.",
+  "flood_level": "Nivelul inundației",
+  "flood_level_desc": "Ridică râurile, lacurile și marea, astfel încât terenurile joase să fie sub apă.",
+  "flood_level_tip": "Construiește lumea inundată: râurile, lacurile și marea stau cu atâția metri mai sus și umplu terenurile joase din jur, inclusiv clădirile. Dealurile și digurile rezistă până când apa trece peste ele.",
+  "flood_level_off": "Dezactivat",
+  "flood_level_value": "+{n} m",
+  "flood_dry": "Nivelul inundației: aici nu există niciun râu, lac sau mare destul de mare din care să crească apa, așa că lumea rămâne uscată."
 }

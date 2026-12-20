@@ -482,6 +482,34 @@ fn a_plan_is_kept_for_its_ring_in_this_run_only() {
     assert!(plan_for(990_002).is_none());
 }
 
+// Trees keep off what a kept relief lays, its raised parts too, and the block round it.
+#[test]
+fn a_kept_relief_holds_the_columns_it_lays_and_the_block_round_them() {
+    let part = r#", "parts": [{"kind": "tower", "u0": 4, "y0": 9, "d_front": 8, "size": [3, 2, 2],
+        "cells": [12, 2]}]"#;
+    let r = Arc::new(Relief::read(&gz(&relief_text(15, 15.0, part)), true).unwrap());
+    let d_max = r.d_max;
+    let (front, nodes, ring) = wall(15.0, 0.0);
+    let p = Plan::new(r, &front, &nodes, &ring).unwrap();
+    let w = laid(&p);
+    let (face, c) = (p.shown()[0].t, p.shown()[0].c);
+    assert!(
+        w.keys().any(|&(_, _, z)| z > face + d_max + 1),
+        "the part stands out"
+    );
+    keep(990_003, p);
+    let masks = held_masks();
+    assert_eq!(masks.len(), 1);
+    let held = |x: i32, z: i32| masks[0].contains(x, z);
+    for &(x, _, z) in w.keys() {
+        let round = (-1..=1).flat_map(|dx| (-1..=1).map(move |dz| (x + dx, z + dz)));
+        assert!(round.into_iter().all(|(x, z)| held(x, z)), "{x} {z}");
+    }
+    assert!(held(c, face + d_max + 1) && !held(c, face + d_max + 2));
+    next_run();
+    assert!(held_masks().is_empty());
+}
+
 /// Every cell a building with a relief lays into an editor over `area`, with its states.
 fn building_cells(
     area: (i32, i32, i32, i32),
@@ -511,6 +539,7 @@ fn building_cells(
         interior_uses: crate::element_processing::subprocessor::interior::InteriorUseIndex::empty(),
         streets: None,
         eras: None,
+        bridge_decks: None,
     };
     buildings::generate_buildings(&mut editor, way, &args, None, None, &ctx, way.id);
     let mut cells = HashMap::new();
@@ -539,7 +568,7 @@ fn a_building_cut_by_a_tile_line_lays_the_same_cells_on_either_side() {
             .enumerate()
             .map(|(i, &(x, z))| ProcessedNode {
                 id: id * 10 + (i % 4) as u64,
-                tags: HashMap::new(),
+                tags: Default::default(),
                 x,
                 z,
             })
@@ -766,7 +795,7 @@ fn before_a_laid_relief_no_door_footing_awning_or_sign_of_the_generator_stays() 
             .enumerate()
             .map(|(i, &(x, z))| ProcessedNode {
                 id: id * 10 + (i % 4) as u64,
-                tags: HashMap::new(),
+                tags: Default::default(),
                 x,
                 z,
             })
@@ -940,7 +969,7 @@ fn the_relief_repaints_the_wall_ring_and_leaves_floors_and_furniture_inside() {
             .enumerate()
             .map(|(i, &(x, z))| ProcessedNode {
                 id: id * 10 + (i % 4) as u64,
-                tags: HashMap::new(),
+                tags: Default::default(),
                 x,
                 z,
             })

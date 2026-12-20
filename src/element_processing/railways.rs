@@ -1164,7 +1164,7 @@ fn rail_deck_cells(
     sides: &[[RailDeckSide; 2]],
 ) -> Vec<((i32, i32), usize)> {
     // Nearest centerline cell, so a column on a ramp gets one deck height.
-    let mut nearest: HashMap<(i32, i32), (i32, usize)> = HashMap::new();
+    let mut nearest: FnvHashMap<(i32, i32), (i32, usize)> = FnvHashMap::default();
     for (i, &(x, z)) in points.iter().enumerate() {
         let r = sides[i][0].reach().max(sides[i][1].reach()).ceil() as i32;
         for dx in -r..=r {
@@ -1404,15 +1404,20 @@ fn generate_rail_bridge(
     let path: Vec<BridgePathSample> = (0..total)
         .map(|i| (points[i].0, ys[i], points[i].1, perps[i]))
         .collect();
-    decorate_rail_bridge_above_deck(
-        editor,
-        style,
-        &path,
-        RAIL_DECK_HALF_WIDTH - 1,
-        open,
-        deck.start_is_boundary,
-        deck.end_is_boundary,
-    );
+    // Where it runs with a road hanging from mapped towers, their cables carry it too.
+    let hung = |i: usize| deck.hung.get(i).copied().unwrap_or(false);
+    let under_cables = (0..total).filter(|&i| hung(i)).count() * 4 >= total;
+    if !under_cables {
+        decorate_rail_bridge_above_deck(
+            editor,
+            style,
+            &path,
+            RAIL_DECK_HALF_WIDTH - 1,
+            open,
+            deck.start_is_boundary,
+            deck.end_is_boundary,
+        );
+    }
 
     // Curbs and railings on the open sides, stepped so the railing stays joined.
     let (curb, railing) = rail_deck_edge(style);
@@ -1502,8 +1507,8 @@ fn generate_rail_bridge(
     }
 
     // Piers on a world grid, so the piers of parallel tracks line up.
-    let cables_carry_deck =
-        support.cables_carry_deck(total, deck.start_is_boundary, deck.end_is_boundary);
+    let cables_carry_deck = !under_cables
+        && support.cables_carry_deck(total, deck.start_is_boundary, deck.end_is_boundary);
     let interval = if cables_carry_deck {
         0
     } else {
@@ -1517,6 +1522,7 @@ fn generate_rail_bridge(
         let key = |(x, z): (i32, i32)| if along_x { x } else { z };
         if key(points[i]).rem_euclid(interval) != 0
             || (i > 0 && key(points[i - 1]) == key(points[i]))
+            || hung(i)
         {
             continue;
         }
@@ -2281,7 +2287,11 @@ pub fn clear_rail_gauge(editor: &mut WorldEditor, building_footprints: &Coordina
                     continue;
                 }
                 for dy in 0..=GAUGE_HEIGHT {
-                    let clears = if dy == 0 {
+                    // Wood under a rail is a sleeper of a deck climbing beside this one.
+                    let sleeper = editor
+                        .get_block_absolute(x + dx, y + dy + 1, z + dz)
+                        .is_some_and(|b| b.name().ends_with("rail"));
+                    let clears = if dy == 0 || sleeper {
                         GAUGE_LEAVES
                     } else {
                         &leaves_and_wood[..]
@@ -2393,7 +2403,7 @@ mod tests {
     fn track_along(id: u64, z: i32, tags: &[(&str, &str)]) -> ProcessedElement {
         let node = |i: u64, x: i32| ProcessedNode {
             id: id * 10 + i,
-            tags: HashMap::new(),
+            tags: Default::default(),
             x,
             z,
         };
@@ -2596,9 +2606,11 @@ mod tests {
                 editor.set_block_absolute(OAK_LEAVES, 21, y, 20 + dz, None, None);
             }
         }
-        // A branch over the track, and a deck's sleeper beside the rail.
+        // A branch over the track, a deck's sleeper beside the rail and one a step up with its rail.
         editor.set_block_absolute(OAK_LOG, 20, 3, 21, None, Some(&[]));
         editor.set_block_absolute(OAK_LOG, 20, 1, 19, None, Some(&[]));
+        editor.set_block_absolute(OAK_LOG, 21, 2, 19, None, Some(&[]));
+        editor.set_block_absolute(RAIL_EAST_WEST, 21, 3, 19, None, Some(&[]));
         let mut houses = CoordinateBitmap::new(&xzbbox);
         houses.set(21, 21);
         clear_rail_gauge(&mut editor, &houses);
@@ -2613,6 +2625,7 @@ mod tests {
         assert!(!open(&editor, 20, 2 + GAUGE_HEIGHT, 20));
         assert!(!open(&editor, 20, 3, 22));
         assert!(open(&editor, 20, 1, 21) && !open(&editor, 20, 1, 19));
+        assert_eq!(editor.get_block_absolute(21, 2, 19), Some(OAK_LOG));
         assert!(!open(&editor, 21, 3, 21) && open(&editor, 21, 3, 20));
         assert!(editor.take_laid_rails().is_empty());
     }
@@ -2628,13 +2641,13 @@ mod tests {
             nodes: vec![
                 ProcessedNode {
                     id: 1,
-                    tags: HashMap::new(),
+                    tags: Default::default(),
                     x: 20,
                     z: 50,
                 },
                 ProcessedNode {
                     id: 2,
-                    tags: HashMap::new(),
+                    tags: Default::default(),
                     x: 60,
                     z: 50,
                 },
@@ -3228,7 +3241,7 @@ mod tests {
         }
         let node = |id: u64, x: i32, z: i32| ProcessedNode {
             id,
-            tags: HashMap::new(),
+            tags: Default::default(),
             x,
             z,
         };

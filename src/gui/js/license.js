@@ -141,6 +141,10 @@ export const licenseText = `
 <div class="credit">
 <h4>DejaVu Sans Bold</h4>
 <p>In-world signage (street names, shop signs, boards) is lettered with bitmap atlases rasterized from <a href="https://dejavu-fonts.github.io/" target="_blank" rel="noopener noreferrer">DejaVu Sans Bold</a>. DejaVu changes are in the public domain; the Bitstream Vera glyphs are &copy; 2003 Bitstream, Inc., under the <a href="https://dejavu-fonts.github.io/License.html" target="_blank" rel="noopener noreferrer">Bitstream Vera Fonts license</a>.</p>
+<h4>Overpass</h4>
+<p>Motorway guide signs are lettered with bitmap atlases rasterized from <a href="https://github.com/RedHatOfficial/Overpass" target="_blank" rel="noopener noreferrer">Overpass</a> Bold, &copy; 2021 The Overpass Project Authors, under the <a href="https://openfontlicense.org/" target="_blank" rel="noopener noreferrer">SIL Open Font License 1.1</a>.</p>
+<h4>Natural Earth</h4>
+<p>The country a world lies in, which picks its road sign style, is read from <a href="https://www.naturalearthdata.com/" target="_blank" rel="noopener noreferrer">Natural Earth</a>'s 1:110m country borders, in the public domain.</p>
 </div>
 <div class="credit">
 <h4>Schematic Tree Models</h4>
@@ -167,7 +171,11 @@ Aeroplanes and jet bridge by French_Prod</p>
 </div>
 <div class="credit">
 <h4>Landmark Models</h4>
-<p>The bundled landmark models are built by the Arnis project. Their shapes and heights are measured from open survey data: the Bavarian laser scans and DOP20 aerial photos (Olympiapark M&uuml;nchen), &copy; Bayerische Vermessungsverwaltung &ndash; <a href="https://www.geodaten.bayern.de" target="_blank" rel="noopener noreferrer">www.geodaten.bayern.de</a>, <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a>; IGN <a href="https://geoservices.ign.fr/lidarhd" target="_blank" rel="noopener noreferrer">LiDAR HD</a> (Eiffel Tower, Arc de Triomphe), &copy; IGN, Licence Ouverte 2.0; USGS 3DEP laser scans (Gateway Arch, Space Needle, Mount Rushmore), public domain; Environment Agency LiDAR (Elizabeth Tower, Stonehenge), &copy; Environment Agency, contains public sector information licensed under the <a href="https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/" target="_blank" rel="noopener noreferrer">Open Government Licence v3.0</a>; Hamburg's laser surface model (Elbphilharmonie), &copy; Freie und Hansestadt Hamburg, LGV, <a href="https://www.govdata.de/dl-de/by-2-0" target="_blank" rel="noopener noreferrer">dl-de/by-2-0</a>; Berlin's surface model and LoD2 buildings (Reichstagsgeb&auml;ude), Geoportal Berlin. Outlines and positions &copy; OpenStreetMap contributors. The Cristo Redentor statue is voxelized from a mesh by louis-e (CC BY 4.0).</p>
+<p>The bundled landmark models are built by the Arnis project. Their shapes and heights are measured from open survey data: the Bavarian laser scans and DOP20 aerial photos (Olympiapark M&uuml;nchen), &copy; Bayerische Vermessungsverwaltung &ndash; <a href="https://www.geodaten.bayern.de" target="_blank" rel="noopener noreferrer">www.geodaten.bayern.de</a>, <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a>; IGN <a href="https://geoservices.ign.fr/lidarhd" target="_blank" rel="noopener noreferrer">LiDAR HD</a> (Eiffel Tower, Arc de Triomphe), &copy; IGN, Licence Ouverte 2.0; USGS 3DEP laser scans (Gateway Arch, Space Needle, Mount Rushmore), public domain; Environment Agency LiDAR (Elizabeth Tower, Stonehenge), &copy; Environment Agency, contains public sector information licensed under the <a href="https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/" target="_blank" rel="noopener noreferrer">Open Government Licence v3.0</a>; Hamburg's laser surface model (Elbphilharmonie), &copy; Freie und Hansestadt Hamburg, LGV, <a href="https://www.govdata.de/dl-de/by-2-0" target="_blank" rel="noopener noreferrer">dl-de/by-2-0</a>; Berlin's surface model and LoD2 buildings (Reichstagsgeb&auml;ude), Geoportal Berlin. Outlines and positions &copy; OpenStreetMap contributors. The Cristo Redentor statue is voxelized from a mesh by louis-e (CC BY 4.0); its outline and arms are measured from a photograph by Arne M&uuml;seler (Wikimedia Commons, <a href="https://creativecommons.org/licenses/by-sa/3.0/de/" target="_blank" rel="noopener noreferrer">CC BY-SA 3.0 DE</a>), and its terrace is measured from the orthophotos and laser terrain model of the Instituto Pereira Passos, Rio de Janeiro. The Taj Mahal follows the survey by Koch and Barraud (E. Koch, The Complete Taj Mahal, 2006), with heights measured from a photograph by A.Savin (Wikimedia Commons, Free Art License). The Parthenon follows OpenStreetMap's 3D building parts and the dimensions of the published survey, checked against the Hellenic Cadastre orthophoto. The Arc de Triomphe's elevations follow the 1838 survey in the Allgemeine Bauzeitung. From the photographs and surveys only measurements are taken.</p>
+</div>
+<div class="credit">
+<h4>Sounds</h4>
+<p>The police siren is a two-tone signal synthesized by the Arnis project; it is no recording.</p>
 </div>
 <div class="credit">
 <h4>ImmersiveMap Building Models</h4>
@@ -175,7 +183,7 @@ Aeroplanes and jet bridge by French_Prod</p>
 </div>
 <div class="credit">
 <h4>Building Entries</h4>
-<p>For some notable buildings Arnis reads how to build them from a list the Arnis project publishes: facts about the building such as its storeys, wall and roof, and for some of them the whole building drawn block by block. The entries are made by the project from OpenStreetMap data and from photographs under free licences; every entry names its sources, and the generation log prints them for each entry a world uses. With 3D models on, Arnis looks for the list at most once a day and downloads a drawing only for an area that holds its building, in a world turned as the drawing is.</p>
+<p>For some notable buildings Arnis reads how to build them from a list the Arnis project publishes: facts about the building such as its storeys, wall and roof, and for some of them the whole building drawn block by block. The entries are made by the project from OpenStreetMap data and from photographs under free licences; every entry names its sources, and the generation log prints them for each entry a world uses. With 3D models on, Arnis asks only for the entries of the area it generates, each part at most once a day, and downloads a drawing only for an area that holds its building, in a world turned as the drawing is.</p>
 </div>
 <div id="license-runtime-credits" class="credits-runtime"></div>
 </div>
@@ -252,6 +260,11 @@ Aeroplanes and jet bridge by French_Prod</p>
 <p>© jQuery Foundation and contributors. MIT.</p>
 </div>
 </div>
+</section>
+
+<section class="credits-section">
+<h3>Building Data</h3>
+<p class="credits-intro">The data Arnis fetches for detailed buildings is published by the Arnis project under its own terms, not under the license of the source code. You are free to use it through Arnis and its forks, and for videos and non-commercial projects, but not for commercial services. Full terms: <a href="https://tiles.arnisproject.com/entries/v1/TERMS.txt" target="_blank" rel="noopener noreferrer">tiles.arnisproject.com/entries/v1/TERMS.txt</a>.</p>
 </section>
 
 <section class="credits-section">

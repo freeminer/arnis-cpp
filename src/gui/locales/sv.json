@@ -206,6 +206,8 @@
   "bedrock_save_path_desc": "Mapp där .mcworld-filen sparas.",
   "luanti_save_path_desc": "Mapp där nya Luanti-världar skapas.",
   "hytale_save_path_desc": "Mapp där nya Hytale-världar skapas.",
+  "open_folder_when_done": "Öppna mappen när den är klar",
+  "open_folder_when_done_desc": "Visar den nya världen i filhanteraren när den har genererats.",
   "clear_tile_cache_desc": "Radera cachade kartplattor och fasadtexturer.",
   "disable_height_limit_desc": "Höjer höjdgränsen när området behöver det. Inte för Realms.",
   "aws_only_elevation_desc": "Äldre, grövre höjdkälla om standardkällan inte fungerar.",
@@ -936,5 +938,11 @@
   "lidar_over_limit": "Laserdata hoppades över: området behöver omkring {mb} MB, mer än Nedladdningsgräns på {limit} MB. Höj den under Anpassningsinställningar > Avancerat > Laserdata.",
   "lowered_streets": "Sänkta gator",
   "lowered_streets_desc": "Gatorna i stan ligger ett block under trottoaren, med kantsten.",
-  "lowered_streets_tip": "I bebyggda områden ligger gator med trottoar ett block lägre än trottoaren, med kantsten. Infarter, parkeringar, broar och landsvägar förblir plana."
+  "lowered_streets_tip": "I bebyggda områden ligger gator med trottoar ett block lägre än trottoaren, med kantsten. Infarter, parkeringar, broar och landsvägar förblir plana.",
+  "flood_level": "Översvämningsnivå",
+  "flood_level_desc": "Höjer floder, sjöar och havet så att låglandet hamnar under vatten.",
+  "flood_level_tip": "Bygger världen översvämmad: floder, sjöar och havet står så många meter högre och fyller den låga marken runt dem, även byggnader. Åsar och vallar håller tills vattnet går över dem.",
+  "flood_level_off": "Av",
+  "flood_level_value": "+{n} m",
+  "flood_dry": "Översvämningsnivå: här finns ingen flod, sjö eller hav som är stort nog att stiga från, så världen förblir torr."
 }

@@ -74,6 +74,8 @@ If you are using Nix, you can run the program directly with `nix run github:loui
 
 Arnis has been recognized in various academic and press publications after gaining more attention in December 2024.
 
+[GitHub: Arnis turns any place on Earth into a Minecraft world](https://blog.github.com/open-source/maintainers/arnis-turns-any-place-on-earth-into-a-minecraft-world) [(Film)](https://www.youtube.com/watch?v=kyWeV-o1hDE)
+
 [Building realistic Minecraft worlds with Open Data on AWS: How Arnis uses elevation datasets at scale](https://aws.amazon.com/de/blogs/publicsector/building-realistic-minecraft-worlds-with-open-data-on-aws-how-arnis-uses-elevation-datasets-at-scale/)
 
 [Floodcraft: Game-based Interactive Learning Environment using Minecraft for Flood Mitigation and Preparedness for K-12 Education](https://www.researchgate.net/publication/384644535_Floodcraft_Game-based_Interactive_Learning_Environment_using_Minecraft_for_Flood_Mitigation_and_Preparedness_for_K-12_Education)
@@ -110,6 +112,8 @@ See the License for the specific language governing permissions and
 limitations under the License.[^3]
 
 The Luanti block-name mapping in `src/luanti_block_map.rs` is derived from [MC2MT](https://github.com/rollerozxa/MC2MT) by rollerozxa and is licensed under the GNU Lesser General Public License v2.1 or later. The full attribution and license header are preserved in that file.
+
+The building data Arnis fetches for detailed buildings is not covered by this license; it is published under its own terms: https://tiles.arnisproject.com/entries/v1/TERMS.txt
 
 Hytale is a trademark of Hypixel Studios. Arnis is not affiliated with or endorsed by Hypixel Studios.
 

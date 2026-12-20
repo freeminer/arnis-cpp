@@ -20,6 +20,7 @@ pub use hytale::HYTALE_MAX_Y;
 
 pub mod bedrock;
 mod bedrock_entities;
+mod flood;
 
 pub(crate) use common::WorldToModify;
 #[cfg(test)]
@@ -169,6 +170,7 @@ fn json_string(s: &str) -> String {
 
 /// One placed item frame, as read back by tests.
 #[cfg(test)]
+#[derive(Debug)]
 pub struct PlacedFrame {
     pub x: i32,
     pub y: i32,
@@ -349,6 +351,8 @@ pub struct WorldEditor<'a> {
     pistes: Option<Arc<crate::element_processing::pistes::PisteIndex>>,
     /// Mapped water the measured trees keep clear of (see `tree_keep_clear`).
     tree_keep_clear: Option<Arc<crate::floodfill_cache::CoordinateBitmap>>,
+    /// Columns a placed drawing or laid relief holds and the block round them, which trees keep out of.
+    drawn: Option<Arc<crate::floodfill_cache::HeldColumns>>,
     /// The bed of track laid at grade, ballast on either side of the rails.
     rail_bed: Option<Arc<crate::floodfill_cache::CoordinateBitmap>>,
     /// Stations laid out for the whole area, shared with the tile editors.
@@ -392,6 +396,8 @@ pub struct WorldEditor<'a> {
     /// Columns the ships and the walkers need read before their region is written out.
     water_probe: Option<Arc<crate::water_probe::WaterProbe>>,
     walk_probe: Option<Arc<crate::water_probe::WalkProbe>>,
+    /// `--flood-level`: the water each region fills as it is written.
+    flood: Option<Arc<crate::flood::FloodMap>>,
     /// Regions already streamed to disk and evicted; writes to them are dropped
     /// by the set_block guard so eviction can't be resurrected (stream-to-disk).
     flushed_regions: FnvHashSet<(i32, i32)>,
@@ -516,6 +522,7 @@ impl<'a> WorldEditor<'a> {
             clear_corridors: None,
             pistes: None,
             tree_keep_clear: None,
+            drawn: None,
             rail_bed: None,
             stations: None,
             laid_rails: Vec::new(),
@@ -533,6 +540,7 @@ impl<'a> WorldEditor<'a> {
             furniture: Vec::new(),
             rail_heights: None,
             water_probe: None,
+            flood: None,
             walk_probe: None,
             flushed_regions: FnvHashSet::default(),
             ground_origin_x: xzbbox.min_x(),
@@ -620,6 +628,7 @@ impl<'a> WorldEditor<'a> {
             clear_corridors: None,
             pistes: None,
             tree_keep_clear: None,
+            drawn: None,
             rail_bed: None,
             stations: None,
             laid_rails: Vec::new(),
@@ -637,6 +646,7 @@ impl<'a> WorldEditor<'a> {
             furniture: Vec::new(),
             rail_heights: None,
             water_probe: None,
+            flood: None,
             walk_probe: None,
             flushed_regions: FnvHashSet::default(),
             ground_origin_x: xzbbox.min_x(),
@@ -724,6 +734,7 @@ impl<'a> WorldEditor<'a> {
             clear_corridors: None,
             pistes: None,
             tree_keep_clear: None,
+            drawn: None,
             rail_bed: None,
             stations: None,
             laid_rails: Vec::new(),
@@ -741,6 +752,7 @@ impl<'a> WorldEditor<'a> {
             furniture: Vec::new(),
             rail_heights: None,
             water_probe: None,
+            flood: None,
             walk_probe: None,
             flushed_regions: FnvHashSet::default(),
             ground_origin_x: xzbbox.min_x(),
@@ -1157,6 +1169,16 @@ impl<'a> WorldEditor<'a> {
     /// and tile editors); only a run with measured trees sets it.
     pub fn set_tree_keep_clear(&mut self, map: Arc<crate::floodfill_cache::CoordinateBitmap>) {
         self.tree_keep_clear = Some(map);
+    }
+
+    /// Sets the columns drawings and reliefs hold (shared across the main and tile editors).
+    pub fn set_drawn(&mut self, map: Arc<crate::floodfill_cache::HeldColumns>) {
+        self.drawn = Some(map);
+    }
+
+    /// Whether a drawing or relief, or the block round it, holds column (x, z).
+    pub fn in_drawn(&self, x: i32, z: i32) -> bool {
+        self.drawn.as_ref().is_some_and(|d| d.contains(x, z))
     }
 
     /// Sets the bed of track laid at grade (shared across the main and tile
@@ -1986,13 +2008,9 @@ impl<'a> WorldEditor<'a> {
         let mut out = Vec::new();
         for region in self.world.regions.values() {
             for chunk in region.chunks.values() {
-                let Some(Value::List(entities)) = chunk.other.get("entities") else {
-                    continue;
-                };
-                for entity in entities {
-                    let Value::Compound(e) = entity else { continue };
+                for e in chunk.decoded_entities().expect("entities read back") {
                     if matches!(e.get("id"), Some(Value::String(id)) if id == kind) {
-                        out.push(e.clone());
+                        out.push(e);
                     }
                 }
             }
@@ -2031,24 +2049,8 @@ impl<'a> WorldEditor<'a> {
         };
         let (rx, rz, down_dy, floor_rz) = Self::panel_axes(facing);
         // Every tile must be placeable before any is written.
-        for r in 0..entry.rows as i32 {
-            for c in 0..entry.cols as i32 {
-                let (hx, hy, hz) = if facing <= 1 {
-                    (bx + rx * c, abs_y, bz + floor_rz * r)
-                } else {
-                    (bx + rx * c, abs_y + down_dy * r, bz + rz * c)
-                };
-                let (fx, fy, fz) = Self::decal_frame_cell(hx, hy, hz, facing);
-                if !self.xzbbox.contains(&XZPoint::new(fx, fz)) || self.is_region_flushed(fx, fz) {
-                    return false;
-                }
-                if fy - self.get_absolute_y(fx, 0, fz) < 1 || !self.cell_is_open(fx, fy, fz) {
-                    return false;
-                }
-                if require_hosts && self.cell_is_open(hx, hy, hz) {
-                    return false;
-                }
-            }
+        if !self.decal_panel_fits_hosts(bx, abs_y, bz, facing, key, require_hosts) {
+            return false;
         }
         for r in 0..entry.rows as i32 {
             for c in 0..entry.cols as i32 {
@@ -2067,6 +2069,54 @@ impl<'a> WorldEditor<'a> {
                     glow,
                     false,
                 );
+            }
+        }
+        true
+    }
+
+    /// Whether `place_decal_panel` would hang the panel, its hosts not built yet: for a
+    /// caller to check before it builds them.
+    pub fn decal_panel_fits(
+        &self,
+        bx: i32,
+        abs_y: i32,
+        bz: i32,
+        facing: i8,
+        key: &crate::decals::DecalKey,
+    ) -> bool {
+        self.decal_panel_fits_hosts(bx, abs_y, bz, facing, key, false)
+    }
+
+    fn decal_panel_fits_hosts(
+        &self,
+        bx: i32,
+        abs_y: i32,
+        bz: i32,
+        facing: i8,
+        key: &crate::decals::DecalKey,
+        require_hosts: bool,
+    ) -> bool {
+        let Some(entry) = self.signage().and_then(|s| s.registry.get(key)) else {
+            return false;
+        };
+        let (rx, rz, down_dy, floor_rz) = Self::panel_axes(facing);
+        for r in 0..entry.rows as i32 {
+            for c in 0..entry.cols as i32 {
+                let (hx, hy, hz) = if facing <= 1 {
+                    (bx + rx * c, abs_y, bz + floor_rz * r)
+                } else {
+                    (bx + rx * c, abs_y + down_dy * r, bz + rz * c)
+                };
+                let (fx, fy, fz) = Self::decal_frame_cell(hx, hy, hz, facing);
+                if !self.xzbbox.contains(&XZPoint::new(fx, fz)) || self.is_region_flushed(fx, fz) {
+                    return false;
+                }
+                if fy - self.get_absolute_y(fx, 0, fz) < 1 || !self.cell_is_open(fx, fy, fz) {
+                    return false;
+                }
+                if require_hosts && self.cell_is_open(hx, hy, hz) {
+                    return false;
+                }
             }
         }
         true
@@ -2112,11 +2162,7 @@ impl<'a> WorldEditor<'a> {
         let mut out = Vec::new();
         for region in self.world.regions.values() {
             for chunk in region.chunks.values() {
-                let Some(Value::List(entities)) = chunk.other.get("entities") else {
-                    continue;
-                };
-                for entity in entities {
-                    let Value::Compound(e) = entity else { continue };
+                for e in chunk.decoded_entities().expect("entities read back") {
                     let is_frame = matches!(e.get("id"), Some(Value::String(id))
                         if id == "minecraft:item_frame" || id == "minecraft:glow_item_frame");
                     if !is_frame {
@@ -2232,6 +2278,7 @@ impl<'a> WorldEditor<'a> {
             return Ok(false);
         }
         if self.world.regions.contains_key(&(rx, rz)) {
+            self.flood_region(rx, rz);
             self.probe_region(rx, rz);
         }
         let Some(region) = self.world.regions.remove(&(rx, rz)) else {
@@ -2497,6 +2544,11 @@ impl<'a> WorldEditor<'a> {
     /// Has the columns the ships need read as each region is finished.
     pub fn set_water_probe(&mut self, probe: Arc<crate::water_probe::WaterProbe>) {
         self.water_probe = Some(probe);
+    }
+
+    /// Floods each region as it is written, from `map`.
+    pub fn set_flood(&mut self, map: Arc<crate::flood::FloodMap>) {
+        self.flood = Some(map);
     }
 
     /// Has the columns the walkers need read as each region is finished.
@@ -3302,17 +3354,7 @@ impl<'a> WorldEditor<'a> {
 
         let region = self.world.get_or_create_region(region_x, region_z);
         let chunk = region.get_or_create_chunk(chunk_x & 31, chunk_z & 31);
-
-        match chunk.other.entry("entities".to_string()) {
-            Entry::Occupied(mut entry) => {
-                if let Value::List(list) = entry.get_mut() {
-                    list.push(Value::Compound(entity));
-                }
-            }
-            Entry::Vacant(entry) => {
-                entry.insert(Value::List(vec![Value::Compound(entity)]));
-            }
-        }
+        chunk.entities.push(common::PackedEntity::new(entity));
     }
 
     /// Places a chest with the provided items at the given coordinates (ground-relative Y).
@@ -3860,6 +3902,7 @@ impl<'a> WorldEditor<'a> {
             }
         );
 
+        self.flood_resident();
         self.probe_resident();
         // Compact sections before saving: collapses uniform mixed sections back to
         // Uniform and repacks any overflowed direct sections that fit a palette again.
@@ -4587,11 +4630,7 @@ mod eviction_guard_tests {
         let mut uuids: Vec<Vec<i32>> = Vec::new();
         for region in editor.world.regions.values() {
             for chunk in region.chunks.values() {
-                let Some(Value::List(entities)) = chunk.other.get("entities") else {
-                    continue;
-                };
-                for e in entities {
-                    let Value::Compound(m) = e else { continue };
+                for m in chunk.decoded_entities().expect("entities read back") {
                     if let Some(Value::IntArray(u)) = m.get("UUID") {
                         uuids.push(u.iter().copied().collect());
                     }

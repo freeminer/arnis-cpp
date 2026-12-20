@@ -266,6 +266,7 @@ fn building_context<'a>(
     relation_part_groups: &'a RelationPartGroups,
     neighbours: &'a buildings::Neighbours,
     interior_uses: &'a InteriorUseIndex,
+    bridge_decks: &'a bridges::BridgeSurfaceMap,
 ) -> BuildingContext<'a> {
     BuildingContext {
         flood_fill_cache,
@@ -282,6 +283,7 @@ fn building_context<'a>(
         interior_uses,
         streets: neighbours.streets.as_ref(),
         eras: neighbours.eras.as_ref(),
+        bridge_decks: Some(bridge_decks),
     }
 }
 
@@ -439,6 +441,7 @@ fn process_element(
                     relation_part_groups,
                     neighbours,
                     interior_uses,
+                    bridge_surface,
                 );
                 editor.set_relief_guard(true);
                 let anchor =
@@ -486,6 +489,18 @@ fn process_element(
                         way,
                         building_footprints,
                         road_mask,
+                    );
+                    crate::element_processing::guide_signs::place_for_way(
+                        editor,
+                        way,
+                        building_footprints,
+                        bridge_surface,
+                    );
+                    crate::element_processing::town_signs::place_for_way(
+                        editor,
+                        way,
+                        building_footprints,
+                        bridge_surface,
                     );
                 }
             } else if way.tags.get("amenity").map(String::as_str) == Some("fuel") {
@@ -803,6 +818,7 @@ fn process_element(
                     relation_part_groups,
                     neighbours,
                     interior_uses,
+                    bridge_surface,
                 );
                 editor.set_relief_guard(true);
                 buildings::generate_building_from_relation(editor, rel, args, &ctx, xzbbox);
@@ -996,6 +1012,38 @@ impl Drop for AbortOnPanic<'_> {
 /// tiles in flight rather than the area, so it is the default whatever the machine has free;
 /// that also keeps the output from depending on free RAM. `ARNIS_STREAM_TO_DISK=0` keeps the
 /// whole world resident instead.
+/// The status message for a flood with no water to rise from; the window says it in the
+/// user's language.
+pub const FLOOD_DRY: &str = "flood_dry";
+
+/// Works out a `--flood-level` flood for the area and hands it to the editor, or says why the
+/// world stays dry.
+fn set_up_flood(
+    editor: &mut WorldEditor,
+    ground: &Ground,
+    water: &CoordinateBitmap,
+    xzbbox: &XZBBox,
+    args: &Args,
+) {
+    let metres = args.flood_level;
+    match crate::flood::FloodMap::build(ground, water, xzbbox, metres) {
+        Some(map) => {
+            // A column is 1 / scale metres on a side.
+            let km2 = map.wet_columns() as f64 / (args.scale * args.scale) / 1e6;
+            let blocks = map.levels();
+            let plural = if blocks == 1 { "" } else { "s" };
+            println!(
+                "  Flooding the area {metres} m ({blocks} block{plural}) above its water: about {km2:.2} km² under water."
+            );
+            editor.set_flood(Arc::new(map));
+        }
+        None => {
+            println!("  Flood level: no river, lake or sea here is large enough to rise from, so the world stays dry.");
+            crate::progress::emit_gui_progress_update(crate::progress::MESSAGE_ONLY, FLOOD_DRY);
+        }
+    }
+}
+
 fn should_stream_to_disk() -> bool {
     std::env::var("ARNIS_STREAM_TO_DISK").ok().as_deref() != Some("0")
 }
@@ -1030,17 +1078,38 @@ pub(crate) fn available_memory_mb() -> u64 {
     if budget > 0 {
         return budget;
     }
-    #[cfg(target_os = "macos")]
-    if let Some(mb) = macos_available_memory_mb() {
-        return mb;
-    }
-    let mut sys = sysinfo::System::new();
-    sys.refresh_memory();
-    sys.available_memory() / (1024 * 1024)
+    system_available_mb()
 }
 
-/// sysinfo subtracts the compressor's pages from free + inactive, so a busy compressor reads as
-/// a few hundred MB free and pins the run to one tile thread; the kernel's own level does not.
+/// Free RAM in MB as the system reports it, 0 where it cannot be read.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn system_available_mb() -> u64 {
+    system_memory_mb(sysinfo::System::available_memory)
+}
+
+/// Free RAM in MB as the kernel reports it; sysinfo's own macOS figure counts pages in use.
+#[cfg(target_os = "macos")]
+pub(crate) fn system_available_mb() -> u64 {
+    macos_available_memory_mb()
+        .unwrap_or_else(|| system_memory_mb(|s| s.total_memory().saturating_sub(s.used_memory())))
+}
+
+/// Installed RAM in MB, 0 where the system cannot be read.
+pub(crate) fn total_memory_mb() -> u64 {
+    system_memory_mb(sysinfo::System::total_memory)
+}
+
+/// A sysinfo memory reading in MB, 0 where the system cannot be read.
+fn system_memory_mb(read: fn(&sysinfo::System) -> u64) -> u64 {
+    let Ok(mut sys) = sysinfo::System::new() else {
+        return 0;
+    };
+    sys.refresh_memory();
+    read(&sys) / (1024 * 1024)
+}
+
+/// sysinfo's macOS figure counts active pages, and a busy compressor skews any page count;
+/// the kernel's own memory level does not.
 #[cfg(target_os = "macos")]
 fn macos_available_memory_mb() -> Option<u64> {
     fn sysctl<T: Default>(name: &std::ffi::CStr) -> Option<T> {
@@ -1182,6 +1251,29 @@ pub fn generate_world_with_options(
     // --road-detail compact leaves the minor ways out before anything sees them.
     if args.road_detail != road_detail::RoadDetail::Max {
         elements.retain(|element| !args.road_detail.drops_element(element));
+    }
+
+    // Streets a block below their sidewalks. A One World piece decides its streets from its own
+    // part of the map, which could disagree across a seam, so the pieces stay level.
+    let lowered_streets = args.lowered_streets
+        && one_world.is_none()
+        && args.units.one_world_unit.is_none()
+        && !args.hytale;
+    // Their curbs run straight where a street keeps to a grid line but for a block.
+    if lowered_streets {
+        let (ox, oz) = (xzbbox.min_x(), xzbbox.min_z());
+        let moved =
+            crate::element_processing::street_grid::straighten_streets(&mut elements, |x, z| {
+                let at = crate::coordinate_system::cartesian::XZPoint {
+                    x: x - ox,
+                    z: z - oz,
+                };
+                ground.cover_class(at) == crate::land_cover::LC_WATER
+                    || ground.water_distance(at) > 0
+            });
+        if moved > 0 {
+            println!("  Lowered streets: put {moved} street node(s) on their grid line");
+        }
     }
 
     // Create editor with appropriate format
@@ -1381,9 +1473,27 @@ pub fn generate_world_with_options(
             (job.min().lng() + job.max().lng()) / 2.0,
         )
     };
+    // Motorway guide signs read the job's country, like the region above.
+    let guide_style = {
+        let job = ground.anchor().unwrap_or(&llbbox);
+        crate::element_processing::guide_signs::Style::at(
+            (job.min().lat() + job.max().lat()) / 2.0,
+            (job.min().lng() + job.max().lng()) / 2.0,
+        )
+    };
     let mut signage_ctx: Option<Arc<signage::SignageContext>> = (world_format
         == WorldFormat::JavaAnvil)
-        .then(|| signage::build_context(&elements, args, llbbox, first_decal_id, sign_region))
+        .then(|| {
+            signage::build_context(
+                &elements,
+                args,
+                llbbox,
+                first_decal_id,
+                sign_region,
+                guide_style,
+                &xzbbox,
+            )
+        })
         .flatten()
         .map(Arc::new);
     if let (Some(t), Some(_)) = (signage_start, signage_ctx.as_ref()) {
@@ -1604,13 +1714,11 @@ pub fn generate_world_with_options(
     // And the water it stops at, block for block.
     let water_areas = Arc::new(flood_fill_cache.collect_water_areas(&elements, &clip_bbox));
     editor.set_water_areas(Arc::clone(&water_areas));
-
-    // Streets a block below their sidewalks. A One World piece decides its streets from its own
-    // part of the map, which could disagree across a seam, so the pieces stay level.
-    let lowered_streets = args.lowered_streets
-        && one_world.is_none()
-        && args.units.one_world_unit.is_none()
-        && !args.hytale;
+    // A flooded world: where the water reaches is worked out from the terrain now, before any
+    // region can be written, and each region takes its water as it is.
+    if args.flood_level > 0.0 {
+        set_up_flood(&mut editor, &ground, &water_areas, &xzbbox, args);
+    }
 
     // Before the road masks, which leave a bridge's ramps level.
     let bridge_outlines =
@@ -1979,6 +2087,13 @@ pub fn generate_world_with_options(
         &|x, z| editor.get_ground_level(x, z),
     );
     let landmarks = landmarks;
+    // Trees keep out of a drawing or relief and the block round it: none is cut by it or hides its front.
+    let mut drawn = landmarks.drawn_masks(args);
+    drawn.extend(crate::models_3d::entries::relief_masks());
+    let drawn = crate::floodfill_cache::HeldColumns::new(drawn).map(Arc::new);
+    if let Some(drawn) = &drawn {
+        editor.set_drawn(Arc::clone(drawn));
+    }
     // 3D model pipeline pre-scan: elements rendered as 3D models instead of
     // voxels are recorded here and skipped by the element loop below.
     let models_3d_pipeline = args.use_3d.then(|| {
@@ -2664,6 +2779,9 @@ pub fn generate_world_with_options(
             if let Some(keep) = &tree_keep_clear {
                 tile_editor.set_tree_keep_clear(Arc::clone(keep));
             }
+            if let Some(drawn) = &drawn {
+                tile_editor.set_drawn(Arc::clone(drawn));
+            }
             if let Some(bed) = &rail_bed {
                 tile_editor.set_rail_bed(Arc::clone(bed));
             }
@@ -2718,6 +2836,7 @@ pub fn generate_world_with_options(
                             &relation_parts,
                             &neighbours,
                             &interior_uses,
+                            &bridge_surface,
                         );
                         mark_replaced_building(
                             &mut tile_editor,
@@ -3185,6 +3304,7 @@ pub fn generate_world_with_options(
                         &relation_parts,
                         &neighbours,
                         &interior_uses,
+                        &bridge_surface,
                     );
                     mark_replaced_building(
                         &mut editor,
@@ -3886,26 +4006,26 @@ pub fn generate_world_with_options(
         }
     }
 
-    // For Bedrock format, emit event to open the mcworld file
-    if world_format == WorldFormat::BedrockMcWorld {
+    if reveals_on_its_own(&output_path, world_format) {
         if let Some(path_str) = output_path.to_str() {
             emit_show_in_folder(path_str);
         }
     }
 
-    // For Java worlds saved to the Desktop (GUI falls back there when .minecraft/saves
-    // is missing), open the folder in the file explorer so the user can find the world.
-    if world_format == WorldFormat::JavaAnvil {
-        if let Some(desktop) = dirs::desktop_dir() {
-            if output_path.starts_with(&desktop) {
-                if let Some(path_str) = output_path.to_str() {
-                    emit_show_in_folder(path_str);
-                }
-            }
-        }
-    }
-
     Ok(output_path)
+}
+
+/// Whether a finished run shows its world in the file manager by itself: a Bedrock .mcworld,
+/// and a Java world saved to the Desktop, where the GUI falls back when .minecraft/saves is
+/// missing and the user would not know to look.
+pub fn reveals_on_its_own(output_path: &std::path::Path, world_format: WorldFormat) -> bool {
+    match world_format {
+        WorldFormat::BedrockMcWorld => true,
+        WorldFormat::JavaAnvil => {
+            dirs::desktop_dir().is_some_and(|desktop| output_path.starts_with(desktop))
+        }
+        _ => false,
+    }
 }
 
 /// Every look the cars, the train network (with the boats on it, once launched) and the
@@ -3993,6 +4113,25 @@ mod tests {
     use super::*;
     use crate::osm_parser::ProcessedMember;
 
+    /// What a finished run opens by itself, so the GUI's "Open Folder When Done" does not
+    /// open the same world a second time.
+    #[test]
+    fn runs_reveal_mcworlds_and_desktop_java_worlds_only() {
+        let saves = std::path::Path::new("/nowhere/.minecraft/saves/Arnis World 1");
+        assert!(reveals_on_its_own(
+            std::path::Path::new("/nowhere/Arnis World 1.mcworld"),
+            WorldFormat::BedrockMcWorld
+        ));
+        assert!(!reveals_on_its_own(saves, WorldFormat::JavaAnvil));
+        assert!(!reveals_on_its_own(saves, WorldFormat::LuantiWorld));
+        assert!(!reveals_on_its_own(saves, WorldFormat::HytaleWorld));
+        if let Some(desktop) = dirs::desktop_dir() {
+            let world = desktop.join("Arnis World 1");
+            assert!(reveals_on_its_own(&world, WorldFormat::JavaAnvil));
+            assert!(!reveals_on_its_own(&world, WorldFormat::LuantiWorld));
+        }
+    }
+
     #[test]
     fn tile_threads_capped_by_free_ram() {
         let per_tile = crate::world_editor::per_region_estimate_mb(false) * 2;
@@ -4013,7 +4152,7 @@ mod tests {
                 .iter()
                 .map(|&(x, z)| ProcessedNode {
                     id: 0,
-                    tags: HashMap::new(),
+                    tags: Default::default(),
                     x,
                     z,
                 })

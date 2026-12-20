@@ -976,10 +976,10 @@ pub fn run_with(
                 .then(|| crate::models_3d::catalogue::hold_for_pieces(&job.dir))
                 .flatten(),
         )
-        // And one list of building entries.
+        // And one folder of the building entries' squares, pinned as the pieces read them.
         .chain(
             crate::models_3d::entries::active(args)
-                .then(|| crate::models_3d::entries::hold_for_pieces(&job.dir))
+                .then(|| crate::models_3d::entries::hold_for_pieces(&job.dir, &bake_area))
                 .flatten(),
         )
         .collect();
@@ -1943,6 +1943,10 @@ fn run_piece_until(
         return Ok(result);
     }
     let tail: Vec<String> = lock(&tail).iter().cloned().collect();
+    #[cfg(feature = "gui")]
+    if !cancel() {
+        crate::telemetry::send_child_crash("piece", status.code(), &status.to_string(), &tail);
+    }
     Err(PieceFailure {
         transient: is_transient(status.code(), kind.as_deref()),
         message: format!("{status}; last output:\n{}", tail.join("\n")),

@@ -1,23 +1,28 @@
-//! Building entries: single real buildings from a published list, by values or by a drawing.
+//! Building entries: single real buildings the project publishes, by values or by a drawing.
 
 mod drawing;
 mod list;
 mod relief;
+mod squares;
+mod whole;
 
 pub(crate) use drawing::say;
 pub use drawing::{prescan, prewarm};
 pub(crate) use list::cache_root;
 pub use list::{hold_for_pieces, read_list_meanwhile, HELD_ENV};
-pub(crate) use relief::{forget as forget_reliefs, plan_for as relief_plan};
+pub(crate) use relief::{
+    forget as forget_reliefs, held_masks as relief_masks, plan_for as relief_plan,
+};
+pub(crate) use whole::{keep as keep_whole, listed_in_piece};
 
 use crate::args::Args;
 use crate::building_values::Record;
 use crate::osm_parser::OsmData;
 use std::collections::BTreeSet;
 
-/// Whether this run reads the entries: with 3D models on, where it builds buildings.
+/// Whether this run reads the entries: with 3D models on, where it builds buildings on Earth.
 pub fn active(args: &Args) -> bool {
-    args.use_3d && !args.skip_objects() && args.buildings
+    args.use_3d && !args.skip_objects() && args.buildings && args.body.is_earth()
 }
 
 /// The entries that replace an element of `data`, in the list's order.
@@ -40,6 +45,13 @@ pub fn values_for(args: &Args, data: &OsmData) -> Vec<Record> {
     let present = present(&list, data);
     let values = |i: usize| list.entries[i].values.iter().cloned();
     present.into_iter().flat_map(values).collect()
+}
+
+fn lift(d: &list::Drawing) -> i32 {
+    match d.levelled {
+        true => crate::landmarks::MAX_LEVELLED_SPREAD,
+        false => 0,
+    }
 }
 
 /// The drawings this world may take, each as high as it stands, for the build height.
@@ -65,7 +77,8 @@ pub fn tall_models_in(
         .map(|(e, d)| crate::elevation::TallModel {
             lat: e.lat,
             lon: e.lon,
-            height_m: f64::from(d.size[1] - d.origin[1]),
+            // One that stands level may stand this much over the ground at its anchor.
+            height_m: f64::from(d.size[1] - d.origin[1] + lift(d)),
         })
         .collect()
 }

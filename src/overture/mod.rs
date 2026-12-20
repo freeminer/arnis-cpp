@@ -341,10 +341,12 @@ impl OvertureHints {
 /// A building without a vertical tag of its own.
 fn takes_hint(tags: &HashMap<String, String>) -> bool {
     // Only buildings; Overture's building theme has no other feature type.
-    // Any existing vertical tag means OSM already knows better.
+    // Any existing vertical tag means OSM already knows better. A bridge support
+    // stands up to its deck instead: a height read off the top would be the road's.
     (tags.contains_key("building") || tags.contains_key("building:part"))
         && !tags.contains_key("height")
         && !tags.contains_key("building:levels")
+        && !crate::element_processing::bridge_supports::is_bridge_support(tags)
 }
 
 /// Whether `hint` would stand an outline kept beside its parts about as tall as them.
@@ -1264,10 +1266,10 @@ fn parse_release_listing(body: &str) -> Result<Vec<String>, Box<dyn std::error::
     let mut in_prefix = false;
     loop {
         match xml.read_event()? {
-            Event::Start(e) if e.local_name().as_ref() == b"Prefix" => in_prefix = true,
-            Event::End(e) if e.local_name().as_ref() == b"Prefix" => in_prefix = false,
+            Event::Start(e) if e.local_name().as_ref() == "Prefix" => in_prefix = true,
+            Event::End(e) if e.local_name().as_ref() == "Prefix" => in_prefix = false,
             Event::Text(e) if in_prefix => {
-                let text = e.xml10_content()?;
+                let text = e.xml10_content();
                 if let Some(name) = text.trim().strip_prefix("release/") {
                     let name = name.trim_end_matches('/');
                     if !name.is_empty() {
@@ -2241,7 +2243,7 @@ fn building_to_processed_way(
         let node_id = base_id.wrapping_add(i as u64);
         nodes.push(ProcessedNode {
             id: node_id,
-            tags: HashMap::new(),
+            tags: Default::default(),
             x: xz.x,
             z: xz.z,
         });
@@ -2269,7 +2271,7 @@ fn building_to_processed_way(
             // Close the ring by duplicating the first node
             let closing_node = ProcessedNode {
                 id: base_id.wrapping_add(building.exterior_ring.len() as u64),
-                tags: HashMap::new(),
+                tags: Default::default(),
                 x: first.x,
                 z: first.z,
             };
@@ -2734,6 +2736,20 @@ mod tests {
     }
 
     #[test]
+    fn a_bridge_support_takes_no_hint() {
+        let hint = OsmAttributeHint {
+            height_m: Some(24.0),
+            num_floors: None,
+        };
+        let mut pier: HashMap<String, String> = [("building", "yes"), ("bridge:support", "pier")]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        assert!(!fill_tags(&hint, &mut pier));
+        assert!(!pier.contains_key("height"));
+    }
+
+    #[test]
     fn footprints_overture_added_in_water_are_left_out() {
         // A river runs from x = 100 to x = 200.
         let wet = |x: i32, _z: i32| (100..200).contains(&x);
@@ -2745,7 +2761,7 @@ mod tests {
                     .iter()
                     .map(|&(x, z)| ProcessedNode {
                         id: 0,
-                        tags: HashMap::new(),
+                        tags: Default::default(),
                         x,
                         z,
                     })
@@ -2793,7 +2809,7 @@ mod tests {
                     .iter()
                     .map(|&(x, z)| ProcessedNode {
                         id: 0,
-                        tags: HashMap::new(),
+                        tags: Default::default(),
                         x,
                         z,
                     })

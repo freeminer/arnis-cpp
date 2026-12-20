@@ -206,6 +206,8 @@
   "bedrock_save_path_desc": "Dossier où est enregistré le fichier .mcworld.",
   "luanti_save_path_desc": "Dossier où sont créés les nouveaux mondes Luanti.",
   "hytale_save_path_desc": "Dossier où sont créés les nouveaux mondes Hytale.",
+  "open_folder_when_done": "Ouvrir le dossier à la fin",
+  "open_folder_when_done_desc": "Affiche le nouveau monde dans le gestionnaire de fichiers une fois généré.",
   "clear_tile_cache_desc": "Supprime les tuiles de carte et textures de façade en cache.",
   "disable_height_limit_desc": "Relève la limite de hauteur quand la zone l'exige. Pas pour Realms.",
   "aws_only_elevation_desc": "Source d'altitude plus ancienne et plus grossière, si la source par défaut échoue.",
@@ -936,5 +938,11 @@
   "lidar_over_limit": "Données laser ignorées : la zone demande environ {mb} MB, plus que la Limite de téléchargement de {limit} MB. Augmentez-la dans Paramètres de personnalisation > Avancé > Données laser.",
   "lowered_streets": "Rues abaissées",
   "lowered_streets_desc": "Les rues en ville sont un bloc sous le trottoir, avec une bordure.",
-  "lowered_streets_tip": "En zone bâtie, les rues avec trottoir sont un bloc plus bas que celui-ci, avec une bordure en pierre. Les entrées de garage, les parkings, les ponts et les routes de campagne restent de plain-pied."
+  "lowered_streets_tip": "En zone bâtie, les rues avec trottoir sont un bloc plus bas que celui-ci, avec une bordure en pierre. Les entrées de garage, les parkings, les ponts et les routes de campagne restent de plain-pied.",
+  "flood_level": "Niveau d'inondation",
+  "flood_level_desc": "Fait monter rivières, lacs et mer pour noyer les terres basses.",
+  "flood_level_tip": "Génère le monde inondé : rivières, lacs et mer montent d'autant de mètres et remplissent les terres basses alentour, bâtiments compris. Collines et digues tiennent jusqu'à ce que l'eau les dépasse.",
+  "flood_level_off": "Désactivé",
+  "flood_level_value": "+{n} m",
+  "flood_dry": "Niveau d'inondation : aucune rivière, aucun lac ni aucune mer assez grands pour monter ici, le monde reste donc sec."
 }
