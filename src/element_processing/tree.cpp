@@ -610,6 +610,9 @@ void Tree::create_mapped(WorldEditor &editor, const Coord &pos,
 		const BuildingFootprintBitmap *building_footprints,
 		const bridges::BridgeSurfaceMap *bridge_surface)
 {
+	// Rust's mapped OSM tree path passes allow_on_paved=true. It may keep its
+	// mapped position on paving, but water and structural exclusions still apply.
+	constexpr bool allow_on_paved = true;
 	if (editor.in_clear_corridor(pos.x, pos.z))
 		return;
 	// Keep the mapped-tree selector request in one place, matching Rust's

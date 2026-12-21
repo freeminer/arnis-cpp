@@ -175,7 +175,7 @@ std::optional<std::vector<ProcessedNode>> inset_ring(
 				out.back().tags = source.tags;
 			return;
 		}
-		out.push_back({source.id, keep_tags ? source.tags : tags_t{}, x, z});
+		out.push_back({source.id, keep_tags ? source.tags.read_view() : tags_t{}, x, z});
 	};
 	for (std::size_t k = 0; k < m; ++k) {
 		const auto &source = nodes[corners[k].first];

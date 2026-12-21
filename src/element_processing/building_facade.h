@@ -207,6 +207,7 @@ public:
 	bool is_door_bay(int x, int z, int normal_x, int normal_z) const;
 	void mark_door_bay(int x, int z, int normal_x, int normal_z);
 	void mark_door_column(int x, int z);
+	void mark_front_column(int x, int z) { front_columns_.insert({x, z}); }
 	void take_driveway_front(const ProcessedWay &element, const BuildingContext &context);
 	void keep_shop_sides(const ProcessedWay &element,
 			const std::vector<std::pair<int, int>> &points, int reach);

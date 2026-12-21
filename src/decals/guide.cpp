@@ -21,6 +21,7 @@ constexpr int PLATE_H = 74;
 constexpr int ARROW = 104;
 constexpr int GORE_ARROW = 88;
 constexpr int PLACE_MARGIN = 16;
+constexpr int GORE_MARGIN = 18;
 constexpr int PLACE_RADIUS = 14;
 constexpr int PICTOGRAM = 84;
 

@@ -10,6 +10,7 @@ namespace arnis::connected_blocks
 {
 bool is_connectable(const Block &block);
 bool is_connectable(const world_editor::WorldEditor &editor, const Block &block);
+bool whole_block(const Block &block, const world_editor::WorldEditor &editor);
 bool joins(const Block &own, const Block &neighbour);
 bool joins(const world_editor::WorldEditor &editor, const Block &own,
 		const Block &neighbour);

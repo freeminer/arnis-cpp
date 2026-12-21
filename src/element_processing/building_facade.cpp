@@ -1070,9 +1070,9 @@ FacadePlan compute_stepped_facade_plan(const ProcessedWay &element,
 	if (context.streets)
 		for (std::size_t k = 0; k < element.nodes.size(); ++k) {
 			const auto entrance = element.nodes[k].tags.get("entrance");
-			if (!entrance || *entrance == "no" || *entrance == "service" ||
-					*entrance == "garage" || *entrance == "emergency" ||
-					*entrance == "exit" || *entrance == "fire_exit")
+			if (entrance.empty() || entrance == "no" || entrance == "service" ||
+					entrance == "garage" || entrance == "emergency" ||
+					entrance == "exit" || entrance == "fire_exit")
 				continue;
 			for (const auto index : {k ? k - 1 : plan.segments.size(), k})
 				if (index < plan.segments.size() && plan.segments[index] &&
@@ -1112,7 +1112,7 @@ FacadePlan compute_stepped_facade_plan(const ProcessedWay &element,
 			if (segment->rank)
 				plan.add_street_column(x, z);
 			if (segment->facade_class == FacadeClass::Street)
-				plan.front_columns_.insert({x, z});
+				plan.mark_front_column(x, z);
 		}
 	}
 	const bool doors_on_street =

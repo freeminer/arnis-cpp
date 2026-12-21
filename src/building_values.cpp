@@ -1715,7 +1715,7 @@ tags_t &mutable_tags(ProcessedElement &element)
 		return element.as_way().tags;
 	if (element.is_relation())
 		return element.as_relation().tags;
-	return std::get<ProcessedNode>(element).tags;
+	return std::get<ProcessedNode>(element).tags.mutable_view();
 }
 
 Point node_point(const ProcessedNode &node)
