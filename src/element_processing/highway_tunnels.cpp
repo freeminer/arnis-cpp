@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "../bresenham.h"
+#include "../ground_decoration.h"
 #include "../strict_parse.h"
 #include "../water_depth.h"
 #include "../world_editor/floor_state.h"
@@ -877,6 +878,18 @@ std::vector<TunnelLight> carve_highway_tunnel_interior(
 															  c.carve_top));
 					for (int y = c.road_y + 1; y <= top; ++y)
 						editor.set_block_absolute(AIR, x, y, z, carve, std::nullopt);
+					// Clearing a surface cut also removes any undergrowth crown above it.
+					if (!editor.block_exists_absolute(x, top, z)) {
+						const auto above = editor.get_block_absolute(x, top + 1, z);
+						if (above && ground_decoration::is_undergrowth(*above)) {
+							editor.set_block_absolute(AIR, x, top + 1, z, std::nullopt,
+									std::vector<Block>{});
+							editor.set_block_absolute(AIR, x, top + 2, z,
+									std::vector<Block>(
+											ground_decoration::stacked_plant_parts()),
+									std::nullopt);
+						}
+					}
 				}
 	}
 	for (const auto &c : cells)

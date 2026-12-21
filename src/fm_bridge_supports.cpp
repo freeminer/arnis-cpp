@@ -43,6 +43,7 @@ using Cell = std::pair<int, int>;
 struct Crossing
 {
 	std::optional<std::pair<int, int>> deck;
+	std::optional<int> edge;
 	std::optional<int> grade;
 
 	std::optional<std::pair<int, int>> clear() const
@@ -53,6 +54,10 @@ struct Crossing
 			return std::pair{std::min(deck->first, road->first),
 					std::max(deck->second, road->second)};
 		return deck ? deck : road;
+	}
+	std::optional<int> carried() const
+	{
+		return deck ? std::optional<int>(deck->first) : edge;
 	}
 };
 
@@ -94,29 +99,84 @@ Crossing crossing_at(const world_editor::WorldEditor &editor,
 {
 	Crossing result;
 	if (decks) {
-		if (const auto road = decks->deck_y_at(x, z))
-			result.deck = std::pair{*road, *road + ROAD_HEADROOM};
-		if (const auto rail = decks->rail_track_at(x, z)) {
-			if (const auto span = std::pair{rail->second, rail->second + RAIL_HEADROOM};
-					!result.deck)
+		auto add_deck = [&](int low, int high, int headroom) {
+			const std::pair<int, int> span{low, high + headroom};
+			if (!result.deck)
 				result.deck = span;
 			else {
 				result.deck->first = std::min(result.deck->first, span.first);
 				result.deck->second = std::max(result.deck->second, span.second);
 			}
-		}
-		if (road_mask && road_mask->contains(x, z)) {
-			const int ground = editor.get_ground_level(x, z);
-			const bool under_deck =
-					result.deck && result.deck->first > ground + ROAD_HEADROOM;
-			const bool through =
-					!result.deck && !decks->nearby_deck_y(x, z, APPROACH_GAP);
-			if (under_deck || through)
-				result.grade = ground;
-		}
+		};
+		if (const auto road = decks->lane_span_at(x, z))
+			add_deck(road->first, road->second, ROAD_HEADROOM);
+		if (const auto rail = decks->rail_deck_at(x, z))
+			add_deck(*rail, *rail, RAIL_HEADROOM);
+		const auto curb = decks->curb_at(x, z);
+		const auto fill = decks->fill_at(x, z);
+		if (curb || fill)
+			result.edge = curb && fill ? std::min(*curb, *fill) : (curb ? *curb : *fill);
+		const bool under_deck = result.deck && decks->over_grade_way(x, z);
+		const bool through = !result.deck && !result.edge && road_mask &&
+							 road_mask->contains(x, z) &&
+							 !decks->nearby_deck_y(x, z, APPROACH_GAP);
+		if (under_deck || through)
+			result.grade = editor.get_ground_level(x, z);
 	} else if (road_mask && road_mask->contains(x, z)) {
 		result.grade = editor.get_ground_level(x, z);
 	}
+	return result;
+}
+
+std::optional<std::vector<int>> carried_levels(const std::vector<Cell> &cells,
+		const std::vector<Crossing> &crossings, const bridges::BridgeSurfaceMap *decks)
+{
+	std::map<Cell, std::size_t> index;
+	for (std::size_t i = 0; i < cells.size(); ++i)
+		index.emplace(cells[i], i);
+	std::vector<std::optional<int>> levels;
+	levels.reserve(cells.size());
+	for (const auto &crossing : crossings)
+		levels.push_back(crossing.carried());
+	static constexpr std::array<Cell, 4> neighbours{{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}};
+	for (std::size_t i = 0; i < cells.size(); ++i) {
+		const auto [x, z] = cells[i];
+		const bool outline =
+				std::any_of(neighbours.begin(), neighbours.end(), [&](const Cell &d) {
+					return !index.contains({x + d.first, z + d.second});
+				});
+		if (!levels[i] && outline && decks)
+			if (const auto deck = decks->nearest_deck_cell(x, z, DECK_REACH))
+				levels[i] = deck->second;
+	}
+	std::deque<std::size_t> queue;
+	for (std::size_t i = 0; i < levels.size(); ++i)
+		if (levels[i])
+			queue.push_back(i);
+	if (queue.empty())
+		return std::nullopt;
+	while (!queue.empty()) {
+		const auto i = queue.front();
+		queue.pop_front();
+		const auto [x, z] = cells[i];
+		for (const auto &[dx, dz] : neighbours) {
+			const auto it = index.find({x + dx, z + dz});
+			if (it != index.end() && !levels[it->second]) {
+				levels[it->second] = levels[i];
+				queue.push_back(it->second);
+			}
+		}
+	}
+	std::optional<int> lowest;
+	for (const auto &level : levels)
+		if (level && (!lowest || *level < *lowest))
+			lowest = level;
+	if (!lowest)
+		return std::nullopt;
+	std::vector<int> result;
+	result.reserve(levels.size());
+	for (const auto &level : levels)
+		result.push_back(level.value_or(*lowest));
 	return result;
 }
 
@@ -354,55 +414,8 @@ void generate(world_editor::WorldEditor &editor, const tags_t &tags,
 					crossing_at(editor, decks, road_mask, cell.first, cell.second));
 		}
 	}
-	std::vector<std::optional<int>> levels(planned_cells.size());
-	std::map<std::pair<int, int>, std::size_t> cell_index;
-	for (std::size_t i = 0; i < planned_cells.size(); ++i)
-		cell_index.emplace(planned_cells[i], i);
-	if (!mapped_height && decks) {
-		std::deque<std::size_t> queue;
-		for (std::size_t i = 0; i < planned_cells.size(); ++i) {
-			if (crossings[i].deck)
-				levels[i] = crossings[i].deck->first;
-			if (levels[i])
-				queue.push_back(i);
-		}
-		constexpr std::array<std::pair<int, int>, 4> neighbours{
-				{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}};
-		for (std::size_t i = 0; i < planned_cells.size(); ++i) {
-			if (levels[i])
-				continue;
-			const auto [x, z] = planned_cells[i];
-			const bool outline =
-					std::any_of(neighbours.begin(), neighbours.end(), [&](const auto &d) {
-						return !cell_index.contains({x + d.first, z + d.second});
-					});
-			if (outline)
-				if (const auto deck = decks->nearby_deck_y(x, z, DECK_REACH)) {
-					levels[i] = *deck;
-					queue.push_back(i);
-				}
-		}
-		while (!queue.empty()) {
-			const auto i = queue.front();
-			queue.pop_front();
-			const auto [x, z] = planned_cells[i];
-			for (const auto &[dx, dz] : neighbours) {
-				const auto it = cell_index.find({x + dx, z + dz});
-				if (it != cell_index.end() && !levels[it->second]) {
-					levels[it->second] = levels[i];
-					queue.push_back(it->second);
-				}
-			}
-		}
-		std::optional<int> lowest;
-		for (const auto &level : levels)
-			if (level && (!lowest || *level < *lowest))
-				lowest = level;
-		if (lowest)
-			for (auto &level : levels)
-				if (!level)
-					level = lowest;
-	}
+	const auto levels = !mapped_height ? carried_levels(planned_cells, crossings, decks)
+									   : std::nullopt;
 	const auto struts = straddles && separate_legs(planned_cells, crossings)
 								? strut_rows(guessed_top, clear_top)
 								: std::vector<std::pair<int, int>>{};
@@ -411,7 +424,7 @@ void generate(world_editor::WorldEditor &editor, const tags_t &tags,
 		const int bottom =
 				grounded ? std::min(editor.get_ground_level(x, z) + 1, base_y + 1)
 						 : base_y + 1;
-		const int top = !mapped_height && levels[i] ? *levels[i] - 1 : guessed_top;
+		const int top = levels ? (*levels)[i] - 1 : guessed_top;
 		const auto clear = crossings[i].clear();
 		std::vector<std::pair<int, int>> spans;
 		if (!clear) {

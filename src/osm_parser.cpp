@@ -12,6 +12,7 @@
 #include <nlohmann/json.hpp>
 #include "unicode_text.h"
 #include "strict_parse.h"
+#include "fm_town_signs.h"
 
 namespace arnis::osm_parser
 {
@@ -392,6 +393,54 @@ void set_xml_tag(tags_t &tags, const XmlEvent &event)
 		tags[key->second] = value->second;
 }
 
+bool absurd_measure(std::string_view key, std::string_view value)
+{
+	double limit = 0.0;
+	if (key == "height" || key == "min_height" || key == "roof:height" ||
+			key == "est_height" || key == "building:height")
+		limit = 10'000.0;
+	else if (key == "building:levels" || key == "roof:levels" ||
+			 key == "building:min_level" || key == "building:levels:underground" ||
+			 key == "levels" || key == "level")
+		limit = 1'000.0;
+	else if (key == "layer" || key == "lanes" || key == "lanes:forward" ||
+			 key == "lanes:backward" || key == "lanes:both_ways" || key == "tracks")
+		limit = 100.0;
+	else
+		return false;
+
+	const auto trim = [](std::string_view text) {
+		while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front())))
+			text.remove_prefix(1);
+		while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back())))
+			text.remove_suffix(1);
+		return text;
+	};
+	value = trim(value);
+	auto named = value;
+	while (!named.empty() && (named.front() == '+' || named.front() == '-'))
+		named.remove_prefix(1);
+	if (named.size() >= 3) {
+		const auto prefix = named.substr(0, 3);
+		if ((prefix[0] == 'i' || prefix[0] == 'I') &&
+				(prefix[1] == 'n' || prefix[1] == 'N') &&
+				(prefix[2] == 'f' || prefix[2] == 'F'))
+			return true;
+		if ((prefix[0] == 'n' || prefix[0] == 'N') &&
+				(prefix[1] == 'a' || prefix[1] == 'A') &&
+				(prefix[2] == 'n' || prefix[2] == 'N'))
+			return true;
+	}
+	if (const auto parsed = strict_parse::f64(value); parsed && std::abs(*parsed) > limit)
+		return true;
+	while (!value.empty() &&
+			(std::isalpha(static_cast<unsigned char>(value.back())) ||
+					std::isspace(static_cast<unsigned char>(value.back()))))
+		value.remove_suffix(1);
+	const auto parsed = strict_parse::f64(value);
+	return parsed && std::abs(*parsed) > limit;
+}
+
 void filter_tags_impl(tags_t &tags)
 {
 	static constexpr const char *ignored[] = {"created_by", "note", "fixme", "FIXME",
@@ -400,14 +449,27 @@ void filter_tags_impl(tags_t &tags)
 			"url", "website", "opening_hours", "description", "attribution", "check_date",
 			"survey:date", "ref:bag", "ref:bygningsnr"};
 	const bool building = tags.contains("building") || tags.contains("building:part");
+	const bool keep_english = tags.contains("highway") || tags.contains("place") ||
+							  fm_town_signs::is_town_limit(tags);
 	for (auto it = tags.begin(); it != tags.end();) {
 		const auto &k = it->first;
+		if (absurd_measure(k, it->second)) {
+			it = tags.erase(it);
+			continue;
+		}
 		if (k == "start_date") {
 			if (building) {
 				++it;
 			} else {
 				it = tags.erase(it);
 			}
+			continue;
+		}
+		if (k == "name:en") {
+			if (keep_english)
+				++it;
+			else
+				it = tags.erase(it);
 			continue;
 		}
 		// Keep cadastral/source metadata for building geometry and facade selection,

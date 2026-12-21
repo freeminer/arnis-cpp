@@ -140,8 +140,8 @@ std::optional<PeakHint> peak_from_tags(
 std::vector<PeakHint> peaks_in(const osm_parser::RawOsmDocument &data);
 std::vector<PeakHint> peaks_in(const std::vector<ProcessedElement> &elements);
 std::vector<TallModel> tall_models_in(const osm_parser::RawOsmDocument &data);
-std::vector<TallModel> landmark_tall_models_in(
-		const osm_parser::RawOsmDocument &data, const geographic::LLBBox &bbox);
+std::vector<TallModel> landmark_tall_models_in(const osm_parser::RawOsmDocument &data,
+		const geographic::LLBBox &bbox, std::optional<double> rotation = std::nullopt);
 // Tall OSM buildings and masts that can exceed the vanilla build ceiling.
 std::vector<TallModel> tall_structures_in(const osm_parser::RawOsmDocument &data,
 		double scale, const overture::OvertureHints *overture_hints = nullptr);

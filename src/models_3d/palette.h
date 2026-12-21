@@ -6,7 +6,8 @@
 #include "../deterministic_rng.h"
 namespace arnis::models_3d
 {
-inline constexpr std::uint8_t USE_MODEL = 1, USE_WALL = 2, USE_ROOF = 4, USE_FACADE = 8;
+inline constexpr std::uint8_t USE_MODEL = 1, USE_WALL = 2, USE_ROOF = 4, USE_FACADE = 8,
+							  USE_PAINT = 16;
 Block closest_block(RGBTuple color);
 Block paint_block_for_color(RGBTuple color);
 Block facade_block_for_color(RGBTuple color);

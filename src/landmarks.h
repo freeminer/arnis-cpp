@@ -63,6 +63,9 @@ struct Landmark
 	// Entry drawings are downloaded into the shared cache and may need a
 	// quarter-turn independent of the world's residual rotation.
 	std::optional<double> drawing_rotation = std::nullopt;
+	// Published drawings use a prescan-selected terrain datum. Keeping it on
+	// the landmark prevents each placement pass from independently re-leveling.
+	std::optional<int> fixed_base_y = std::nullopt;
 	std::shared_ptr<const std::string> owned_name;
 	std::shared_ptr<const std::string> owned_qid;
 	std::shared_ptr<const std::string> owned_schematic_path;
@@ -99,6 +102,11 @@ struct PrescanResult
 	std::vector<std::pair<int, int>> deferred_regions;
 };
 
+// World columns covered by placed landmark drawings, plus the one-column
+// clearance ring used by vegetation and tree placement.
+std::vector<std::pair<int, int>> drawn_columns(
+		const PrescanResult &plan, double scale, double rotation_degrees);
+
 const std::vector<Landmark> &catalogue();
 bool sturdy(const world_editor::WorldEditor &editor, Block block);
 bool has_landmark(const std::string &qid);
@@ -132,9 +140,11 @@ std::size_t place_all(world_editor::WorldEditor &, const PrescanResult &, double
 // placement plan so tile deferral and suppression use the same path.
 void add_entry_drawings(PrescanResult &, const std::vector<ProcessedElement> &,
 		world_editor::WorldEditor &, const Args &,
-		const std::filesystem::path &entries_seed);
+		const std::filesystem::path &entries_seed,
+		const std::vector<ProcessedElement> *whole_extract_elements = nullptr);
 void add_entry_relief_assets(PrescanResult &, const std::vector<ProcessedElement> &,
 		world_editor::WorldEditor &, const Args &,
-		const std::filesystem::path &entries_seed);
+		const std::filesystem::path &entries_seed,
+		const std::vector<ProcessedElement> *whole_extract_elements = nullptr);
 
 } // namespace arnis::landmarks

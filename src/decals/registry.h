@@ -2,6 +2,7 @@
 
 #include "region.h"
 #include "../map_item.h"
+#include "guide.h"
 
 #include <cstdint>
 #include <map>
@@ -53,7 +54,11 @@ enum class ShieldStyle
 {
 	Blue,
 	Yellow,
-	Green, // UK and Irish primary routes: yellow number on green.
+	Green,		// UK and Irish primary routes: yellow number on green.
+	GreenWhite, // International and Italian route plates: white number on green.
+	Red,
+	Orange,
+	Oval, // White oval route marker, as used for many Canadian and Mexican routes.
 	Interstate,
 	White,
 	WhitePlate
@@ -193,9 +198,16 @@ struct PisteMarkerKey
 	}
 };
 
+struct GuideKey
+{
+	GuidePanel panel;
+	bool operator==(const GuideKey &) const = default;
+	bool operator<(const GuideKey &other) const { return panel < other.panel; }
+};
+
 class DecalKey : public std::variant<PictogramKey, TextKey, TrafficKey, SpeedLimitKey,
 						 RouteShieldKey, PosterKey, ColumnPosterKey, MachineKey,
-						 LocalMapKey, PisteBoardKey, PisteMarkerKey>
+						 LocalMapKey, PisteBoardKey, PisteMarkerKey, GuideKey>
 {
 public:
 	using variant::variant;

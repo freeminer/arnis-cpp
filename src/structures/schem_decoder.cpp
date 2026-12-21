@@ -1,5 +1,6 @@
 #include "schem_decoder.h"
 #include "../assets_root.h"
+#include "../ground_decoration.h"
 #include "../tile.h"
 #include "../../../arnis_adapter.h"
 
@@ -8,6 +9,7 @@
 #include <stdexcept>
 #include <unordered_map>
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <fstream>
 #include <iostream>
@@ -333,28 +335,75 @@ bool place_structure(world_editor::WorldEditor &editor,
 	const std::vector<Block> replace_all;
 	std::unordered_map<const SchemProperties *, std::shared_ptr<const SchemProperties>>
 			rotated_properties;
-	bool placed = false;
+	struct DeferredPlant
+	{
+		int x, y, z;
+		BlockWithProperties block;
+	};
+	std::vector<DeferredPlant> plants;
 	for (const auto &voxel : structure.voxels) {
 		const auto [rx, rz] = rotate_cell(voxel.x, voxel.z);
 		const int wx = base_x + rx - anchor_x;
 		const int wz = base_z + rz - anchor_z;
 		BlockWithProperties block{voxel.resolved_block,
 				properties_for_rotation(voxel, k, rotated_properties)};
-		if (block.block == block_definitions::AIR)
-			continue;
-		editor.set_block_with_properties_absolute(
-				std::move(block), wx, base_y + voxel.y, wz, nullptr, &replace_all);
 		if (ground)
 			editor.set_block_absolute(*ground, wx, base_y - 1, wz, nullptr, &replace_all);
-		placed = true;
+		if (ground_decoration::is_undergrowth(block.block)) {
+			plants.push_back({wx, base_y + voxel.y, wz, std::move(block)});
+			continue;
+		}
+		editor.set_block_with_properties_absolute(
+				std::move(block), wx, base_y + voxel.y, wz, nullptr, &replace_all);
+	}
+	std::sort(plants.begin(), plants.end(),
+			[](const auto &a, const auto &b) { return a.y < b.y; });
+	for (auto &plant : plants) {
+		const auto existing = editor.get_block_absolute(plant.x, plant.y, plant.z);
+		if (existing && !ground_decoration::is_undergrowth(*existing))
+			continue;
+
+		const auto below = editor.get_block_absolute(plant.x, plant.y - 1, plant.z);
+		const auto &lower_halves = ground_decoration::plant_lower_half_blocks();
+		const auto &stacked_parts = ground_decoration::stacked_plant_parts();
+		bool holds = true;
+		bool already_supported_stack = false;
+		if (std::find(lower_halves.begin(), lower_halves.end(), plant.block.block) !=
+				lower_halves.end()) {
+			const auto above = editor.get_block_absolute(plant.x, plant.y + 1, plant.z);
+			if (above && !ground_decoration::is_undergrowth(*above))
+				holds = false;
+		}
+		if (holds && std::find(stacked_parts.begin(), stacked_parts.end(),
+							 plant.block.block) != stacked_parts.end()) {
+			const bool stacked_on_plant =
+					below && (*below == plant.block.block ||
+									 std::find(lower_halves.begin(), lower_halves.end(),
+											 *below) != lower_halves.end());
+			already_supported_stack = stacked_on_plant;
+			if (!stacked_on_plant && plant.block.block != block_definitions::SUGAR_CANE &&
+					plant.block.block != block_definitions::CACTUS)
+				holds = false;
+		}
+		if (holds && !already_supported_stack && below) {
+			const auto &loose = ground_decoration::loose_plant_blocks();
+			holds = std::find(loose.begin(), loose.end(), *below) == loose.end() &&
+					*below != block_definitions::WATER &&
+					*below != block_definitions::LAVA;
+		} else if (holds && !already_supported_stack) {
+			holds = plant.y - 1 == editor.get_ground_level(plant.x, plant.z);
+		}
+		if (!holds)
+			continue;
+		editor.set_block_with_properties_absolute(
+				std::move(plant.block), plant.x, plant.y, plant.z, nullptr, &replace_all);
 	}
 	for (const auto &entity : structure.entities) {
 		const auto [rx, rz] = rotate_cell(entity.x, entity.z);
 		place_native_entity(editor, base_x + rx - anchor_x, base_y + entity.y,
 				base_z + rz - anchor_z, entity);
-		placed = true;
 	}
-	return placed;
+	return true;
 }
 
 std::vector<std::pair<int, int>> structure_base(const StructureSchematic &structure,
@@ -377,6 +426,36 @@ std::vector<std::pair<int, int>> structure_base(const StructureSchematic &struct
 	std::vector<std::pair<int, int>> columns;
 	for (const auto &voxel : structure.voxels) {
 		if (voxel.y >= storey || voxel.resolved_block == block_definitions::AIR)
+			continue;
+		const auto [rx, rz] = rotate_cell(voxel.x, voxel.z);
+		columns.emplace_back(base_x + rx - anchor_x, base_z + rz - anchor_z);
+	}
+	std::sort(columns.begin(), columns.end());
+	columns.erase(std::unique(columns.begin(), columns.end()), columns.end());
+	return columns;
+}
+
+std::vector<std::pair<int, int>> structure_footing(const StructureSchematic &structure,
+		int base_x, int base_z, unsigned rotation, int storey)
+{
+	const unsigned k = rotation & 3u;
+	const auto rotate_cell = [&](int x, int z) {
+		switch (k) {
+		case 1:
+			return std::pair{structure.length - 1 - z, x};
+		case 2:
+			return std::pair{structure.width - 1 - x, structure.length - 1 - z};
+		case 3:
+			return std::pair{z, structure.width - 1 - x};
+		default:
+			return std::pair{x, z};
+		}
+	};
+	const auto [anchor_x, anchor_z] = rotate_cell(structure.anchor_x, structure.anchor_z);
+	std::vector<std::pair<int, int>> columns;
+	for (const auto &voxel : structure.voxels) {
+		if (voxel.y >= storey || voxel.resolved_block == block_definitions::AIR ||
+				ground_decoration::is_undergrowth(voxel.resolved_block))
 			continue;
 		const auto [rx, rz] = rotate_cell(voxel.x, voxel.z);
 		columns.emplace_back(base_x + rx - anchor_x, base_z + rz - anchor_z);
@@ -2004,7 +2083,8 @@ std::string rotate_rail_shape(const std::string &shape, unsigned rotation)
 	return shape;
 }
 std::unordered_map<std::string, std::string> rotated_properties_impl(
-		const std::unordered_map<std::string, std::string> &input, unsigned rotation)
+		const std::unordered_map<std::string, std::string> &input, unsigned rotation,
+		bool sixteenths = false)
 {
 	std::unordered_map<std::string, std::string> output;
 	for (const auto &[key, value] : input) {
@@ -2014,7 +2094,15 @@ std::unordered_map<std::string, std::string> rotated_properties_impl(
 			output.emplace(key, rotate_direction(value, rotation));
 		else if (key == "shape")
 			output.emplace(key, rotate_rail_shape(value, rotation));
-		else if (key == "axis" && (rotation & 1))
+		else if (sixteenths && key == "rotation") {
+			unsigned turn = 0;
+			const auto [end, error] =
+					std::from_chars(value.data(), value.data() + value.size(), turn);
+			if (error == std::errc{} && end == value.data() + value.size() && turn < 16)
+				output.emplace(key, std::to_string((turn + 4 * (rotation & 3u)) % 16));
+			else
+				output.emplace(key, value);
+		} else if (key == "axis" && (rotation & 1))
 			output.emplace(key, value == "x" ? "z" : value == "z" ? "x" : value);
 		else
 			output.emplace(key, value);
@@ -2027,6 +2115,12 @@ std::unordered_map<std::string, std::string> rotate_schem_properties(
 		const std::unordered_map<std::string, std::string> &input, unsigned rotation)
 {
 	return rotated_properties_impl(input, rotation);
+}
+
+std::unordered_map<std::string, std::string> rotate_drawing_schem_properties(
+		const std::unordered_map<std::string, std::string> &input, unsigned rotation)
+{
+	return rotated_properties_impl(input, rotation, true);
 }
 
 BlockWithProperties resolve_schem_block_with_properties(const std::string &name)

@@ -578,9 +578,27 @@ std::vector<TallModel> tall_models_in(const osm_parser::RawOsmDocument &data)
 	return result;
 }
 
-std::vector<TallModel> landmark_tall_models_in(
-		const osm_parser::RawOsmDocument &data, const geographic::LLBBox &bbox)
+std::vector<TallModel> landmark_tall_models_in(const osm_parser::RawOsmDocument &data,
+		const geographic::LLBBox &bbox, std::optional<double> rotation)
 {
+	constexpr double turn_tolerance_degrees = 3.0;
+	const auto turn_fits = [&](const landmarks::Landmark &landmark) {
+		if (!rotation)
+			return true;
+		// Published drawings can be rotated by quarter-turns to suit the world;
+		// pre-oriented models cannot. Keep the two cases aligned with Rust's
+		// Landmark::fits instead of rejecting every drawing whose turn differs
+		// from the world by more than the small residual tolerance.
+		if (landmark.drawing_rotation) {
+			const double quarters =
+					std::round((*rotation - *landmark.drawing_rotation) / 90.0);
+			const double residual =
+					*rotation - *landmark.drawing_rotation - quarters * 90.0;
+			return std::abs(residual) <= turn_tolerance_degrees;
+		}
+		return !landmark.turn ||
+			   std::abs(*rotation - *landmark.turn) <= turn_tolerance_degrees;
+	};
 	const auto identity_matches = [](const landmarks::Landmark &landmark,
 										  std::string_view type, std::uint64_t id,
 										  const tags_t &tags) {
@@ -597,6 +615,8 @@ std::vector<TallModel> landmark_tall_models_in(
 	};
 	std::vector<TallModel> result;
 	for (const auto &landmark : landmarks::catalogue()) {
+		if (!turn_fits(landmark))
+			continue;
 		bool in_data = false;
 		for (const auto &node : data.nodes)
 			if (identity_matches(landmark, "node", node.id, node.tags)) {

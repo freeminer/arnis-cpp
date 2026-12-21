@@ -23,9 +23,12 @@ struct MappedTower
 {
 	int x = 0;
 	int z = 0;
+	int base_y = 0;
 	int top_y = 0;
 	std::optional<int> deck_y;
 	Block paint{};
+
+	int portal_y() const;
 };
 
 struct MappedSupports

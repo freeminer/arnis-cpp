@@ -39,6 +39,8 @@ struct Response
 	bool too_large = false;
 };
 
+bool catalogue_url(std::string_view text);
+
 std::size_t receive(char *data, std::size_t size, std::size_t count, void *context)
 {
 	auto &response = *static_cast<Response *>(context);
@@ -54,35 +56,55 @@ std::size_t receive(char *data, std::size_t size, std::size_t count, void *conte
 std::optional<std::vector<std::uint8_t>> request(
 		const std::string &url, std::size_t cap, std::uint64_t expected_bytes)
 {
-	CURL *curl = curl_easy_init();
-	if (!curl)
-		return std::nullopt;
-	Response response;
-	response.cap = cap;
 	const long transfer_seconds = std::clamp<long>(
 			static_cast<long>(expected_bytes / (100 * 1024)) + 10, 10, 60);
-	curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
-	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, STEP_TIMEOUT_SECONDS);
-	curl_easy_setopt(curl, CURLOPT_TIMEOUT, transfer_seconds);
-	curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-	curl_easy_setopt(curl, CURLOPT_USERAGENT, "Arnis-Cpp (+https://arnismc.com)");
-	curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "identity");
-	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receive);
-	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
-	const auto result = curl_easy_perform(curl);
-	long status = 0;
-	char *effective_url = nullptr;
-	curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-	curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &effective_url);
-	const bool same_host =
-			effective_url &&
-			std::string_view(effective_url).starts_with("https://immersivemap.dev/");
-	curl_easy_cleanup(curl);
-	if (result != CURLE_OK || response.too_large || status < 200 || status >= 300 ||
-			!same_host)
-		return std::nullopt;
-	return std::move(response.bytes);
+	const auto deadline =
+			std::chrono::steady_clock::now() + std::chrono::seconds(transfer_seconds);
+	std::string current = url;
+	for (int redirects = 0; redirects <= 5; ++redirects) {
+		CURL *curl = curl_easy_init();
+		if (!curl)
+			return std::nullopt;
+		Response response;
+		response.cap = cap;
+		const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+				deadline - std::chrono::steady_clock::now());
+		if (remaining <= std::chrono::milliseconds::zero()) {
+			curl_easy_cleanup(curl);
+			return std::nullopt;
+		}
+		curl_easy_setopt(curl, CURLOPT_URL, current.c_str());
+		// Resolve and validate each hop before making another request; this avoids
+		// contacting a foreign host even when it redirects back to the catalogue.
+		curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
+		curl_easy_setopt(curl, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
+		curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, STEP_TIMEOUT_SECONDS);
+		curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, static_cast<long>(remaining.count()));
+		curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+		curl_easy_setopt(curl, CURLOPT_USERAGENT, "Arnis-Cpp (+https://arnismc.com)");
+		curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "identity");
+		curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receive);
+		curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+		const auto result = curl_easy_perform(curl);
+		long status = 0;
+		char *redirect_url = nullptr;
+		curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+		curl_easy_getinfo(curl, CURLINFO_REDIRECT_URL, &redirect_url);
+		if (result == CURLE_OK && status >= 300 && status < 400 && redirect_url) {
+			const std::string next = redirect_url;
+			curl_easy_cleanup(curl);
+			if (redirects == 5 || !catalogue_url(next))
+				return std::nullopt;
+			current = next;
+			continue;
+		}
+		curl_easy_cleanup(curl);
+		if (result != CURLE_OK || response.too_large || status < 200 || status >= 300 ||
+				!catalogue_url(current))
+			return std::nullopt;
+		return std::move(response.bytes);
+	}
+	return std::nullopt;
 }
 
 bool write_atomic(
@@ -146,6 +168,33 @@ bool listed_file(const Entry &entry, const std::vector<std::uint8_t> &bytes)
 {
 	return bytes.size() == entry.bytes && sha256_hex(bytes) == entry.sha256 &&
 		   valid_glb(bytes);
+}
+
+bool catalogue_url(std::string_view text)
+{
+	CURLU *url = curl_url();
+	if (!url)
+		return false;
+	const std::string owned(text);
+	const bool parsed = curl_url_set(url, CURLUPART_URL, owned.c_str(), 0) == CURLUE_OK;
+	char *scheme = nullptr;
+	char *host = nullptr;
+	char *port = nullptr;
+	const bool valid =
+			parsed && curl_url_get(url, CURLUPART_SCHEME, &scheme, 0) == CURLUE_OK &&
+			curl_url_get(url, CURLUPART_HOST, &host, 0) == CURLUE_OK &&
+			std::string_view(scheme) == "https" &&
+			std::string_view(host) == "immersivemap.dev" &&
+			(curl_url_get(url, CURLUPART_PORT, &port, CURLU_DEFAULT_PORT) != CURLUE_OK ||
+					std::string_view(port) == "443");
+	if (scheme)
+		curl_free(scheme);
+	if (host)
+		curl_free(host);
+	if (port)
+		curl_free(port);
+	curl_url_cleanup(url);
+	return valid;
 }
 
 bool marker_holds(const std::filesystem::path &path)
@@ -260,7 +309,7 @@ FetchResult Client::fetch(const Entry &entry) const
 				Miss{MissKind::Changed,
 						"the catalogue host previously returned a different file"}};
 	if (entry.bytes == 0 || entry.bytes > MAX_BYTES || entry.sha256.size() != 64 ||
-			!entry.url.starts_with("https://immersivemap.dev/"))
+			!catalogue_url(entry.url))
 		return {std::nullopt, Miss{MissKind::Changed, "invalid model listing"}};
 	const auto now = std::chrono::steady_clock::now();
 	std::chrono::steady_clock::time_point deadline;

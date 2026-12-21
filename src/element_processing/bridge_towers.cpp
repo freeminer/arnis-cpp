@@ -138,6 +138,13 @@ std::pair<int, int> centre(const Part &p)
 }
 }
 
+int MappedTower::portal_y() const
+{
+	constexpr float LEAST_DECK_SHARE = 0.25f;
+	return deck_y.value_or(saturating_add_i32(base_y,
+			rust_round_i32(static_cast<float>(top_y - base_y) * LEAST_DECK_SHARE)));
+}
+
 float CableSpan::u(int x, int z) const
 {
 	return (static_cast<float>(x) - origin_x) * dir_x +
@@ -459,7 +466,7 @@ MappedSupports collect(const std::vector<ProcessedElement> &elements,
 					saturating_add_i32(deck_part->base_y,
 							rust_round_i32(*deck_part->height_m * scale)),
 					1);
-		result.towers.push_back({cx, cz,
+		result.towers.push_back({cx, cz, tallest->base_y,
 				saturating_add_i32(
 						tallest->base_y, rust_round_i32(*tallest->height_m * scale)),
 				deck_y, support_block(tallest->way->tags)});

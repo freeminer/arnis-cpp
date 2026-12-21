@@ -147,7 +147,7 @@ std::optional<std::string_view> country_at(double latitude, double longitude)
 			for (const auto &point : ring) {
 				const double distance = std::hypot(
 						(point.lon - longitude) * east_west_scale, point.lat - latitude);
-				if (distance < nearest) {
+				if (distance <= nearest_reach && (!best || distance < nearest)) {
 					nearest = distance;
 					best = &country;
 				}

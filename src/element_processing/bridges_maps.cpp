@@ -60,6 +60,7 @@ constexpr int STACKED_DECK_HEADROOM = 6;
 constexpr int LOWER_DECK_GAP = STACKED_DECK_HEADROOM - 1;
 constexpr int DECK_STRUCTURE_DEPTH = 2;
 constexpr int OBSTACLE_GRID_CELL = 64;
+constexpr int RAIL_ON_DECK_REACH = 2;
 constexpr float EDGE_MAX_FAN = 2.0f * std::numbers::pi_v<float> / 3.0f;
 constexpr float EDGE_ROAD_MARGIN = std::numbers::pi_v<float> / 4.0f;
 
@@ -1677,15 +1678,13 @@ BridgeStructureMap BridgeStructureMap::build(
 			if (group_style == bridge_styles::BridgeStyle::Suspension &&
 					mapped_cable_pylons.size() >= 2) {
 				for (const auto &tower : mapped_supports.towers) {
-					if (!tower.deck_y || std::find(mapped_cable_pylons.begin(),
-												 mapped_cable_pylons.end(),
-												 std::pair{tower.x, tower.z}) ==
-												 mapped_cable_pylons.end())
+					if (std::find(mapped_cable_pylons.begin(), mapped_cable_pylons.end(),
+								std::pair{tower.x, tower.z}) == mapped_cable_pylons.end())
 						continue;
 					const float u = (tower.x - axis_start.first) * axis_dx +
 									(tower.z - axis_start.second) * axis_dz;
 					profile_requirements.emplace_back(
-							u, static_cast<float>(*tower.deck_y));
+							u, static_cast<float>(tower.portal_y()));
 				}
 			}
 			std::unordered_set<std::pair<int, int>, XZPairHash> group_nodes;
@@ -2700,6 +2699,55 @@ BridgeStructureMap BridgeStructureMap::build(
 				result.rail_decks_[way.id] = std::move(info);
 			}
 		}
+		// A mapped suspension cable carries a nearby railway deck too. Mark the
+		// same local road-deck footprint Rust uses, then let the rail renderer
+		// omit supports which would collide with the cables above it.
+		std::unordered_map<std::pair<int, int>, int, XZPairHash> hung_decks;
+		for (const auto &element : elements) {
+			if (!element.is_way())
+				continue;
+			const auto &way = element.as_way();
+			const auto member = result.members_.find(way.id);
+			if (member == result.members_.end() || !member->second.cable_span ||
+					member->second.ys.empty())
+				continue;
+			const auto cells = way_cells(way);
+			const auto count = std::min(cells.size(), member->second.ys.size());
+			const int half = highway_block_range(way, scale);
+			for (std::size_t i = 0; i < count; ++i) {
+				const auto [x, z] = cells[i];
+				if (!member->second.cable_span->suspends(x, z))
+					continue;
+				for (int dx = -half; dx <= half; ++dx)
+					for (int dz = -half; dz <= half; ++dz) {
+						auto [it, inserted] = hung_decks.try_emplace(
+								std::pair{x + dx, z + dz}, member->second.ys[i]);
+						if (!inserted)
+							it->second = std::max(it->second, member->second.ys[i]);
+					}
+			}
+		}
+		for (const auto *way : rail_bridge_ways) {
+			auto deck = result.rail_decks_.find(way->id);
+			if (deck == result.rail_decks_.end() || deck->second.ys.empty())
+				continue;
+			const auto cells = railways::build_smoothed_centerline(*way);
+			const auto count = std::min(cells.size(), deck->second.ys.size());
+			deck->second.hung.assign(deck->second.ys.size(), false);
+			for (std::size_t i = 0; i < count; ++i) {
+				const auto [x, z] = cells[i];
+				const int y = deck->second.ys[i];
+				for (int dx = -RAIL_ON_DECK_REACH;
+						dx <= RAIL_ON_DECK_REACH && !deck->second.hung[i]; ++dx)
+					for (int dz = -RAIL_ON_DECK_REACH; dz <= RAIL_ON_DECK_REACH; ++dz) {
+						const auto found = hung_decks.find({x + dx, z + dz});
+						if (found != hung_decks.end() && found->second >= y - 1) {
+							deck->second.hung[i] = true;
+							break;
+						}
+					}
+			}
+		}
 	}
 	return result;
 }
@@ -2909,6 +2957,36 @@ std::optional<int> BridgeSurfaceMap::deck_y_at(int x, int z) const
 	return it == deck_y_.end() ? std::nullopt : std::optional<int>(it->second);
 }
 
+std::optional<std::pair<int, int>> BridgeSurfaceMap::lane_span_at(int x, int z) const
+{
+	if (fills_.contains({x, z}))
+		return std::nullopt;
+	const auto high = deck_y_.find({x, z});
+	const auto low = deck_low_y_.find({x, z});
+	if (high == deck_y_.end() || low == deck_low_y_.end())
+		return std::nullopt;
+	return std::pair{low->second, high->second};
+}
+
+std::optional<int> BridgeSurfaceMap::rail_deck_at(int x, int z) const
+{
+	const auto it = rail_deck_y_.find({x, z});
+	return it == rail_deck_y_.end() ? std::nullopt : std::optional<int>(it->second);
+}
+
+std::optional<int> BridgeSurfaceMap::curb_at(int x, int z) const
+{
+	const auto it = railings_.find({x, z});
+	return it == railings_.end() ? std::nullopt : std::optional<int>(it->second);
+}
+
+std::optional<int> BridgeSurfaceMap::fill_at(int x, int z) const
+{
+	if (!fills_.contains({x, z}))
+		return std::nullopt;
+	return deck_y_at(x, z);
+}
+
 std::optional<std::pair<std::pair<int, int>, int>> BridgeSurfaceMap::nearest_deck_cell(
 		int x, int z, int radius) const
 {
@@ -2988,6 +3066,18 @@ void BridgeSurfaceMap::set_deck_parts(
 				parts)
 {
 	deck_parts_ = std::move(parts);
+	fills_.clear();
+	for (const auto &[_, deck] : deck_parts_) {
+		if (!deck)
+			continue;
+		for (const auto &[x, z, y] : deck->fills) {
+			(void)y;
+			// Rust marks only uncovered cells as fill. Preserve real road lanes
+			// where another deck part overlaps the planned gap between decks.
+			if (!deck_y_.contains({x, z}))
+				fills_.emplace(x, z);
+		}
+	}
 }
 
 std::optional<std::pair<std::uint64_t, int>> BridgeSurfaceMap::rail_track_at(

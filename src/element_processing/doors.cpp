@@ -26,6 +26,9 @@ void generate_doors(crate::world_editor::WorldEditor &editor,
 
 		int x = element.x;
 		int z = element.z;
+		if (editor.door_stepped_in(x, z))
+			return;
+		editor.keep_door_way_around(x, z);
 
 		editor.set_block(crate::block_definitions::GRAY_CONCRETE, x, 0, z, std::nullopt,
 				std::nullopt);

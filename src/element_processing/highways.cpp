@@ -1775,6 +1775,11 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 							 way.tags.get("footway") == "crossing";
 	// Crossing paths and driveways share the kerb opening and grade of the road.
 	const bool crossing_way = highway_type == "service" || crosses_the_road(way.tags);
+	const bool paved_ends =
+			editor.lowers_streets() && is_walkway(highway_type) &&
+			highway_type != "pedestrian" && crosses_the_road(way.tags) &&
+			block_types.size() == 1 &&
+			block_types.front() == crate::block_definitions::GRAY_CONCRETE;
 	const bool sinks_with_street =
 			(is_carriageway(highway_type) && highway_type != "service") ||
 			crosses_the_road(way.tags);
@@ -2500,10 +2505,15 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 													sidewalk_protection
 											? sidewalk_protection
 											: way_surface_protection;
-							const auto road_block =
-									race_mark.value_or(paving_block(set_x, set_z,
-											crossed_road ? crossed_road->palette()
-														 : block_types));
+							const bool on_street = editor.on_carriageway(set_x, set_z) ||
+												   editor.on_sunk_street(set_x, set_z);
+							const auto palette =
+									paved_ends && !on_street
+											? sidewalk_paving_palette()
+											: (crossed_road ? crossed_road->palette()
+															: block_types);
+							const auto road_block = race_mark.value_or(
+									paving_block(set_x, set_z, palette));
 							if (surface_absolute) {
 								editor.set_block_absolute(road_block, set_x, road_y,
 										set_z,

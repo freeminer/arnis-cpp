@@ -4,6 +4,7 @@
 #include "../floodfill_cache.h"
 #include "../osm_parser.h"
 #include "../overture.h"
+#include "../element_processing/bridge_towers.h"
 
 #include <algorithm>
 #include <cmath>
@@ -185,7 +186,8 @@ ApplyResult apply(std::vector<ProcessedElement> &elements, const Ground &ground,
 		if (!way || (way->id & ::arnis::overture::OVERTURE_ID_HIGH_BIT) != 0 ||
 				!way->tags.contains("building") || way->tags.contains("height") ||
 				way->tags.contains("building:levels") ||
-				way->tags.contains("building:part"))
+				way->tags.contains("building:part") ||
+				bridge_towers::is_support(way->tags))
 			continue;
 		if (const auto measured = measure(*way, ground, bbox, scale)) {
 			if (measured->top >= SATURATED)

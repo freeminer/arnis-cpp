@@ -12,11 +12,22 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
+
+namespace arnis::bridges
+{
+class BridgeSurfaceMap;
+}
+namespace arnis::fm_town_signs
+{
+struct Plan;
+}
 namespace arnis::signage
 {
+struct GuidePlan;
 bool place_native_sign_panel(world_editor::WorldEditor &editor, int x, int y, int z,
 		std::int8_t facing, const decals::DecalKey &key, bool require_hosts);
 
@@ -47,7 +58,11 @@ struct SignageContext
 	std::shared_ptr<const decals::DecalRegistry> registry;
 	SignageLevel level{SignageLevel::None};
 	decals::SignRegion region{decals::SignRegion::Europe};
+	// Country-level route shield conventions refine the broader SignRegion.
+	std::string country;
 	IntersectionIndex intersections;
+	std::shared_ptr<const GuidePlan> guide;
+	std::shared_ptr<const arnis::fm_town_signs::Plan> town;
 	mutable std::unordered_map<std::uint64_t, NodeSignHeading> node_headings;
 	mutable std::unordered_map<std::uint64_t, CrossingRails> crossing_rails;
 	double scale{1.0};
@@ -80,7 +95,8 @@ struct WaySigns
 {
 	std::optional<decals::DecalKey> speed, shield, no_entry, cycleway;
 };
-WaySigns highway_way_signs(const tags_t &tags, decals::SignRegion region);
+WaySigns highway_way_signs(
+		const tags_t &tags, decals::SignRegion region, std::string_view country = {});
 std::optional<decals::DecalKey> highway_node_sign(const tags_t &tags, SignageLevel level);
 std::optional<decals::DecalKey> power_sign(const tags_t &tags);
 std::vector<decals::DecalKey> advertising_keys(const tags_t &tags, std::uint64_t id);
@@ -89,11 +105,14 @@ std::optional<decals::DecalKey> furniture_pictogram(const tags_t &tags);
 std::shared_ptr<const decals::DecalRegistry> build_registry(
 		const std::vector<ProcessedElement> &elements, SignageLevel level,
 		decals::SignRegion region, double scale,
-		int first_map_id = decals::DecalRegistry::FIRST_ID, bool winter = false);
+		int first_map_id = decals::DecalRegistry::FIRST_ID, bool winter = false,
+		std::string_view country = {}, const XZBBox *bounds = nullptr,
+		const arnis::fm_town_signs::Plan *town_plan = nullptr);
 std::shared_ptr<const SignageContext> build_context(
 		const std::vector<ProcessedElement> &elements, SignageLevel level,
 		decals::SignRegion region, double scale, const RoadMaskBitmap &carriageway,
-		int first_map_id = decals::DecalRegistry::FIRST_ID, bool winter = false);
+		int first_map_id = decals::DecalRegistry::FIRST_ID, bool winter = false,
+		std::string_view country = {}, const XZBBox *bounds = nullptr);
 IntersectionIndex build_intersection_index(
 		const std::vector<ProcessedElement> &elements, double scale);
 std::unordered_map<std::uint64_t, NodeSignHeading> build_node_headings(
@@ -124,6 +143,12 @@ void generate_power_signage(world_editor::WorldEditor &editor, const ProcessedWa
 void generate_highway_way_signage(world_editor::WorldEditor &editor,
 		const ProcessedWay &way, const BuildingFootprintBitmap &footprints,
 		const RoadMaskBitmap &road_mask);
+void generate_guide_signage(world_editor::WorldEditor &editor, const ProcessedWay &way,
+		const BuildingFootprintBitmap &footprints,
+		const bridges::BridgeSurfaceMap &bridge_surface);
+void generate_town_signage(world_editor::WorldEditor &editor, const ProcessedWay &way,
+		const BuildingFootprintBitmap &footprints,
+		const bridges::BridgeSurfaceMap &bridges);
 void generate_parking_signage(world_editor::WorldEditor &editor, const ProcessedWay &way,
 		const BuildingFootprintBitmap &footprints, const RoadMaskBitmap &road_mask);
 

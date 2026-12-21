@@ -6,6 +6,8 @@
 #include "shoreline.h"
 #include "../../http.h"
 #include "settings.h"
+#include "../net.h"
+#include "../telemetry.h"
 #include <filesystem>
 #include <fstream>
 #include "../../arnis_adapter.h"
@@ -20,6 +22,7 @@
 #include <deque>
 #include <limits>
 #include <iomanip>
+#include <iostream>
 #include <sstream>
 #include <system_error>
 #include <utility>
@@ -53,10 +56,13 @@ bool missing_esa_tile(const std::filesystem::path &marker)
 // also lets separate chunk generations reuse the same ESA source data.
 std::vector<std::uint8_t> fetch_cached_esa_range(const std::string &url,
 		std::uint64_t offset, std::uint64_t length,
-		const std::filesystem::path &cache_dir)
+		const std::filesystem::path &cache_dir, std::string *failure_kind = nullptr)
 {
-	if (length == 0 || length > std::numeric_limits<std::size_t>::max())
+	if (length == 0 || length > std::numeric_limits<std::size_t>::max()) {
+		if (failure_kind)
+			*failure_kind = "other";
 		return {};
+	}
 	const auto slash = url.find_last_of('/');
 	const auto basename = slash == std::string::npos ? url : url.substr(slash + 1);
 	const auto missing_path = cache_dir / (basename + ".missing");
@@ -106,11 +112,21 @@ std::vector<std::uint8_t> fetch_cached_esa_range(const std::string &url,
 		}
 		return {};
 	}
-	if (!response.succeeded || response.response_code != 206)
+	if (!response.succeeded || response.response_code != 206) {
+		if (failure_kind)
+			*failure_kind =
+					response.response_code > 0
+							? net::error_kind(
+									  "HTTP " + std::to_string(response.response_code))
+							: "other";
 		return {};
+	}
 	std::vector<std::uint8_t> bytes(response.data.begin(), response.data.end());
-	if (bytes.empty() || bytes.size() != static_cast<std::size_t>(length))
+	if (bytes.empty() || bytes.size() != static_cast<std::size_t>(length)) {
+		if (failure_kind)
+			*failure_kind = "other";
 		return {};
+	}
 	std::filesystem::create_directories(cache_dir, ec);
 	if (ec)
 		return bytes;
@@ -243,20 +259,62 @@ LandCoverData fetch_land_cover_data(const GeographicBounds &bbox, std::size_t wi
 	const auto cache_dir = cache::provider_cache_root("land_cover");
 	std::error_code cache_error;
 	std::filesystem::create_directories(cache_dir, cache_error);
-	const auto fetch = [cache_dir](const std::string &url, std::uint64_t offset,
-							   std::uint64_t length) {
-		return fetch_cached_esa_range(url, offset, length, cache_dir);
+	std::vector<std::string> failures;
+	const auto fetch = [cache_dir, &failures](const std::string &url,
+							   std::uint64_t offset, std::uint64_t length) {
+		std::string failure_kind;
+		auto data = fetch_cached_esa_range(url, offset, length, cache_dir, &failure_kind);
+		if (!failure_kind.empty())
+			failures.push_back(std::move(failure_kind));
+		return data;
 	};
 	std::vector<EsaRasterTile> tiles;
-	for (const auto &[lat, lng, url] :
-			esa_tiles_for_bbox(bbox.min_lat, bbox.min_lng, bbox.max_lat, bbox.max_lng)) {
+	const auto tile_specs =
+			esa_tiles_for_bbox(bbox.min_lat, bbox.min_lng, bbox.max_lat, bbox.max_lng);
+	std::size_t failed_tiles = 0;
+	for (const auto &[lat, lng, url] : tile_specs) {
+		const auto prior_failures = failures.size();
 		EsaRasterTile tile;
-		if (read_esa_cog_into_raster(url, lat, lng, bbox.min_lat, bbox.min_lng,
-					bbox.max_lat, bbox.max_lng, tile, fetch))
+		const bool read = read_esa_cog_into_raster(url, lat, lng, bbox.min_lat,
+				bbox.min_lng, bbox.max_lat, bbox.max_lng, tile, fetch);
+		if (read)
 			tiles.push_back(std::move(tile));
+		if (failures.size() != prior_failures) {
+			++failed_tiles;
+			std::cerr << "Warning: Failed to read ESA tile " << url << '\n';
+		} else if (!read) {
+			const auto slash = url.find_last_of('/');
+			const auto basename =
+					slash == std::string::npos ? url : url.substr(slash + 1);
+			const bool known_missing =
+					missing_esa_tile(cache_dir / (basename + ".missing"));
+			if (known_missing)
+				continue;
+			failures.push_back("other");
+			++failed_tiles;
+			std::cerr << "Warning: Failed to read ESA tile " << url << '\n';
+		}
 	}
-	return assemble_land_cover_data(
+	if (failed_tiles != 0) {
+		net::note_uncached("land cover (ESA WorldCover)");
+		std::sort(failures.begin(), failures.end());
+		failures.erase(std::unique(failures.begin(), failures.end()), failures.end());
+		std::string kinds;
+		for (const auto &kind : failures) {
+			if (!kinds.empty())
+				kinds += ", ";
+			kinds += kind;
+		}
+		telemetry::send_log(telemetry::LogLevel::Warning,
+				"ESA WorldCover failed on " + std::to_string(failed_tiles) + " of " +
+						std::to_string(tile_specs.size()) + " tiles (" + kinds +
+						"); land cover may be incomplete.");
+	}
+	auto data = assemble_land_cover_data(
 			bbox, width, height, tiles, smooth_boundaries, frame_meters_per_cell);
+	if (data.grid.empty())
+		std::cerr << "Warning: No land cover data received for this area\n";
+	return data;
 }
 bool fetch_esa_tile(const std::string &url, const std::filesystem::path &file)
 {

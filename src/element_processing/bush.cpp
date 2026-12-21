@@ -245,7 +245,15 @@ const Shape &select_shape(const std::array<WeightedShape, N> &shapes, uint64_t r
 
 void place(WorldEditor &editor, int x, int z, Kind kind)
 {
-	if (editor.block_exists_absolute(x, editor.get_absolute_y(x, 1, z), z))
+	bool reaches_drawn = false;
+	for (int dz = -2; dz <= 2 && !reaches_drawn; ++dz)
+		for (int dx = -2; dx <= 2; ++dx)
+			if (editor.in_drawn(x + dx, z + dz)) {
+				reaches_drawn = true;
+				break;
+			}
+	if (reaches_drawn ||
+			editor.block_exists_absolute(x, editor.get_absolute_y(x, 1, z), z))
 		return;
 	const uint64_t shape_hash = hash(x, z, SALT_SHAPE);
 	const Shape &shape = kind == Kind::Wild		? select_shape(WILD_SHAPES, shape_hash)

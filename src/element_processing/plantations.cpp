@@ -49,6 +49,8 @@ struct FruitTree
 
 	bool place(WorldEditor &editor, int tx, int tz, int x, int z) const
 	{
+		if (editor.in_drawn(tx, tz) || editor.in_drawn(x, z))
+			return false;
 		const double horizontal = std::hypot(double(x - tx), double(z - tz));
 		if (horizontal > radius + 0.5)
 			return false;

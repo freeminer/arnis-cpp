@@ -9,6 +9,7 @@
 #include <initializer_list>
 #include <limits>
 #include <string_view>
+#include <tuple>
 
 namespace arnis
 {
@@ -18,14 +19,18 @@ int crown_probe_blocks(double scale)
 	return std::max(1, rust_numeric::round_i32(2.0 * scale));
 }
 
-bool in_headroom(const WorldEditor &editor, int x, int y, int z)
+std::optional<int> headroom(const WorldEditor &editor, int x, int z)
 {
 	if (!editor.surface_is_sealed(x, z))
-		return false;
+		return std::nullopt;
 	const double metres = editor.on_carriageway(x, z) ? 4.0 : 2.5;
-	const int clearance =
-			std::max(2, rust_numeric::round_i32(metres * std::min(editor.scale(), 1.0)));
-	return y <= editor.get_ground_level(x, z) + clearance;
+	return std::max(2, rust_numeric::round_i32(metres * std::min(editor.scale(), 1.0)));
+}
+
+bool in_headroom(const WorldEditor &editor, int x, int y, int z)
+{
+	const auto clearance = headroom(editor, x, z);
+	return clearance && y <= editor.get_ground_level(x, z) + *clearance;
 }
 
 // Rust's leaf_gap_at/leaf_hash helpers: keep canopy gaps deterministic and
@@ -618,22 +623,84 @@ void Tree::create_mapped(WorldEditor &editor, const Coord &pos,
 					pos.x, 0, pos.z, std::optional<std::vector<Block>>({WATER})))
 		return;
 
+	// Rust steps a mapped street tree out of the carriageway, or out from under
+	// an entry drawing, before choosing its procedural tree or regional model.
+	// Keep the same deterministic nearest-cell ordering and let open verge win
+	// over paving at equal distance.
+	const bool has_pack =
+			editor.scale() >= MICRO_TREE_MAX_SCALE && editor.has_schematic_tree_pack();
+	Coord placement = pos;
+	const bool beside_drawn = editor.in_drawn(pos.x, pos.z);
+	if (beside_drawn) {
+		bool on_drawn = true;
+		for (int dz = -1; dz <= 1 && on_drawn; ++dz)
+			for (int dx = -1; dx <= 1; ++dx)
+				if (!editor.in_drawn(pos.x + dx, pos.z + dz)) {
+					on_drawn = false;
+					break;
+				}
+		if (on_drawn)
+			return;
+	}
+	if ((editor.on_carriageway(pos.x, pos.z) && !has_pack) || beside_drawn) {
+		const int reach = std::max(3, rust_numeric::round_i32(8.0 * editor.scale()));
+		std::vector<std::pair<int, int>> offsets;
+		offsets.reserve(static_cast<std::size_t>((2 * reach + 1) * (2 * reach + 1)));
+		for (int dx = -reach; dx <= reach; ++dx)
+			for (int dz = -reach; dz <= reach; ++dz)
+				if (dx != 0 || dz != 0)
+					if (std::int64_t(dx) * dx + std::int64_t(dz) * dz <=
+							std::int64_t(reach) * reach)
+						offsets.emplace_back(dx, dz);
+		std::sort(offsets.begin(), offsets.end(), [&](const auto &a, const auto &b) {
+			const auto da =
+					std::int64_t(a.first) * a.first + std::int64_t(a.second) * a.second;
+			const auto db =
+					std::int64_t(b.first) * b.first + std::int64_t(b.second) * b.second;
+			return std::tuple{da,
+						   editor.surface_is_sealed(pos.x + a.first, pos.z + a.second),
+						   a.first, a.second} <
+				   std::tuple{db,
+						   editor.surface_is_sealed(pos.x + b.first, pos.z + b.second),
+						   b.first, b.second};
+		});
+		const auto fit = std::find_if(offsets.begin(), offsets.end(), [&](const auto &d) {
+			const int x = pos.x + d.first, z = pos.z + d.second;
+			return editor.owns(x, z) && !editor.on_carriageway(x, z) &&
+				   (allow_on_paved || !editor.in_piste_aisle(x, z)) &&
+				   (allow_on_paved || !editor.in_door_way(x, z)) &&
+				   !(building_footprints && building_footprints->contains(x, z)) &&
+				   !(bridge_surface && bridge_surface->contains(x, z)) &&
+				   !editor.in_clear_corridor(x, z) && !editor.in_drawn(x, z) &&
+				   !editor.is_lc_water(x, z) &&
+				   !editor.check_for_block(
+						   x, 0, z, std::optional<std::vector<Block>>({WATER}));
+		});
+		if (fit == offsets.end())
+			return;
+		placement.x += fit->first;
+		placement.z += fit->second;
+	}
+
 	if (editor.scale() >= MICRO_TREE_MAX_SCALE) {
 		trees::MappedRequest request;
 		request.habitat = trees::habitat_for_tree_type(mapped.kind);
 		if (mapped.genus)
 			request.genus = *mapped.genus;
 		request.conifer = mapped.conifer;
-		if (const auto height = wanted_tree_height_m(editor, pos.x, pos.z, &mapped))
+		if (const auto height =
+						wanted_tree_height_m(editor, placement.x, placement.z, &mapped))
 			request.want_height =
 					std::max(1, rust_numeric::round_i32(*height * editor.scale()));
 		if (editor.ground)
-			request.eco = editor.ground->ecoregion_at(editor.ground_point(pos.x, pos.z));
+			request.eco = editor.ground->ecoregion_at(
+					editor.ground_point(placement.x, placement.z));
 		if (request.eco)
-			request.beach = editor.near_beach(pos.x, pos.z,
+			request.beach = editor.near_beach(placement.x, placement.z,
 					std::clamp(std::round(12.0 * editor.scale()), 2.0, 12.0));
-		const auto placed = editor.place_mapped_regional_tree(
-				pos.x, editor.get_absolute_y(pos.x, pos.y, pos.z), pos.z, 0, request);
+		const auto placed = editor.place_mapped_regional_tree(placement.x,
+				editor.get_absolute_y(placement.x, placement.y, placement.z), placement.z,
+				0, request);
 		// Rust returns after consulting an active tree pack even if no mapped
 		// schematic was selected. Falling through here would add a procedural
 		// tree where the pack intentionally leaves the mapped slot empty.
@@ -641,8 +708,8 @@ void Tree::create_mapped(WorldEditor &editor, const Coord &pos,
 			return;
 	}
 
-	create_of_type(editor, pos, mapped.kind, building_footprints, bridge_surface, true,
-			mapped.height_m, false, false, true);
+	create_of_type(editor, placement, mapped.kind, building_footprints, bridge_surface,
+			true, mapped.height_m, false, false, true);
 }
 
 std::vector<Block> Tree::get_building_wall_blocks()
@@ -819,6 +886,8 @@ void Tree::create_of_type(WorldEditor &editor, const Coord &pos, TreeType tree_t
 	// placement to the tile containing the trunk so edge columns are generated once.
 	if (!editor.owns(pos.x, pos.z))
 		return;
+	if (editor.in_drawn(pos.x, pos.z))
+		return;
 
 	// Skip if this coordinate is inside a building
 	if (building_footprints != nullptr) {
@@ -835,6 +904,10 @@ void Tree::create_of_type(WorldEditor &editor, const Coord &pos, TreeType tree_t
 	if (!allow_on_paved && editor.tree_keep_clear_any(pos.x, pos.z))
 		return;
 	if (!allow_on_paved && editor.surface_is_sealed(pos.x, pos.z))
+		return;
+	if (!allow_on_paved && editor.in_piste_aisle(pos.x, pos.z))
+		return;
+	if (!allow_on_paved && editor.in_door_way(pos.x, pos.z))
 		return;
 
 	const std::optional<std::vector<Block>> protected_surface_blocks(
@@ -962,7 +1035,7 @@ void Tree::create_of_type(WorldEditor &editor, const Coord &pos, TreeType tree_t
 		return y <= roof_tops[roof_index(dx, dz)];
 	};
 	auto place_leaf = [&](int x, int y, int z, bool apex = false, bool surface = false) {
-		if (blocked_by_roof(x, y, z))
+		if (blocked_by_roof(x, y, z) || editor.in_drawn(x, z))
 			return;
 		// Rust suppresses ordinary canopy leaves directly above water; the apex
 		// cap is deliberately exempt so a short trunk is never left exposed.
@@ -1032,16 +1105,21 @@ void Tree::create_of_type(WorldEditor &editor, const Coord &pos, TreeType tree_t
 		const std::array<std::pair<int, int>, 4> dirs{{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}};
 		const auto [dx, dz] = dirs[(variant_idx >> 24) & 3U];
 		const int branch_y = base_y + trunk_height - 2 - int((variant_idx >> 12) & 1U);
+		bool pruned = false;
 		for (int step = 1; step <= 2; ++step)
-			editor.set_block_absolute(tree.log_block, pos.x + dx * step, branch_y,
-					pos.z + dz * step, std::nullopt,
-					std::optional<const std::vector<Block>>(blacklist));
-		for (int bx = -1; bx <= 1; ++bx)
-			for (int by = -1; by <= 1; ++by)
-				for (int bz = -1; bz <= 1; ++bz)
-					if (std::abs(bx) + std::abs(by) + std::abs(bz) <= 2)
-						place_leaf(pos.x + dx * 2 + bx, branch_y + by,
-								pos.z + dz * 2 + bz, false, true);
+			pruned = pruned || editor.in_drawn(pos.x + dx * step, pos.z + dz * step);
+		if (!pruned) {
+			for (int step = 1; step <= 2; ++step)
+				editor.set_block_absolute(tree.log_block, pos.x + dx * step, branch_y,
+						pos.z + dz * step, std::nullopt,
+						std::optional<const std::vector<Block>>(blacklist));
+			for (int bx = -1; bx <= 1; ++bx)
+				for (int by = -1; by <= 1; ++by)
+					for (int bz = -1; bz <= 1; ++bz)
+						if (std::abs(bx) + std::abs(by) + std::abs(bz) <= 2)
+							place_leaf(pos.x + dx * 2 + bx, branch_y + by,
+									pos.z + dz * 2 + bz, false, true);
+		}
 	}
 	if (tree.drooping) {
 		const std::array<std::pair<int, int>, 8> dirs{

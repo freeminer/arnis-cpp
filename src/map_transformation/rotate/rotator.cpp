@@ -279,7 +279,8 @@ void rotate_world(double angle_degrees, std::vector<ProcessedElement> &elements,
 }
 
 void rotate_world_with_ground(double angle_degrees,
-		std::vector<ProcessedElement> &elements, cartesian::XZBBox &bbox, Ground &ground)
+		std::vector<ProcessedElement> &elements, cartesian::XZBBox &bbox, Ground &ground,
+		std::optional<cartesian::XZBBoxRect> onto)
 {
 	if (std::abs(angle_degrees) < std::numeric_limits<double>::epsilon())
 		return;
@@ -326,6 +327,22 @@ void rotate_world_with_ground(double angle_degrees,
 	const Ground::RotationMask mask{cx, cz, -std::sin(rad), std::cos(rad), bbox.min_x(),
 			bbox.max_x(), bbox.min_z(), bbox.max_z()};
 	rotate_world(angle_degrees, elements, bbox);
+	if (onto) {
+		const auto rotated_outline = bbox.outline();
+		auto output = cartesian::XZBBox::rect_from_min_max(
+				onto->min().x, onto->min().z, onto->max().x, onto->max().z);
+		if (rotated_outline) {
+			std::string error;
+			auto clipped = XZBBoxShape::create(
+					output.bounding_rect(), rotated_outline->polygons(), &error);
+			if (!clipped)
+				throw std::runtime_error(
+						"could not fit rotated outline to output area: " + error);
+			output = output.with_outline(
+					std::make_shared<const XZBBoxShape>(std::move(*clipped)));
+		}
+		bbox = std::move(output);
+	}
 	const auto new_width = static_cast<std::size_t>(bbox.max_x() - bbox.min_x() + 1);
 	const auto new_height = static_cast<std::size_t>(bbox.max_z() - bbox.min_z() + 1);
 	if (new_width == 0 || new_height == 0)
@@ -492,6 +509,13 @@ void rotate_world(double angle_degrees, std::vector<ProcessedElement> &elements,
 		cartesian::XZBBox &bbox, Ground &ground)
 {
 	rotate_world_with_ground(angle_degrees, elements, bbox, ground);
+}
+
+void rotate_world_onto(double angle_degrees, std::vector<ProcessedElement> &elements,
+		cartesian::XZBBox &bbox, Ground &ground,
+		std::optional<cartesian::XZBBoxRect> onto)
+{
+	rotate_world_with_ground(angle_degrees, elements, bbox, ground, std::move(onto));
 }
 
 }

@@ -15,6 +15,7 @@
 #include "materials.h"
 #include "../../osm_parser.h"
 #include "../../net.h"
+#include "../../../../fm_model_footprint.h"
 #include "../../../../arnis_world_editor.h"
 #include "../../../../../../util/hashing.h"
 
@@ -138,6 +139,42 @@ public:
 			return placed;
 		if (const auto old = get(id))
 			return *old;
+		// Some filesystems (notably a few network and sandboxed filesystems) do
+		// not support hard links. Use an atomic directory claim there so separate
+		// streamed pieces still agree on the first decision. The decision itself
+		// is published by rename, so readers never observe a partially-written
+		// JSON file.
+		const auto claim = path->string() + ".claim";
+		std::error_code claim_error;
+		if (std::filesystem::create_directory(claim, claim_error)) {
+			const auto fallback_temp = path->string() + ".claim.tmp";
+			bool written = false;
+			{
+				std::ofstream output(fallback_temp, std::ios::binary | std::ios::trunc);
+				if (output) {
+					output << value.dump();
+					written = bool(output);
+				}
+			}
+			if (written) {
+				std::error_code publish_error;
+				std::filesystem::rename(fallback_temp, *path, publish_error);
+				if (!publish_error) {
+					std::filesystem::remove(claim, claim_error);
+					return placed;
+				}
+			}
+			std::filesystem::remove(fallback_temp, ignored);
+			std::filesystem::remove(claim, claim_error);
+		} else if (std::filesystem::exists(claim)) {
+			// The owner may be writing the first decision now. Match the Rust
+			// bounded wait and return its outcome if it becomes readable.
+			for (int attempt = 0; attempt < 20; ++attempt) {
+				if (const auto old = get(id))
+					return *old;
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			}
+		}
 		return placed;
 	}
 };
@@ -246,27 +283,7 @@ bool intersects_area(
 
 std::optional<std::pair<int, int>> element_anchor(const ProcessedElement &element)
 {
-	if (element.is_node()) {
-		const auto &node = element.as_node();
-		return std::pair{node.x, node.z};
-	}
-	std::int64_t sx = 0, sz = 0, count = 0;
-	const auto add = [&](const ProcessedWay &way) {
-		for (const auto &node : way.nodes) {
-			sx += node.x;
-			sz += node.z;
-			++count;
-		}
-	};
-	if (element.is_way())
-		add(element.as_way());
-	else if (element.is_relation())
-		for (const auto &member : element.as_relation().members)
-			if (member.way)
-				add(*member.way);
-	if (count == 0)
-		return std::nullopt;
-	return std::pair{static_cast<int>(sx / count), static_cast<int>(sz / count)};
+	return model_element_anchor(element);
 }
 
 bool is_building(const ProcessedElement &element)

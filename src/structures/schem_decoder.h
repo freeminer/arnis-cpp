@@ -159,6 +159,8 @@ Block resolve_schem_block(const std::string &name);
 BlockWithProperties resolve_schem_block_with_properties(const std::string &name);
 std::vector<std::pair<int, int>> structure_base(const StructureSchematic &structure,
 		int base_x, int base_z, unsigned rotation, int storey);
+std::vector<std::pair<int, int>> structure_footing(const StructureSchematic &structure,
+		int base_x, int base_z, unsigned rotation, int storey);
 // Free-yaw counterpart of the quarter-turn schematic placement path.  It
 // samples destination columns so oblique placements remain gap-free.
 bool place_schem_document_yaw(world_editor::WorldEditor &, const SchemDocument &,
@@ -174,6 +176,8 @@ bool place_structure_yaw(world_editor::WorldEditor &, const StructureSchematic &
 bool place_structure_yaw(world_editor::WorldEditor &, const ColumnSchematic &, int base_x,
 		int base_y, int base_z, double yaw_degrees, double pitch_degrees = 0.0);
 std::unordered_map<std::string, std::string> rotate_schem_properties(
+		const std::unordered_map<std::string, std::string> &input, unsigned rotation);
+std::unordered_map<std::string, std::string> rotate_drawing_schem_properties(
 		const std::unordered_map<std::string, std::string> &input, unsigned rotation);
 bool place_schem_file(world_editor::WorldEditor &editor,
 		const std::filesystem::path &file, int ox, int oy, int oz);

@@ -1,5 +1,6 @@
 #include "telemetry.h"
 
+#include "net.h"
 #include "version.h"
 
 #include <curl/curl.h>
@@ -8,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cctype>
 #include <exception>
 #include <memory>
@@ -15,6 +17,7 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace arnis::telemetry
 {
@@ -23,8 +26,11 @@ namespace
 constexpr const char *TELEMETRY_URL =
 		"https://arnismc.com/telemetry/report_telemetry.php";
 constexpr unsigned MAX_SENDS_IN_FLIGHT = 4;
+constexpr auto REPEAT_LOG_WINDOW = std::chrono::seconds(60);
 std::atomic<bool> enabled{false};
 std::atomic<unsigned> sends_in_flight{0};
+std::mutex recent_logs_mutex;
+std::vector<std::pair<std::string, std::chrono::steady_clock::time_point>> recent_logs;
 std::once_flag curl_init_once;
 std::once_flag shared_init_once;
 CURLSH *shared = nullptr;
@@ -178,6 +184,20 @@ void truncate_characters(std::string &value, std::size_t max_characters)
 		value.resize(i);
 }
 
+bool sent_recently(const std::string &message, std::chrono::steady_clock::time_point now)
+{
+	std::lock_guard lock(recent_logs_mutex);
+	std::erase_if(recent_logs,
+			[&](const auto &entry) { return now - entry.second >= REPEAT_LOG_WINDOW; });
+	if (std::any_of(recent_logs.begin(), recent_logs.end(),
+				[&](const auto &entry) { return entry.first == message; }))
+		return true;
+	if (recent_logs.size() >= 64)
+		recent_logs.erase(recent_logs.begin());
+	recent_logs.emplace_back(message, now);
+	return false;
+}
+
 } // namespace
 
 void set_consent(bool value)
@@ -187,7 +207,7 @@ void set_consent(bool value)
 
 bool consent()
 {
-	return enabled.load(std::memory_order_relaxed);
+	return enabled.load(std::memory_order_relaxed) && !net::offline_mode();
 }
 
 const char *platform()
@@ -322,6 +342,8 @@ void send_log(LogLevel level, const std::string &message)
 		return;
 	auto redacted = redact_paths(redact_url_queries(message));
 	truncate_characters(redacted, 1000);
+	if (sent_recently(redacted, std::chrono::steady_clock::now()))
+		return;
 	try {
 		std::thread([slot = std::move(slot), level,
 							message = std::move(redacted)]() mutable {

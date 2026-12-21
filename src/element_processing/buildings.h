@@ -47,10 +47,14 @@ class PartyTops
 		std::vector<std::pair<int, int>> nodes;
 		std::array<int, 4> bounds{};
 		int top{};
+		int walls{};
 		std::array<std::uint64_t, 2> owners{};
+		bool outbuilding{false};
+		bool canopy{false};
 	};
 	std::vector<Ring> rings_;
 	std::vector<std::pair<std::int64_t, std::uint32_t>> index_;
+	std::vector<const Ring *> rings_at(int x, int z, std::uint64_t own) const;
 
 public:
 	double window_share{0.6};
@@ -59,6 +63,10 @@ public:
 			const std::function<bool(std::string_view, std::uint64_t)> &replaced,
 			double scale, double window_share);
 	std::optional<int> top_at(int x, int z, std::uint64_t own) const;
+	std::optional<int> walls_at(int x, int z, std::uint64_t own) const;
+	std::optional<int> own_walls(int x, int z, std::uint64_t own) const;
+	bool outbuildings_at(int x, int z, std::uint64_t own, std::optional<int> own_walls,
+			double scale) const;
 };
 
 NeighbourHeights tagged_neighbour_heights(
@@ -180,7 +188,8 @@ void generate_building_from_relation(WorldEditor &editor,
 		const std::unordered_map<std::uint64_t, std::uint64_t> *relation_part_groups =
 				nullptr,
 		const building_eras::EraIndex *era_index = nullptr,
-		const std::vector<building_values::EntryReliefAsset> *entry_reliefs = nullptr);
+		const std::vector<building_values::EntryReliefAsset> *entry_reliefs = nullptr,
+		const building_facade::StreetRanks *street_ranks = nullptr);
 std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *editor,
 		const ProcessedWay &element, const Args &args,
 		const std::optional<int> &relation_levels);
@@ -199,6 +208,7 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 		const InsetPlan *inset_plan = nullptr, const PartyTops *party_tops = nullptr,
 		const building_eras::EraIndex *era_index = nullptr,
 		const std::vector<building_values::EntryReliefAsset> *entry_reliefs = nullptr,
-		const bridges::BridgeSurfaceMap *bridge_surface = nullptr);
+		const bridges::BridgeSurfaceMap *bridge_surface = nullptr,
+		const building_facade::StreetRanks *street_ranks = nullptr);
 }
 }

@@ -520,6 +520,96 @@ bool place_schematic(world_editor::WorldEditor &editor, const Schematic &s, int 
 	}
 	return placed;
 }
+
+namespace
+{
+using TreeVoxel = std::tuple<int, int, int>;
+using ReplacedTreeVoxel = std::pair<TreeVoxel, std::optional<BlockWithProperties>>;
+
+std::set<TreeVoxel> tree_reach(
+		const std::set<TreeVoxel> &over, const std::set<TreeVoxel> &seeds)
+{
+	auto seen = seeds;
+	std::deque<TreeVoxel> todo(seeds.begin(), seeds.end());
+	while (!todo.empty()) {
+		const auto [x, y, z] = todo.front();
+		todo.pop_front();
+		for (int dx = -1; dx <= 1; ++dx)
+			for (int dy = -1; dy <= 1; ++dy)
+				for (int dz = -1; dz <= 1; ++dz) {
+					const TreeVoxel next{x + dx, y + dy, z + dz};
+					if (over.contains(next) && seen.insert(next).second)
+						todo.push_back(next);
+				}
+	}
+	return seen;
+}
+
+bool is_named_leaf(const world_editor::WorldEditor &editor, const Block &block)
+{
+	const auto name = editor.block_name(block);
+	return is_leaf_block(block) || (name && name->ends_with("_leaves"));
+}
+
+void prune_cut_wood(world_editor::WorldEditor &editor, const std::set<TreeVoxel> &model,
+		const std::vector<ReplacedTreeVoxel> &wrote, int root_top)
+{
+	std::set<TreeVoxel> standing;
+	for (const auto &[x, y, z] : model)
+		if (const auto block = editor.get_block_absolute(x, y, z);
+				block && is_log_block(*block))
+			standing.emplace(x, y, z);
+	if (std::none_of(standing.begin(), standing.end(),
+				[&](const auto &p) { return std::get<1>(p) <= root_top; }))
+		return;
+
+	const auto &loose = ground_decoration::loose_plant_blocks();
+	auto rests = [&](const TreeVoxel &p) {
+		const auto [x, y, z] = p;
+		if (const auto below = editor.get_block_absolute(x, y - 1, z))
+			if (!is_log_block(*below) && !is_named_leaf(editor, *below) &&
+					std::find(loose.begin(), loose.end(), *below) == loose.end() &&
+					*below != block_definitions::WATER)
+				return true;
+		for (int dx = -1; dx <= 1; ++dx)
+			for (int dy = -1; dy <= 1; ++dy)
+				for (int dz = -1; dz <= 1; ++dz) {
+					const TreeVoxel neighbour{x + dx, y + dy, z + dz};
+					if (model.contains(neighbour))
+						continue;
+					if (const auto block =
+									editor.get_block_absolute(x + dx, y + dy, z + dz);
+							block && is_log_block(*block))
+						return true;
+				}
+		return false;
+	};
+	std::set<TreeVoxel> held_seeds;
+	for (const auto &p : standing)
+		if (std::get<1>(p) <= root_top || rests(p))
+			held_seeds.insert(p);
+	const auto held = tree_reach(standing, held_seeds);
+	std::set<TreeVoxel> foot;
+	for (const auto &p : model)
+		if (std::get<1>(p) <= root_top)
+			foot.insert(p);
+	const auto drawn = tree_reach(model, foot);
+	const std::vector<Block> no_blacklist;
+	for (const auto &[p, before] : wrote) {
+		if (!drawn.contains(p) || held.contains(p) || !standing.contains(p))
+			continue;
+		const auto [x, y, z] = p;
+		if (before && (is_named_leaf(editor, before->block) ||
+							  std::find(loose.begin(), loose.end(), before->block) ==
+									  loose.end()))
+			editor.set_block_with_properties_absolute(
+					*before, x, y, z, nullptr, &no_blacklist);
+		else
+			editor.clear_block_absolute(x, y, z);
+	}
+}
+} // namespace
+
 bool place_schematic_tree(world_editor::WorldEditor &editor, const Schematic &s,
 		int anchor_x, int anchor_z, int base_y, unsigned rot,
 		const std::vector<Block> &blacklist, const BuildingFootprintBitmap *footprints,
@@ -573,18 +663,29 @@ bool place_schematic_tree(world_editor::WorldEditor &editor, const Schematic &s,
 	std::unordered_map<std::pair<int, int>, Root, TreeCellHash> trunk_bottom;
 	trunk_bottom.reserve(static_cast<std::size_t>(s.width) * s.length);
 	std::unordered_map<std::pair<int, int>, Root, TreeCellHash> base_logs;
+	std::vector<ReplacedTreeVoxel> wrote_wood;
+	bool cut = false;
+	const auto &loose = ground_decoration::loose_plant_blocks();
+	const auto &lower_halves = ground_decoration::plant_lower_half_blocks();
+	const auto &stacked_parts = ground_decoration::stacked_plant_parts();
 	bool placed = false;
 	for (const auto &v : s.voxels) {
 		const auto [rx, rz] = rotate_xz(v.x, v.z, s.width, s.length, rot);
 		const int wx = anchor_x + rx - cx, wz = anchor_z + rz - cz;
 		const int wy = base_y + v.y;
+		const bool log = is_log(v.block);
+		if (editor.in_drawn(wx, wz)) {
+			cut |= log;
+			continue;
+		}
 		const RoofTop roof =
 				roof_tops ? (*roof_tops)[static_cast<std::size_t>(rx) * fl + rz]
 						  : RoofTop{std::numeric_limits<int>::min(), false};
 		if (roof.first != std::numeric_limits<int>::min() && wy <= roof.first &&
-				!(roof.second && is_log(v.block)))
+				!(roof.second && log)) {
+			cut |= log;
 			continue;
-		const bool log = is_log(v.block);
+		}
 		if (!log && (editor.check_for_block_absolute(wx, wy - 1, wz,
 							 std::optional<std::vector<Block>>({WATER})) ||
 							in_headroom(editor, wx, wy, wz)))
@@ -592,13 +693,41 @@ bool place_schematic_tree(world_editor::WorldEditor &editor, const Schematic &s,
 		if (log && (editor.check_for_block(
 							wx, 0, wz, std::optional<std::vector<Block>>({WATER})) ||
 						   (v.y <= s.min_log_vy + ROOT_BASE_VY &&
-								   editor.is_lc_water(wx, wz))))
+								   editor.is_lc_water(wx, wz)))) {
+			cut = true;
 			continue;
+		}
 		const Block block = v.block;
-		const auto existing = editor.get_block_absolute(wx, wy, wz);
-		if (is_log(block) || !existing || !Tree::is_trim(editor, *existing))
-			placed |= editor.try_set_block_absolute(
-					block, wx, wy, wz, std::nullopt, blacklist);
+		bool wrote = false;
+		if (log) {
+			const auto before = editor.get_block_with_properties_absolute(wx, wy, wz);
+			wrote = editor.try_set_block_with_properties_absolute(
+					BlockWithProperties(
+							block, before ? before->property_values()
+										  : BlockWithProperties::Properties{}),
+					wx, wy, wz, std::nullopt, blacklist);
+			if (wrote && (!before || !is_log_block(before->block)))
+				wrote_wood.emplace_back(TreeVoxel{wx, wy, wz}, before);
+			cut |= !wrote;
+		} else {
+			const auto existing = editor.get_block_absolute(wx, wy, wz);
+			const bool blocked = existing && std::find(blacklist.begin(), blacklist.end(),
+													 *existing) != blacklist.end();
+			if (!blocked && (!existing || !Tree::is_trim(editor, *existing)))
+				wrote = editor.try_set_block_absolute(
+						block, wx, wy, wz, std::nullopt, blacklist);
+		}
+		placed |= wrote;
+		if (wrote) {
+			const auto above = editor.get_block_absolute(wx, wy + 1, wz);
+			if (above && ground_decoration::is_undergrowth(*above)) {
+				editor.set_block_absolute(AIR, wx, wy + 1, wz, &loose, nullptr);
+				if (std::find(lower_halves.begin(), lower_halves.end(), *above) !=
+						lower_halves.end())
+					editor.set_block_absolute(
+							AIR, wx, wy + 2, wz, &stacked_parts, nullptr);
+			}
+		}
 		if (log) {
 			ground_decoration::clear_undergrowth_under_trunk(editor, wx, wy, wz);
 			const auto cell = std::pair{wx, wz};
@@ -616,9 +745,9 @@ bool place_schematic_tree(world_editor::WorldEditor &editor, const Schematic &s,
 	for (const auto &[cell, root] : trunk_bottom)
 		lowest = std::min(lowest, root.top);
 	auto root_blacklist = blacklist;
-	root_blacklist.insert(root_blacklist.end(),
-			{BLACK_CONCRETE, GRAY_CONCRETE_POWDER, CYAN_TERRACOTTA, GRAY_CONCRETE,
-					LIGHT_GRAY_CONCRETE, DIRT_PATH, POLISHED_ANDESITE});
+	root_blacklist.insert(
+			root_blacklist.end(), {BLACK_CONCRETE, GRAY_CONCRETE_POWDER, CYAN_TERRACOTTA,
+										  GRAY_CONCRETE, LIGHT_GRAY_CONCRETE, DIRT_PATH});
 	for (const auto &[cell, root] : trunk_bottom) {
 		const auto [wx, wz] = cell;
 		if (root.top > lowest + ROOT_BASE_VY || editor.is_lc_water(wx, wz))
@@ -645,6 +774,16 @@ bool place_schematic_tree(world_editor::WorldEditor &editor, const Schematic &s,
 		for (int wy = ground_y; wy < root.top; ++wy)
 			placed |= editor.try_set_block_absolute(
 					root.block, wx, wy, wz, std::nullopt, root_blacklist);
+	}
+	if (cut) {
+		std::set<TreeVoxel> model;
+		for (const auto &voxel : s.voxels) {
+			if (!is_log(voxel.block))
+				continue;
+			const auto [rx, rz] = rotate_xz(voxel.x, voxel.z, s.width, s.length, rot);
+			model.emplace(anchor_x + rx - cx, base_y + voxel.y, anchor_z + rz - cz);
+		}
+		prune_cut_wood(editor, model, wrote_wood, base_y + s.min_log_vy + ROOT_BASE_VY);
 	}
 	return placed;
 }

@@ -69,11 +69,29 @@ bool fits_tree_wood(world_editor::WorldEditor &editor, const Schematic &schem, i
 		int z, unsigned rotation, int offset, bool allow_on_paved)
 {
 	const auto keep_off = [&](int wx, int wz) {
-		return allow_on_paved ? editor.on_carriageway(wx, wz)
-							  : editor.surface_is_sealed(wx, wz);
+		return allow_on_paved
+					   ? editor.on_carriageway(wx, wz)
+					   : (editor.surface_is_sealed(wx, wz) || editor.in_door_way(wx, wz));
 	};
 	return low_wood_clear(editor, schem, rotation, x, z, keep_off,
 			[&] { return schematic_base_y(editor, schem, x, z, offset); });
+}
+
+bool wood_in_drawn(const world_editor::WorldEditor &editor, const Schematic &schem, int x,
+		int z, unsigned rotation)
+{
+	const bool quarter = (rotation & 1u) != 0;
+	const int width = quarter ? schem.length : schem.width;
+	const int length = quarter ? schem.width : schem.length;
+	const int cx = (width - 1) / 2;
+	const int cz = (length - 1) / 2;
+	for (const auto &[vx, vz, vy] : schem.wood_columns) {
+		(void)vy;
+		const auto [rx, rz] = rotate_xz(vx, vz, schem.width, schem.length, rotation);
+		if (editor.in_drawn(x + rx - cx, z + rz - cz))
+			return true;
+	}
+	return false;
 }
 
 bool place_selected_schematic(world_editor::WorldEditor &editor,
@@ -148,7 +166,9 @@ bool place_selected_region_tree(world_editor::WorldEditor &editor,
 {
 	const auto blocked = [&](int sx, int sz, bool selected_slot) {
 		return (!allow_on_paved && editor.surface_is_sealed(sx, sz)) ||
-			   (selected_slot && editor.is_lc_water(sx, sz)) ||
+			   (!allow_on_paved && editor.in_door_way(sx, sz)) ||
+			   (!allow_on_paved && editor.in_piste_aisle(sx, sz)) ||
+			   editor.in_drawn(sx, sz) || (selected_slot && editor.is_lc_water(sx, sz)) ||
 			   editor.tree_keep_clear_any(sx, sz) || editor.in_clear_corridor(sx, sz) ||
 			   (building_footprints && building_footprints->contains(sx, sz)) ||
 			   (bridge_surface && bridge_surface->contains(sx, sz)) ||
@@ -197,6 +217,7 @@ bool place_selected_region_tree(world_editor::WorldEditor &editor,
 						});
 		}
 		return schem && !overlaps_kept_water &&
+			   !wood_in_drawn(editor, *schem, fit_x, fit_z, rotation) &&
 			   (!caller_fit || caller_fit(index, rotation)) &&
 			   fits_tree_wood(
 					   editor, *schem, fit_x, fit_z, rotation, offset, allow_on_paved);
@@ -222,7 +243,7 @@ bool place_selected_mapped_region_tree(world_editor::WorldEditor &editor,
 		// Mapped OSM trees are explicitly allowed on paving in Rust. Mapped crown
 		// masks suppress nearby procedural vegetation, not the mapped trunk itself.
 		return (selected_slot && editor.is_lc_water(sx, sz)) ||
-			   editor.in_clear_corridor(sx, sz) ||
+			   editor.in_clear_corridor(sx, sz) || editor.in_drawn(sx, sz) ||
 			   (building_footprints && building_footprints->contains(sx, sz)) ||
 			   (bridge_surface && bridge_surface->contains(sx, sz)) ||
 			   editor.check_for_block(sx, 0, sz,
@@ -253,7 +274,8 @@ bool place_selected_mapped_region_tree(world_editor::WorldEditor &editor,
 			return std::nullopt;
 		for (unsigned k = 0; k < 4; ++k) {
 			const unsigned rotation = (preferred_rotation + k) & 3u;
-			if ((!caller_fit || caller_fit(index, rotation)) &&
+			if (!wood_in_drawn(editor, *schem, ax, az, rotation) &&
+					(!caller_fit || caller_fit(index, rotation)) &&
 					fits_tree_wood(editor, *schem, ax, az, rotation, y_offset, true))
 				return rotation;
 		}

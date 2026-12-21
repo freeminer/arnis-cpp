@@ -27,6 +27,20 @@ const char *size_name(FontSize s)
 	}
 	return "12";
 }
+const char *road_size_name(RoadSize s)
+{
+	switch (s) {
+	case RoadSize::S40:
+		return "40";
+	case RoadSize::S56:
+		return "56";
+	case RoadSize::S76:
+		return "76";
+	case RoadSize::S104:
+		return "104";
+	}
+	return "40";
+}
 std::vector<char32_t> codepoints(const std::string &s)
 {
 	std::vector<char32_t> out;
@@ -64,10 +78,28 @@ std::optional<std::pair<std::string, std::string>> split_two(const std::string &
 		return std::nullopt;
 	return std::pair{s.substr(0, best->first), s.substr(best->first + 1)};
 }
+const std::array<Font, 4> &road_fonts()
+{
+	static const std::array<Font, 4> fonts = []() {
+		std::array<Font, 4> value;
+		for (int i = 0; i < 4; ++i)
+			value[i] = Font::load_road(RoadSize(i)).value_or(Font{});
+		return value;
+	}();
+	return fonts;
+}
 }
 std::optional<Font> Font::load(FontSize size, const std::filesystem::path &root)
 {
-	const std::string stem = "dejavu_bold_" + std::string(size_name(size));
+	return load_named("dejavu_bold_" + std::string(size_name(size)), root);
+}
+std::optional<Font> Font::load_road(RoadSize size, const std::filesystem::path &root)
+{
+	return load_named("overpass_bold_" + std::string(road_size_name(size)), root);
+}
+std::optional<Font> Font::load_named(
+		const std::string &stem, const std::filesystem::path &root)
+{
 	const auto &directory = root.empty() ? assets::path("decorations/font") : root;
 	std::ifstream index(directory / (stem + ".bin"), std::ios::binary),
 			png(directory / (stem + ".png"), std::ios::binary);
@@ -89,6 +121,7 @@ std::optional<Font> Font::load(FontSize size, const std::filesystem::path &root)
 	font.atlas_width_ = w;
 	font.atlas_height_ = h;
 	font.line_height_ = idx[4];
+	font.ascent_ = std::min(idx[5], font.line_height_);
 	const std::size_t count = idx[6] | (std::size_t(idx[7]) << 8);
 	std::size_t off = 8;
 	for (std::size_t n = 0; n < count && off + 9 <= idx.size(); ++n, off += 9) {
@@ -97,6 +130,18 @@ std::optional<Font> Font::load(FontSize size, const std::filesystem::path &root)
 		font.glyphs_[cp] = {std::uint16_t(idx[off + 4] | (idx[off + 5] << 8)),
 				idx[off + 6], std::int8_t(idx[off + 7]), idx[off + 8]};
 	}
+	if (const auto h_glyph = font.glyphs_.find(U'H'); h_glyph != font.glyphs_.end()) {
+		bool found_cap = false;
+		for (int y = 0; y < font.line_height_ && !found_cap; ++y)
+			for (int x = 0; x < h_glyph->second.width; ++x)
+				if (font.atlas_[std::size_t(y) * font.atlas_width_ + h_glyph->second.x +
+								x] >= 128) {
+					font.cap_top_ = static_cast<std::uint8_t>(y);
+					found_cap = true;
+					break;
+				}
+	}
+	font.ascent_ = std::max(font.cap_top_, font.ascent_);
 	return font;
 }
 const Font &Font::get(FontSize size)
@@ -108,6 +153,13 @@ const Font &Font::get(FontSize size)
 		return value;
 	}();
 	return fonts[std::size_t(size)];
+}
+const Font &Font::road_face(RoadSize size, const std::string &text)
+{
+	const auto &road = road_fonts()[std::size_t(size)];
+	if (road.covers(text))
+		return road;
+	return get(size == RoadSize::S40 ? FontSize::S44 : FontSize::S64);
 }
 bool Font::covers(const std::string &text) const
 {
@@ -187,6 +239,10 @@ void TextLayout::draw_centered(Canvas &c, int cx, int cy, std::uint8_t fg) const
 bool supports(const std::string &text)
 {
 	return Font::get(FontSize::S18).covers(text);
+}
+bool road_supports(const std::string &text)
+{
+	return road_fonts()[0].covers(text) || supports(text);
 }
 std::optional<TextLayout> fit_text(
 		const std::string &input, int max_w, int max_h, FontSize largest, bool wrap)

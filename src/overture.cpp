@@ -7,6 +7,7 @@
 #include "overture/fm_range_fetch.h"
 #include "retrieve_data.h"
 #include "element_processing/buildings.h"
+#include "element_processing/bridge_towers.h"
 #include "bresenham.h"
 #include "floodfill_cache.h"
 #include "land_cover/osm_land_override.h"
@@ -916,7 +917,11 @@ std::optional<OsmAttributeHint> OvertureHints::hint_for(
 		OvertureOsmRef key, const tags_t &tags) const
 {
 	if (!(tags.contains("building") || tags.contains("building:part")) ||
-			tags.contains("height") || tags.contains("building:levels"))
+			tags.contains("height") || tags.contains("building:levels") ||
+			// A bridge support's Overture height is measured to its top; feeding it
+			// to building generation would incorrectly raise the road deck to the
+			// top of a tower or pier. Keep this in sync with Rust's takes_hint().
+			bridge_towers::is_support(tags))
 		return std::nullopt;
 	const auto found = hints_.find(key);
 	return found == hints_.end() ? std::nullopt

@@ -8,6 +8,10 @@
 #include "survey/roofs.h"
 #include "cache_root.h"
 #include "net.h"
+#include "coordinate_system/geographic/llbbox.h"
+#include "models_3d/catalogue/index.h"
+#include "overture/pmtiles.h"
+#include "retrieve_data.h"
 #include "../../../../util/hashing.h"
 
 #include <nlohmann/json.hpp>
@@ -15,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -26,10 +31,21 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <zlib.h>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif !defined(__EMSCRIPTEN__)
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
 
 namespace arnis::building_values
 {
@@ -45,18 +61,205 @@ constexpr std::string_view ENTRIES_URL =
 		"https://raw.githubusercontent.com/louis-e/arnis/building-entries-data/building_entries.json";
 constexpr std::string_view ENTRIES_HOME =
 		"https://raw.githubusercontent.com/louis-e/arnis/building-entries-data/";
+constexpr std::string_view ENTRIES_SQUARE_HOME =
+		"https://tiles.arnisproject.com/entries/v1/";
 constexpr std::size_t MAX_ENTRIES_BYTES = 32 * 1024 * 1024;
+constexpr std::size_t MAX_ENTRY_SQUARE_BYTES = 8 * 1024 * 1024;
+constexpr std::size_t MAX_ENTRY_AREA_BYTES = 32 * MAX_ENTRY_SQUARE_BYTES;
 constexpr auto ENTRIES_FRESH_FOR = std::chrono::hours(24);
 constexpr auto ENTRIES_RETRY_AFTER = std::chrono::hours(6);
+constexpr auto ENTRY_SQUARE_REQUEST_GAP = std::chrono::milliseconds(300);
+constexpr auto ENTRY_SQUARE_REQUEST_TIMEOUT = std::chrono::seconds(10);
 constexpr std::size_t MAX_ENTRY_RELIEF_UNPACKED = 8 * 1024 * 1024;
 constexpr std::size_t MAX_ENTRY_RELIEF_OWNED = 2'000'000;
+
+std::size_t max_entry_manifest_bytes(const std::filesystem::path &path)
+{
+	return path.filename() == "area-v1.json" ? MAX_ENTRY_AREA_BYTES : MAX_ENTRIES_BYTES;
+}
 
 struct HttpBody
 {
 	std::vector<char> bytes;
 	std::size_t cap = MAX_ENTRIES_BYTES;
 	bool too_large = false;
+	bool too_slow = false;
+	std::chrono::milliseconds rate_grace{};
+	double minimum_bytes_per_second = 0.0;
+	std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
 };
+
+struct HttpHeaders
+{
+	std::string etag;
+	HttpBody *body = nullptr;
+};
+
+class EntrySquaresLock
+{
+#if defined(_WIN32)
+	HANDLE handle_ = INVALID_HANDLE_VALUE;
+	OVERLAPPED overlap_{};
+#elif !defined(__EMSCRIPTEN__)
+	int fd_ = -1;
+#endif
+
+public:
+	EntrySquaresLock(const std::filesystem::path &path, std::chrono::milliseconds timeout)
+	{
+#if defined(_WIN32)
+		handle_ = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+				FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+				FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (handle_ == INVALID_HANDLE_VALUE)
+			return;
+		const auto deadline = std::chrono::steady_clock::now() + timeout;
+		for (;;) {
+			if (LockFileEx(handle_, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+						0, MAXDWORD, MAXDWORD, &overlap_))
+				return;
+			if (GetLastError() != ERROR_LOCK_VIOLATION ||
+					std::chrono::steady_clock::now() >= deadline)
+				break;
+			std::this_thread::sleep_for(std::chrono::milliseconds(50));
+		}
+		CloseHandle(handle_);
+		handle_ = INVALID_HANDLE_VALUE;
+#elif !defined(__EMSCRIPTEN__)
+		fd_ = ::open(path.c_str(), O_CREAT | O_RDWR, 0666);
+		if (fd_ < 0)
+			return;
+		const auto deadline = std::chrono::steady_clock::now() + timeout;
+		for (;;) {
+			if (::flock(fd_, LOCK_EX | LOCK_NB) == 0)
+				return;
+			if ((errno != EWOULDBLOCK && errno != EAGAIN) ||
+					std::chrono::steady_clock::now() >= deadline)
+				break;
+			std::this_thread::sleep_for(std::chrono::milliseconds(50));
+		}
+		::close(fd_);
+		fd_ = -1;
+#else
+		(void)path;
+		(void)timeout;
+#endif
+	}
+
+	~EntrySquaresLock()
+	{
+#if defined(_WIN32)
+		if (handle_ != INVALID_HANDLE_VALUE) {
+			UnlockFileEx(handle_, 0, MAXDWORD, MAXDWORD, &overlap_);
+			CloseHandle(handle_);
+		}
+#elif !defined(__EMSCRIPTEN__)
+		if (fd_ >= 0) {
+			::flock(fd_, LOCK_UN);
+			::close(fd_);
+		}
+#endif
+	}
+
+	bool held() const
+	{
+#if defined(_WIN32)
+		return handle_ != INVALID_HANDLE_VALUE;
+#elif !defined(__EMSCRIPTEN__)
+		return fd_ >= 0;
+#else
+		return true;
+#endif
+	}
+};
+
+// Match Rust's `Turns::across(cache_root()/"pace")`: keep requests to the
+// building-entry host 300 ms apart across processes as well as within a run.
+std::optional<std::chrono::steady_clock::time_point> &entry_square_last_finished()
+{
+	static std::optional<std::chrono::steady_clock::time_point> finished;
+	return finished;
+}
+
+bool pace_entry_square_request(const std::filesystem::path &cache,
+		std::chrono::steady_clock::time_point deadline)
+{
+	auto &previous_finished = entry_square_last_finished();
+	if (previous_finished) {
+		const auto local_start = *previous_finished + ENTRY_SQUARE_REQUEST_GAP;
+		if (local_start > deadline)
+			return false;
+		std::this_thread::sleep_until(local_start);
+	}
+	const auto pace_path = cache / "pace";
+	std::error_code ec;
+	std::filesystem::create_directories(pace_path.parent_path(), ec);
+	if (!ec) {
+		const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+				deadline - std::chrono::steady_clock::now());
+		if (remaining <= std::chrono::milliseconds::zero())
+			return false;
+		EntrySquaresLock lock(pace_path, remaining);
+		if (lock.held()) {
+			std::uint64_t last_ms = 0;
+			{
+				std::ifstream input(pace_path);
+				input >> last_ms;
+			}
+			const auto now_ms = [] {
+				return static_cast<std::uint64_t>(
+						std::chrono::duration_cast<std::chrono::milliseconds>(
+								std::chrono::system_clock::now().time_since_epoch())
+								.count());
+			};
+			const auto now = now_ms();
+			const auto wait_ms = std::min<std::uint64_t>(
+					last_ms + ENTRY_SQUARE_REQUEST_GAP.count() > now
+							? last_ms + ENTRY_SQUARE_REQUEST_GAP.count() - now
+							: 0,
+					ENTRY_SQUARE_REQUEST_GAP.count());
+			const auto wait = std::chrono::milliseconds(wait_ms);
+			if (std::chrono::steady_clock::now() + wait > deadline)
+				return false;
+			std::this_thread::sleep_for(wait);
+			{
+				std::ofstream output(pace_path, std::ios::trunc);
+				if (output)
+					output << now_ms();
+			}
+		}
+	}
+	return std::chrono::steady_clock::now() < deadline;
+}
+
+std::size_t capture_http_headers(
+		char *data, std::size_t size, std::size_t count, void *context)
+{
+	const auto length = size * count;
+	std::string_view line(data, length);
+	if (line == "\r\n" || line == "\n") {
+		auto *headers = static_cast<HttpHeaders *>(context);
+		if (headers->body)
+			headers->body->started = std::chrono::steady_clock::now();
+	}
+	const auto colon = line.find(':');
+	if (colon != std::string_view::npos) {
+		std::string name(line.substr(0, colon));
+		std::transform(name.begin(), name.end(), name.begin(),
+				[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+		if (name == "etag") {
+			auto value = line.substr(colon + 1);
+			while (!value.empty() &&
+					std::isspace(static_cast<unsigned char>(value.front())))
+				value.remove_prefix(1);
+			while (!value.empty() &&
+					std::isspace(static_cast<unsigned char>(value.back())))
+				value.remove_suffix(1);
+			static_cast<HttpHeaders *>(context)->etag.assign(value);
+		}
+	}
+	return length;
+}
 
 std::size_t append_http_body(
 		char *data, std::size_t size, std::size_t count, void *context)
@@ -68,17 +271,456 @@ std::size_t append_http_body(
 		return 0;
 	}
 	body.bytes.insert(body.bytes.end(), data, data + length);
+	if (body.minimum_bytes_per_second > 0.0) {
+		const auto elapsed = std::chrono::steady_clock::now() - body.started;
+		const auto past_grace = elapsed - body.rate_grace;
+		const auto required = std::chrono::duration<double>(past_grace).count() *
+							  body.minimum_bytes_per_second;
+		if (required > 0.0 && static_cast<double>(body.bytes.size()) < required) {
+			body.too_slow = true;
+			return 0;
+		}
+	}
 	return length;
 }
 
 bool valid_entries_list(const std::vector<char> &bytes)
 {
-	if (bytes.empty() || bytes.size() > MAX_ENTRIES_BYTES)
+	if (bytes.empty() || bytes.size() > MAX_ENTRY_AREA_BYTES)
 		return false;
 	const auto document = Json::parse(bytes.begin(), bytes.end(), nullptr, false);
-	return document.is_object() && document.value("format", 0) == 1 &&
-		   document.contains("entries") && document["entries"].is_array() &&
-		   document["entries"].size() <= 100'000;
+	if (!document.is_object() || !document.contains("format") ||
+			!document["format"].is_number_integer() ||
+			document["format"].get<std::int64_t>() != 1 ||
+			!document.contains("entries") || !document["entries"].is_array())
+		return false;
+	return document["entries"].size() <= 100'000;
+}
+
+std::optional<std::uint64_t> entry_square_timestamp(std::string_view value)
+{
+	if (value.size() < 20 || value.back() != 'Z' || value[4] != '-' || value[7] != '-' ||
+			value[10] != 'T' || value[13] != ':' || value[16] != ':')
+		return std::nullopt;
+	const auto digits = [&](std::size_t first,
+								std::size_t last) -> std::optional<std::uint64_t> {
+		unsigned result = 0;
+		const auto begin = value.data() + first;
+		const auto end = value.data() + last;
+		const auto parsed = std::from_chars(begin, end, result);
+		return parsed.ec == std::errc{} && parsed.ptr == end
+					   ? std::optional<std::uint64_t>(result)
+					   : std::nullopt;
+	};
+	const auto year = digits(0, 4), month = digits(5, 7), day = digits(8, 10);
+	const auto hour = digits(11, 13), minute = digits(14, 16), second = digits(17, 19);
+	if (!year || !month || !day || !hour || !minute || !second || *year < 1970 ||
+			*month < 1 || *month > 12 || *day < 1 || *day > 31 || *hour > 23 ||
+			*minute > 59 || *second > 60)
+		return std::nullopt;
+	if (value.size() > 20 &&
+			(value[19] != '.' || value.size() == 21 ||
+					!std::all_of(value.begin() + 20, value.end() - 1,
+							[](unsigned char c) { return std::isdigit(c) != 0; })))
+		return std::nullopt;
+	const auto adjusted_year = *month <= 2 ? *year - 1 : *year;
+	const auto adjusted_month = *month <= 2 ? *month + 9 : *month - 3;
+	const auto days = 365 * adjusted_year + adjusted_year / 4 - adjusted_year / 100 +
+					  adjusted_year / 400 + (153 * adjusted_month + 2) / 5 + *day - 1 -
+					  719'468;
+	return days * 86'400 + *hour * 3'600 + *minute * 60 + *second;
+}
+
+bool timely_entry_square(const std::vector<char> &bytes)
+{
+	const auto document = Json::parse(bytes.begin(), bytes.end(), nullptr, false);
+	if (!document.is_object() || !document.contains("as_of") ||
+			!document["as_of"].is_string())
+		return false;
+	const auto stamp = entry_square_timestamp(document["as_of"].get<std::string>());
+	if (!stamp)
+		return false;
+	const auto now =
+			static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+					std::chrono::system_clock::now().time_since_epoch())
+											   .count());
+	return *stamp <= now + 24 * 60 * 60;
+}
+
+bool valid_entry_square_note(const Json &note)
+{
+	if (!note.is_object() || !note.contains("version") ||
+			(!note["version"].is_number_unsigned() &&
+					!note["version"].is_number_integer()))
+		return false;
+	const auto version =
+			note["version"].is_number_unsigned()
+					? note["version"].get<std::uint64_t>()
+					: (note["version"].get<std::int64_t>() < 0
+									  ? std::uint64_t{0}
+									  : static_cast<std::uint64_t>(
+												note["version"].get<std::int64_t>()));
+	if (version != 1)
+		return false;
+	if (note.contains("etag") && !note["etag"].is_string())
+		return false;
+	if (note.contains("tried_at")) {
+		const auto &tried_at = note["tried_at"];
+		if (!tried_at.is_number_unsigned() &&
+				(!tried_at.is_number_integer() || tried_at.get<std::int64_t>() < 0))
+			return false;
+	}
+	for (const auto key : {"failed", "none"})
+		if (note.contains(key) && !note[key].is_boolean())
+			return false;
+	return !note.contains("refused") || note["refused"].is_string();
+}
+
+bool entry_square_note_due(const Json &note)
+{
+	if (!valid_entry_square_note(note))
+		return true;
+	const auto now =
+			static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+					std::chrono::system_clock::now().time_since_epoch())
+											   .count());
+	std::uint64_t tried_at = 0;
+	if (note.contains("tried_at")) {
+		if (note["tried_at"].is_number_unsigned())
+			tried_at = note["tried_at"].get<std::uint64_t>();
+		else
+			tried_at = static_cast<std::uint64_t>(note["tried_at"].get<std::int64_t>());
+	}
+	const auto wait =
+			note.value("failed", false) ? ENTRIES_RETRY_AFTER : ENTRIES_FRESH_FOR;
+	const auto wait_seconds = static_cast<std::uint64_t>(
+			std::chrono::duration_cast<std::chrono::seconds>(wait).count());
+	return now < tried_at || now - tried_at >= wait_seconds;
+}
+
+std::string entries_square_home();
+std::optional<std::pair<std::string, std::uint64_t>> parse_osm(const Json &value);
+
+bool entry_has_readable_payload(const Json &entry, std::string_view manifest_home = {})
+{
+	if (!entry.is_object())
+		return false;
+	const auto anchor = entry.value("anchor", Json{});
+	if (!anchor.is_object() || !anchor.value("lat", Json{}).is_number() ||
+			!anchor.value("lon", Json{}).is_number())
+		return false;
+	const double entry_lat = anchor["lat"].get<double>();
+	const double entry_lon = anchor["lon"].get<double>();
+	if (!std::isfinite(entry_lat) || !std::isfinite(entry_lon) ||
+			std::abs(entry_lat) > 90.0 || std::abs(entry_lon) > 180.0)
+		return false;
+	const auto home =
+			manifest_home.empty() ? entries_square_home() : std::string(manifest_home);
+	const auto listed_file = [&](const Json &value, std::string_view suffix,
+									 std::uint64_t max_bytes) {
+		if (!value.is_object() || !value.value("sha256", Json{}).is_string() ||
+				!value.value("bytes", Json{}).is_number_unsigned() ||
+				!value.value("url", Json{}).is_string())
+			return false;
+		const auto sha = value["sha256"].get<std::string>();
+		const auto bytes = value["bytes"].get<std::uint64_t>();
+		return sha.size() == 64 &&
+			   std::all_of(sha.begin(), sha.end(),
+					   [](unsigned char c) {
+						   return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+					   }) &&
+			   bytes > 0 && bytes <= max_bytes &&
+			   value["url"].get<std::string>() ==
+					   home + "files/" + sha + std::string(suffix);
+	};
+	const auto drawing = entry.find("drawing");
+	if (drawing != entry.end() && drawing->is_object() &&
+			drawing->value("level", Json{}).is_number_unsigned() &&
+			drawing->value("level", Json{}).get<std::uint64_t>() <= 1 &&
+			drawing->value("turn", Json{}).is_number() &&
+			std::isfinite(drawing->value("turn", 0.0)) &&
+			std::abs(drawing->value("turn", 0.0)) <= 360.0 &&
+			listed_file(*drawing, ".schem", 8ULL * 1024 * 1024) &&
+			drawing->value("size", Json{}).is_array() &&
+			drawing->value("size", Json{}).size() == 3 &&
+			drawing->value("origin", Json{}).is_array() &&
+			drawing->value("origin", Json{}).size() == 3) {
+		constexpr std::array<std::int64_t, 3> maximum{512, 384, 512};
+		bool fits = true;
+		for (std::size_t axis = 0; axis < 3; ++axis) {
+			const auto &size = (*drawing)["size"][axis];
+			const auto &origin = (*drawing)["origin"][axis];
+			const auto positive = [](const Json &value) -> std::optional<std::uint64_t> {
+				if (value.is_number_unsigned())
+					return value.get<std::uint64_t>();
+				if (value.is_number_integer()) {
+					const auto number = value.get<std::int64_t>();
+					if (number >= 0)
+						return static_cast<std::uint64_t>(number);
+				}
+				return std::nullopt;
+			};
+			const auto dimension = positive(size);
+			const auto offset = positive(origin);
+			if (!dimension || !offset) {
+				fits = false;
+				break;
+			}
+			fits &= *dimension >= 1 && *dimension <= maximum[axis] &&
+					*offset < *dimension && (axis != 1 || *offset <= 8);
+		}
+		if (fits)
+			return true;
+	}
+	const auto relief = entry.find("relief");
+	if (relief != entry.end() && relief->is_object() &&
+			relief->value("level", Json{}).is_number_unsigned() &&
+			relief->value("level", Json{}).get<std::uint64_t>() <= 1) {
+		const auto variant_ok = [&](const Json &variant) {
+			if (!listed_file(variant, ".relief", 1024ULL * 1024))
+				return false;
+			const auto columns = variant.find("columns");
+			return columns == variant.end() || columns->is_null() ||
+				   (columns->is_number_unsigned() && columns->get<std::uint64_t>() > 0 &&
+						   columns->get<std::uint64_t>() <= 256);
+		};
+		bool variants_ok = false;
+		std::size_t variant_count = 0;
+		bool all_column_counts = true;
+		std::unordered_set<std::uint64_t> widths;
+		const auto variants = relief->find("variants");
+		if (variants == relief->end() || variants->is_null()) {
+			variants_ok = variant_ok(*relief);
+			variant_count = variants_ok ? 1 : 0;
+		} else if (variants->is_array() && !variants->empty() && variants->size() <= 64) {
+			variants_ok = true;
+			variant_count = variants->size();
+			for (const auto &variant : *variants) {
+				if (!variant_ok(variant)) {
+					variants_ok = false;
+					break;
+				}
+				const auto columns = variant.value("columns", Json{});
+				if (!columns.is_number_unsigned() ||
+						!widths.insert(columns.get<std::uint64_t>()).second)
+					all_column_counts = false;
+			}
+		}
+		bool span_ok = true;
+		const auto span = relief->find("span");
+		if (span != relief->end() && !span->is_null()) {
+			span_ok = span->is_array() && span->size() == 2 && (*span)[0].is_number() &&
+					  (*span)[1].is_number();
+			if (span_ok) {
+				const double a = (*span)[0].get<double>();
+				const double b = (*span)[1].get<double>();
+				span_ok = std::isfinite(a) && std::isfinite(b) && a < b && a >= -1.0 &&
+						  b - a <= 1000.0;
+			}
+		}
+		span_ok &= variant_count <= 1 ||
+				   (span != relief->end() && !span->is_null() && all_column_counts);
+		const auto front = relief->value("front", Json{});
+		bool front_ok = front.is_array() && front.size() >= 2 && front.size() <= 32;
+		std::vector<std::pair<double, double>> points;
+		if (front_ok) {
+			for (const auto &point : front) {
+				if (!point.is_array() || point.size() != 2 || !point[0].is_number() ||
+						!point[1].is_number()) {
+					front_ok = false;
+					break;
+				}
+				const double lat = point[0].get<double>();
+				const double lon = point[1].get<double>();
+				if (!std::isfinite(lat) || !std::isfinite(lon) || std::abs(lat) > 90 ||
+						std::abs(lon) > 180) {
+					front_ok = false;
+					break;
+				}
+				points.emplace_back(lat, lon);
+			}
+		}
+		const auto anchor = entry.value("anchor", Json{});
+		front_ok &= anchor.is_object() && anchor.value("lat", Json{}).is_number() &&
+					anchor.value("lon", Json{}).is_number();
+		if (front_ok) {
+			const double anchor_lat = anchor["lat"].get<double>();
+			const double anchor_lon = anchor["lon"].get<double>();
+			front_ok = std::isfinite(anchor_lat) && std::isfinite(anchor_lon) &&
+					   std::abs(anchor_lat) <= 90.0 && std::abs(anchor_lon) <= 180.0;
+		}
+		if (front_ok) {
+			const auto metres = [](const auto &a, const auto &b) {
+				constexpr double k = 111320.0;
+				return std::hypot((a.first - b.first) * k,
+						(a.second - b.second) * k *
+								std::cos(a.first * 3.14159265358979323846 / 180.0));
+			};
+			const Point centre{anchor["lat"].get<double>(), anchor["lon"].get<double>()};
+			double chain = 0.0;
+			for (std::size_t i = 0; i < points.size(); ++i) {
+				front_ok &= std::abs(points[i].first) <= 85.0 &&
+							metres(points[i], centre) <= 500.0;
+				if (i > 0) {
+					const double length = metres(points[i - 1], points[i]);
+					front_ok &= length > 0.0;
+					chain += length;
+				}
+			}
+			front_ok &= chain <= 1100.0;
+		}
+		if (variants_ok && span_ok && front_ok)
+			return true;
+	}
+	const auto replaces = entry.find("replaces");
+	const auto values = entry.find("values");
+	if (replaces == entry.end() || !replaces->is_array() || values == entry.end() ||
+			!values->is_array() || values->size() > 64)
+		return false;
+	std::unordered_set<std::string> keys;
+	for (const auto &key : *replaces) {
+		if (!key.is_object() || !key.value("type", Json{}).is_string() ||
+				!key.value("id", Json{}).is_number_unsigned())
+			continue;
+		const auto kind = key["type"].get<std::string>();
+		const auto id = key["id"].get<std::uint64_t>();
+		if ((kind == "way" || kind == "relation") && id > 0) {
+			const auto number = std::to_string(id);
+			keys.insert(kind + "/" + number);
+			keys.insert((kind == "way" ? "w/" : "r/") + number);
+		}
+	}
+	for (const auto &value : *values) {
+		if (!value.is_object())
+			continue;
+		const auto osm = value.find("osm");
+		if (osm == value.end())
+			continue;
+		const auto key = parse_osm(*osm);
+		if (!key || !keys.contains(key->first + "/" + std::to_string(key->second)))
+			continue;
+		const auto point = value.find("anchor");
+		if (point != value.end() && point->is_array() && point->size() == 2 &&
+				(*point)[0].is_number() && (*point)[1].is_number()) {
+			const double lat = (*point)[0].get<double>();
+			const double lon = (*point)[1].get<double>();
+			if (!std::isfinite(lat) || !std::isfinite(lon) || std::abs(lat) > 90.0 ||
+					std::abs(lon) > 180.0)
+				continue;
+		}
+		return true;
+	}
+	return false;
+}
+
+bool valid_entries_home(std::string_view text)
+{
+	CURLU *url = curl_url();
+	if (!url)
+		return false;
+	const std::string owned(text);
+	const bool parsed = curl_url_set(url, CURLUPART_URL, owned.c_str(), 0) == CURLUE_OK;
+	char *scheme = nullptr, *host = nullptr, *user = nullptr, *password = nullptr;
+	char *query = nullptr, *fragment = nullptr, *path = nullptr;
+	const bool fields = parsed &&
+						curl_url_get(url, CURLUPART_SCHEME, &scheme, 0) == CURLUE_OK &&
+						curl_url_get(url, CURLUPART_HOST, &host, 0) == CURLUE_OK &&
+						curl_url_get(url, CURLUPART_PATH, &path, 0) == CURLUE_OK;
+	const std::string_view scheme_view = scheme ? scheme : "";
+	const std::string_view host_view = host ? host : "";
+	const bool local = host_view == "localhost" || host_view == "127.0.0.1";
+	const bool valid = fields &&
+					   (scheme_view == "https" || (local && scheme_view == "http")) &&
+					   host_view.size() > 0 && path && path[0] == '/' &&
+					   curl_url_get(url, CURLUPART_USER, &user, 0) != CURLUE_OK &&
+					   curl_url_get(url, CURLUPART_PASSWORD, &password, 0) != CURLUE_OK &&
+					   curl_url_get(url, CURLUPART_QUERY, &query, 0) != CURLUE_OK &&
+					   curl_url_get(url, CURLUPART_FRAGMENT, &fragment, 0) != CURLUE_OK;
+	for (char *part : {scheme, host, user, password, query, fragment, path})
+		if (part)
+			curl_free(part);
+	curl_url_cleanup(url);
+	return valid;
+}
+
+bool valid_credit_url(std::string_view text)
+{
+	CURLU *url = curl_url();
+	if (!url)
+		return false;
+	const std::string owned(text);
+	const bool parsed = curl_url_set(url, CURLUPART_URL, owned.c_str(), 0) == CURLUE_OK;
+	char *scheme = nullptr, *host = nullptr;
+	const bool valid =
+			parsed && curl_url_get(url, CURLUPART_SCHEME, &scheme, 0) == CURLUE_OK &&
+			curl_url_get(url, CURLUPART_HOST, &host, 0) == CURLUE_OK &&
+			(std::string_view(scheme) == "http" || std::string_view(scheme) == "https") &&
+			host && *host;
+	if (scheme)
+		curl_free(scheme);
+	if (host)
+		curl_free(host);
+	curl_url_cleanup(url);
+	return valid;
+}
+
+std::string entry_credits(const Json &entry)
+{
+	const auto credits = entry.find("credits");
+	if (credits == entry.end() || !credits->is_array() || credits->size() > 16)
+		return {};
+	std::string result;
+	for (const auto &credit : *credits) {
+		if (!credit.is_object() || !credit.value("text", Json{}).is_string())
+			continue;
+		const auto &raw_text = credit["text"].get_ref<const std::string &>();
+		const auto first = raw_text.find_first_not_of(" \t\r\n\f\v");
+		if (first == std::string::npos)
+			continue;
+		const auto last = raw_text.find_last_not_of(" \t\r\n\f\v");
+		const auto text = models_3d::catalogue::shown_credit(
+				std::string_view(raw_text).substr(first, last - first + 1));
+		if (text.empty())
+			continue;
+		std::string item = text;
+		const auto url = credit.find("url");
+		if (url != credit.end() && !url->is_null()) {
+			if (!url->is_string() || !valid_credit_url(url->get<std::string>()))
+				continue;
+			item += " " + models_3d::catalogue::shown(url->get<std::string>());
+		}
+		if (!result.empty())
+			result += "; ";
+		result += item;
+	}
+	return result;
+}
+
+std::string normalized_entries_home(std::string home)
+{
+	if (!home.ends_with('/'))
+		home.push_back('/');
+	return valid_entries_home(home) ? home : std::string{};
+}
+
+std::string entries_square_home()
+{
+	if (const char *dev = std::getenv("ARNIS_BUILDING_ENTRIES_AT"); dev && *dev) {
+		if (auto home = normalized_entries_home(dev); !home.empty())
+			return home;
+	}
+	return std::string(ENTRIES_SQUARE_HOME);
+}
+
+std::string entries_manifest_home(const std::filesystem::path &path)
+{
+	std::string home = path.filename() == "area-v1.json" ? entries_square_home()
+														 : std::string(ENTRIES_HOME);
+	if (const char *dev = std::getenv("ARNIS_BUILDING_ENTRIES_AT"); dev && *dev) {
+		if (auto candidate = normalized_entries_home(dev); !candidate.empty())
+			home = std::move(candidate);
+	}
+	return home;
 }
 
 // Match the structural bounds of models_3d::entries::relief::Relief::read
@@ -304,6 +946,8 @@ bool write_entries_cache(
 	temporary +=
 			"." +
 			std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id())) +
+			"." +
+			std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
 			".tmp";
 	{
 		std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
@@ -320,6 +964,149 @@ bool write_entries_cache(
 	return false;
 }
 
+struct PinnedEntrySquare
+{
+	bool none = true;
+	std::vector<char> bytes;
+};
+
+std::filesystem::path entry_square_pin_path(const std::filesystem::path &directory,
+		std::uint8_t zoom, std::uint32_t x, std::uint32_t y)
+{
+	return directory / (std::to_string(zoom) + "_" + std::to_string(x) + "_" +
+							   std::to_string(y) + ".json");
+}
+
+std::optional<PinnedEntrySquare> read_entry_square_pin(
+		const std::filesystem::path &directory, std::uint8_t zoom, std::uint32_t x,
+		std::uint32_t y)
+{
+	const auto path = entry_square_pin_path(directory, zoom, x, y);
+	std::error_code ec;
+	if (!std::filesystem::exists(path, ec) || ec)
+		return std::nullopt;
+	const auto end = path.parent_path() / (path.stem().string() + ".end");
+	const auto started = std::chrono::steady_clock::now();
+	std::string outcome;
+	for (;;) {
+		std::ifstream marker(end, std::ios::binary);
+		if (marker) {
+			std::getline(marker, outcome);
+			if (outcome == "done")
+				break;
+			if (outcome == "stale")
+				return PinnedEntrySquare{};
+		}
+		if (std::chrono::steady_clock::now() - started >= std::chrono::seconds(30)) {
+			// Rust marks a pin stale after the bounded wait. Publish the marker
+			// atomically so other pieces do not each spend another 30 seconds on it.
+			const auto unique =
+					std::to_string(
+							std::hash<std::thread::id>{}(std::this_thread::get_id())) +
+					"." +
+					std::to_string(
+							std::chrono::steady_clock::now().time_since_epoch().count());
+			auto temporary = end;
+			temporary += "." + unique + ".tmp";
+			{
+				std::ofstream stale(temporary, std::ios::binary | std::ios::trunc);
+				if (stale)
+					stale << "stale\n";
+			}
+			std::error_code stale_error;
+			std::filesystem::create_hard_link(temporary, end, stale_error);
+			std::error_code remove_error;
+			std::filesystem::remove(temporary, remove_error);
+			if (!stale_error)
+				return PinnedEntrySquare{};
+			// Another reader may have completed the pin while this one expired.
+			std::ifstream completed(end, std::ios::binary);
+			if (!completed)
+				return PinnedEntrySquare{};
+			std::getline(completed, outcome);
+			if (outcome == "done")
+				break;
+			return PinnedEntrySquare{};
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	std::error_code size_error;
+	const auto size = std::filesystem::file_size(path, size_error);
+	if (size_error || size == 0 || size > MAX_ENTRY_SQUARE_BYTES)
+		return PinnedEntrySquare{};
+	std::ifstream input(path, std::ios::binary);
+	if (!input)
+		return PinnedEntrySquare{};
+	std::vector<char> bytes(static_cast<std::size_t>(size));
+	input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+	if (!input)
+		return PinnedEntrySquare{};
+	if (bytes.size() == 4 && std::string_view(bytes.data(), bytes.size()) == "none")
+		return PinnedEntrySquare{};
+	if (!valid_entries_list(bytes) || !timely_entry_square(bytes))
+		return PinnedEntrySquare{};
+	return PinnedEntrySquare{false, std::move(bytes)};
+}
+
+std::optional<PinnedEntrySquare> pin_entry_square(const std::filesystem::path &directory,
+		std::uint8_t zoom, std::uint32_t x, std::uint32_t y,
+		const std::vector<char> *bytes)
+{
+	std::error_code ec;
+	std::filesystem::create_directories(directory, ec);
+	if (ec)
+		return std::nullopt;
+	const auto path = entry_square_pin_path(directory, zoom, x, y);
+	const auto unique =
+			std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id())) +
+			"." +
+			std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+	auto temporary = path;
+	temporary += "." + unique + ".tmp";
+	{
+		std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+		if (!output)
+			return std::nullopt;
+		if (bytes && !bytes->empty())
+			output.write(bytes->data(), static_cast<std::streamsize>(bytes->size()));
+		else
+			output.write("none", 4);
+		if (!output) {
+			output.close();
+			std::filesystem::remove(temporary, ec);
+			return std::nullopt;
+		}
+	}
+	ec.clear();
+	std::filesystem::create_hard_link(temporary, path, ec);
+	const bool linked = !ec;
+	if (!linked && ec != std::errc::file_exists) {
+		ec.clear();
+		std::filesystem::copy_file(
+				temporary, path, std::filesystem::copy_options::none, ec);
+	}
+	const bool created = linked || !ec;
+	std::filesystem::remove(temporary, ec);
+	if (created) {
+		// A link created by this call is whole before it becomes visible. Mark it
+		// complete with another no-replace link so other pieces never read a
+		// writer's in-progress file.
+		auto marker_temp = path;
+		marker_temp += "." + unique + ".end.tmp";
+		{
+			std::ofstream marker(marker_temp, std::ios::binary | std::ios::trunc);
+			if (marker)
+				marker << "done\n";
+		}
+		auto marker_path = path;
+		marker_path.replace_extension(".end");
+		std::error_code marker_error;
+		std::filesystem::create_hard_link(marker_temp, marker_path, marker_error);
+		std::filesystem::remove(marker_temp, marker_error);
+	}
+	return read_entry_square_pin(directory, zoom, x, y);
+}
+
 std::optional<std::vector<char>> fetch_entries_list(const std::string &url)
 {
 	try {
@@ -333,7 +1120,8 @@ std::optional<std::vector<char>> fetch_entries_list(const std::string &url)
 		curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 3L);
 		curl_easy_setopt(curl, CURLOPT_TIMEOUT, 5L);
 		curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-		curl_easy_setopt(curl, CURLOPT_USERAGENT, "Arnis-Cpp (+https://arnismc.com)");
+		const auto user_agent = retrieve_data::osm_user_agent();
+		curl_easy_setopt(curl, CURLOPT_USERAGENT, user_agent.c_str());
 		curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "identity");
 		curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, append_http_body);
 		curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
@@ -361,13 +1149,425 @@ std::optional<std::vector<char>> fetch_entries_list(const std::string &url)
 	}
 }
 
-std::filesystem::path entries_list_path(const std::filesystem::path &seed_path)
+std::filesystem::path entries_list_path(const std::filesystem::path &seed_path,
+		const geographic::LLBBox *area = nullptr,
+		const std::filesystem::path *pinned_dir = nullptr,
+		bool pin_unknown_squares = true)
 {
 	if (const char *held = std::getenv("ARNIS_BUILDING_ENTRIES"); held && *held)
 		return std::filesystem::path(held);
 	static std::mutex refresh_mutex;
 	const std::lock_guard lock(refresh_mutex);
 	const auto cache = cache::provider_cache_root("building_entries");
+	const auto pinned =
+			pinned_dir ? *pinned_dir / "area-v1.json" : std::filesystem::path{};
+	const auto empty_area_list = [&]() {
+		const auto aggregate = pinned_dir ? pinned : cache / "area-v1.json";
+		const std::string text =
+				R"({"format":1,"as_of":"1970-01-01T00:00:00Z","entries":[]})";
+		const std::vector<char> bytes(text.begin(), text.end());
+		return write_entries_cache(aggregate, bytes) ? aggregate : seed_path;
+	};
+	// Rust's current feed is sharded by zoom-8 Web Mercator squares. Read only
+	// nearby squares (including a 1 km anchor margin), retaining the last good
+	// square on request/validation failure. Calls without geographic bounds keep
+	// the legacy single-file behavior for library clients.
+	if (area) {
+		constexpr std::uint8_t zoom = 8;
+		constexpr std::size_t max_squares = 32;
+		constexpr auto entry_request_deadline = std::chrono::seconds(5);
+		constexpr auto entry_request_per_square = std::chrono::milliseconds(500);
+		constexpr double m_per_lat = 110574.0, m_per_lon = 111320.0;
+		const auto &lo = area->min();
+		const auto &hi = area->max();
+		const double south = std::max(-90.0, lo.lat() - 1000.0 / m_per_lat);
+		const double north = std::min(90.0, hi.lat() + 1000.0 / m_per_lat);
+		const double cosine =
+				std::cos(std::min(85.06, std::max(std::abs(south), std::abs(north))) *
+						 3.14159265358979323846 / 180.0);
+		const double dlon = 1000.0 / (m_per_lon * std::max(cosine, 0.086));
+		const geographic::LLBBox widened(south, std::max(-180.0, lo.lng() - dlon), north,
+				std::min(180.0, hi.lng() + dlon));
+		const auto [x0, x1, y0, y1] = overture::pmtiles::tile_range(widened, zoom);
+		const auto count = (std::uint64_t(x1) - x0 + 1) * (std::uint64_t(y1) - y0 + 1);
+		if (count <= max_squares) {
+			Json merged{{"format", 1}, {"as_of", ""}, {"entries", Json::array()}};
+			std::unordered_set<std::string> ids, replaced;
+			std::size_t bytes_kept = 0;
+			bool read_any = false;
+			bool refresh_lock_attempted = false;
+			bool refresh_lock_held = false;
+			bool stop_refreshing = false;
+			std::unique_ptr<EntrySquaresLock> refresh_lock;
+			std::optional<std::chrono::steady_clock::time_point> refresh_deadline;
+			for (std::uint32_t x = x0; x <= x1 && !stop_refreshing; ++x) {
+				for (std::uint32_t y = y0; y <= y1 && !stop_refreshing; ++y) {
+					const auto square = cache / "squares" / std::to_string(zoom) /
+										std::to_string(x) / (std::to_string(y) + ".json");
+					const auto note = square.parent_path() /
+									  (square.stem().string() + ".note.json");
+					Json note_doc = Json::object();
+					bool valid_note = false;
+					{
+						std::ifstream input(note, std::ios::binary);
+						if (input)
+							note_doc = Json::parse(input, nullptr, false);
+						valid_note = valid_entry_square_note(note_doc);
+						if (!valid_note)
+							note_doc = Json::object();
+					}
+					bool noted_none = note_doc.value("none", false);
+					auto old_etag = note_doc.value("refused", std::string{}).empty()
+											? note_doc.value("etag", std::string{})
+											: note_doc.value("refused", std::string{});
+					std::vector<char> raw;
+					const auto read_cached = [&]() {
+						std::error_code size_error;
+						const auto size = std::filesystem::file_size(square, size_error);
+						if (size_error || size == 0 || size > MAX_ENTRY_SQUARE_BYTES)
+							return false;
+						std::ifstream in(square, std::ios::binary);
+						if (!in)
+							return false;
+						raw.resize(static_cast<std::size_t>(size));
+						in.read(raw.data(), static_cast<std::streamsize>(raw.size()));
+						return bool(in) && valid_entries_list(raw) &&
+							   timely_entry_square(raw);
+					};
+					bool have_square = !noted_none && read_cached();
+					bool pinned_square = false;
+					if (pinned_dir) {
+						if (const auto pinned =
+										read_entry_square_pin(*pinned_dir, zoom, x, y)) {
+							pinned_square = true;
+							have_square = !pinned->none;
+							raw = pinned->bytes;
+						}
+					}
+					bool retry_allowed = entry_square_note_due(note_doc);
+					bool needs_refresh =
+							!pinned_square && retry_allowed && !net::offline();
+					if (needs_refresh && !refresh_lock_attempted) {
+						refresh_lock_attempted = true;
+						const auto lock_dir = cache / "squares";
+						std::error_code lock_dir_error;
+						std::filesystem::create_directories(lock_dir, lock_dir_error);
+						if (!lock_dir_error) {
+							std::size_t due_squares = 0;
+							if (!net::offline()) {
+								for (std::uint32_t due_x = x0; due_x <= x1; ++due_x) {
+									for (std::uint32_t due_y = y0; due_y <= y1; ++due_y) {
+										if (pinned_dir) {
+											std::error_code pin_error;
+											if (std::filesystem::exists(
+														entry_square_pin_path(*pinned_dir,
+																zoom, due_x, due_y),
+														pin_error) &&
+													!pin_error)
+												continue;
+										}
+										const auto due_square =
+												cache / "squares" / std::to_string(zoom) /
+												std::to_string(due_x) /
+												(std::to_string(due_y) + ".json");
+										const auto due_note =
+												due_square.parent_path() /
+												(due_square.stem().string() +
+														".note.json");
+										Json due_doc = Json::object();
+										{
+											std::ifstream due_input(
+													due_note, std::ios::binary);
+											if (due_input)
+												due_doc = Json::parse(
+														due_input, nullptr, false);
+										}
+										if (entry_square_note_due(due_doc))
+											++due_squares;
+									}
+								}
+							}
+							refresh_lock = std::make_unique<EntrySquaresLock>(
+									lock_dir / "asking.lock",
+									entry_request_deadline +
+											entry_request_per_square *
+													static_cast<int>(max_squares));
+							refresh_lock_held = refresh_lock->held();
+							if (refresh_lock_held) {
+								refresh_deadline = std::chrono::steady_clock::now() +
+												   entry_request_deadline +
+												   entry_request_per_square *
+														   static_cast<int>(due_squares);
+								// A process may have completed this square while this
+								// caller waited for the shared asking lock.
+								std::ifstream latest_note(note, std::ios::binary);
+								Json latest_doc = Json::object();
+								if (latest_note)
+									latest_doc = Json::parse(latest_note, nullptr, false);
+								valid_note = valid_entry_square_note(latest_doc);
+								if (valid_note) {
+									note_doc = std::move(latest_doc);
+									noted_none = note_doc.value("none", false);
+									old_etag = note_doc.value("refused", std::string{})
+															   .empty()
+													   ? note_doc.value(
+																 "etag", std::string{})
+													   : note_doc.value("refused",
+																 std::string{});
+								} else {
+									note_doc = Json::object();
+									noted_none = false;
+									old_etag.clear();
+								}
+								raw.clear();
+								have_square = !noted_none && read_cached();
+								retry_allowed = entry_square_note_due(note_doc);
+								needs_refresh = retry_allowed;
+							}
+						}
+					}
+					if (needs_refresh && refresh_lock_held) {
+						// Rust lets a run start each due square only within its shared
+						// deadline; a slow request must not serially stall every square
+						// in a large generation area.
+						if (!refresh_deadline)
+							continue;
+						const auto remaining =
+								std::chrono::duration_cast<std::chrono::milliseconds>(
+										*refresh_deadline -
+										std::chrono::steady_clock::now());
+						if (remaining <= std::chrono::milliseconds::zero())
+							continue;
+						const std::string url = entries_square_home() + "squares/" +
+												std::to_string(zoom) + "/" +
+												std::to_string(x) + "/" +
+												std::to_string(y) + ".json";
+						bool request_ok = false;
+						bool host_failure = true;
+						try {
+							auto permit = net::request_permit_within(
+									remaining, "building entry square");
+							if (!permit)
+								continue;
+							if (!pace_entry_square_request(cache, *refresh_deadline))
+								continue;
+							if (std::chrono::steady_clock::now() >= *refresh_deadline)
+								continue;
+							CURL *curl = curl_easy_init();
+							if (curl) {
+								HttpBody body;
+								HttpHeaders headers;
+								headers.body = &body;
+								curl_slist *request_headers = nullptr;
+								if (!old_etag.empty() && have_square) {
+									const auto conditional = "If-None-Match: " + old_etag;
+									request_headers = curl_slist_append(
+											request_headers, conditional.c_str());
+									curl_easy_setopt(
+											curl, CURLOPT_HTTPHEADER, request_headers);
+								}
+								body.cap = MAX_ENTRY_SQUARE_BYTES;
+								body.rate_grace = std::chrono::seconds(10);
+								body.minimum_bytes_per_second = 512.0 * 1024.0;
+								curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+								curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
+								curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT,
+										ENTRY_SQUARE_REQUEST_TIMEOUT.count());
+								curl_easy_setopt(curl, CURLOPT_TIMEOUT,
+										ENTRY_SQUARE_REQUEST_TIMEOUT.count());
+								curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+								const auto user_agent = retrieve_data::osm_user_agent();
+								curl_easy_setopt(
+										curl, CURLOPT_USERAGENT, user_agent.c_str());
+								curl_easy_setopt(
+										curl, CURLOPT_ACCEPT_ENCODING, "identity");
+								curl_easy_setopt(
+										curl, CURLOPT_WRITEFUNCTION, append_http_body);
+								curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
+								curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION,
+										capture_http_headers);
+								curl_easy_setopt(curl, CURLOPT_HEADERDATA, &headers);
+								const auto request = curl_easy_perform(curl);
+								long status = 0;
+								char *effective = nullptr;
+								curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+								curl_easy_getinfo(
+										curl, CURLINFO_EFFECTIVE_URL, &effective);
+								const bool same = effective && url == effective;
+								host_failure = request != CURLE_OK
+													   ? !body.too_large || body.too_slow
+													   : !same || (status != 200 &&
+																		  status != 304 &&
+																		  status != 404);
+								curl_easy_cleanup(curl);
+								curl_slist_free_all(request_headers);
+								if (request == CURLE_OK && status == 304 && same &&
+										have_square) {
+									request_ok = true;
+								} else if (request == CURLE_OK && status == 404 && same) {
+									std::error_code remove_error;
+									std::filesystem::remove(square, remove_error);
+									raw.clear();
+									have_square = false;
+									request_ok = true;
+									note_doc["none"] = true;
+									note_doc["etag"] = "";
+									note_doc["refused"] = "";
+								} else if (request == CURLE_OK && !body.too_large &&
+										   status == 200 && same &&
+										   valid_entries_list(body.bytes) &&
+										   timely_entry_square(body.bytes)) {
+									const auto as_of = [](const std::vector<char>
+																	   &bytes) {
+										const auto document = Json::parse(bytes.begin(),
+												bytes.end(), nullptr, false);
+										if (!document.is_object() ||
+												!document.contains("as_of") ||
+												!document["as_of"].is_string())
+											return std::optional<std::uint64_t>{};
+										return entry_square_timestamp(
+												document["as_of"].get<std::string>());
+									};
+									const auto incoming_time = as_of(body.bytes);
+									const auto cached_time = as_of(raw);
+									const bool older = have_square && incoming_time &&
+													   cached_time &&
+													   *incoming_time < *cached_time;
+									if (older) {
+										note_doc["refused"] = headers.etag;
+									} else if (write_entries_cache(square, body.bytes)) {
+										raw = std::move(body.bytes);
+										have_square = true;
+										request_ok = true;
+										note_doc["none"] = false;
+										note_doc["etag"] = headers.etag;
+										note_doc["refused"] = "";
+									}
+								}
+								if (request_ok && status == 304 && !headers.etag.empty())
+									note_doc["etag"] = headers.etag;
+							}
+						} catch (const std::exception &) {
+							// Use a valid cached square if the network is unavailable.
+						}
+						entry_square_last_finished() = std::chrono::steady_clock::now();
+						note_doc["version"] = 1;
+						note_doc["failed"] = !request_ok;
+						note_doc["tried_at"] =
+								std::chrono::duration_cast<std::chrono::seconds>(
+										std::chrono::system_clock::now()
+												.time_since_epoch())
+										.count();
+						const auto note_text = note_doc.dump();
+						const std::vector<char> note_bytes(
+								note_text.begin(), note_text.end());
+						write_entries_cache(note, note_bytes);
+						stop_refreshing = host_failure;
+					}
+					// Rust's coordinator (Pins::Start) pins only answers it already
+					// knows. Worker pieces (Pins::Piece) also pin an unavailable square
+					// as empty, so every piece makes the same omission decision.
+					if (pinned_dir && !pinned_square &&
+							(noted_none || have_square || pin_unknown_squares)) {
+						const auto pinned = pin_entry_square(
+								*pinned_dir, zoom, x, y, have_square ? &raw : nullptr);
+						if (pinned) {
+							have_square = !pinned->none;
+							raw = pinned->bytes;
+						}
+					}
+					if (!have_square)
+						continue;
+					read_any = true;
+					bytes_kept += raw.size();
+					if (bytes_kept > MAX_ENTRY_AREA_BYTES)
+						break;
+					const auto square_doc =
+							Json::parse(raw.begin(), raw.end(), nullptr, false);
+					if (!square_doc.is_object() || !square_doc["entries"].is_array())
+						continue;
+					if (square_doc["as_of"].is_string() &&
+							(square_doc["as_of"].get<std::string>() >
+									merged["as_of"].get<std::string>()))
+						merged["as_of"] = square_doc["as_of"];
+					for (const auto &entry : square_doc["entries"]) {
+						if (!entry.is_object() || !entry["id"].is_string())
+							continue;
+						const auto &level = entry["level"];
+						const bool supported_level =
+								level.is_number_unsigned()
+										? level.get<std::uint64_t>() <= 1
+										: level.is_number_integer() &&
+												  level.get<std::int64_t>() >= 0 &&
+												  level.get<std::int64_t>() <= 1;
+						if (!supported_level || !entry["replaces"].is_array() ||
+								entry["replaces"].empty() ||
+								entry["replaces"].size() > 64)
+							continue;
+						const auto id = entry["id"].get<std::string>();
+						if (id.empty() || id.size() > 64 ||
+								!std::all_of(id.begin(), id.end(), [](unsigned char c) {
+									return c >= 0x21 && c <= 0x7e;
+								}))
+							continue;
+						std::vector<std::string> keys;
+						bool collision = false, malformed = false;
+						for (const auto &key : entry["replaces"]) {
+							if (!key.is_object() || !key["type"].is_string() ||
+									!key["id"].is_number_unsigned() ||
+									key["id"].get<std::uint64_t>() == 0) {
+								malformed = true;
+								break;
+							}
+							const auto kind = key["type"].get<std::string>();
+							if (kind != "way" && kind != "relation") {
+								malformed = true;
+								break;
+							}
+							const auto name =
+									kind + "/" +
+									std::to_string(key["id"].get<std::uint64_t>());
+							if (replaced.contains(name))
+								collision = true;
+							if (std::find(keys.begin(), keys.end(), name) == keys.end())
+								keys.push_back(name);
+						}
+						if (malformed)
+							continue;
+						const auto anchor = entry.find("anchor");
+						if (anchor == entry.end() || !anchor->is_object() ||
+								!(*anchor).value("lat", Json{}).is_number() ||
+								!(*anchor).value("lon", Json{}).is_number())
+							continue;
+						const double lat = (*anchor)["lat"].get<double>();
+						const double lon = (*anchor)["lon"].get<double>();
+						if (!std::isfinite(lat) || !std::isfinite(lon) ||
+								std::abs(lat) > 90.0 || std::abs(lon) > 180.0)
+							continue;
+						if (!entry_has_readable_payload(entry))
+							continue;
+						if (!ids.insert(id).second || merged["entries"].size() >= 100'000)
+							continue;
+						if (!collision) {
+							replaced.insert(keys.begin(), keys.end());
+							merged["entries"].push_back(entry);
+						}
+					}
+				}
+				if (bytes_kept > MAX_ENTRY_AREA_BYTES)
+					break;
+			}
+			if (read_any && bytes_kept <= MAX_ENTRY_AREA_BYTES) {
+				const auto aggregate = pinned_dir ? pinned : cache / "area-v1.json";
+				const auto text = merged.dump();
+				const std::vector<char> bytes(text.begin(), text.end());
+				if (bytes.size() <= MAX_ENTRY_AREA_BYTES &&
+						write_entries_cache(aggregate, bytes))
+					return aggregate;
+			}
+		}
+		return empty_area_list();
+	}
 	const auto path = cache / "list.json";
 	const auto note = cache / "list.asked";
 	const auto seed_time = entries_list_time(seed_path);
@@ -1023,13 +2223,16 @@ std::vector<std::string_view> apply_record(const Json &record, tags_t &tags,
 } // namespace
 
 std::vector<EntryDrawing> entry_drawings_in(const osm_parser::RawOsmDocument &data,
-		const std::filesystem::path &entries_seed, std::optional<double> rotation)
+		const std::filesystem::path &entries_seed, std::optional<double> rotation,
+		const geographic::LLBBox *area, const std::filesystem::path *pinned_dir,
+		bool pin_unknown_squares)
 {
 	std::vector<EntryDrawing> result;
-	const auto path = entries_list_path(entries_seed);
+	const auto path =
+			entries_list_path(entries_seed, area, pinned_dir, pin_unknown_squares);
 	std::error_code ec;
 	const auto size = std::filesystem::file_size(path, ec);
-	if (ec || size == 0 || size > MAX_ENTRIES_BYTES)
+	if (ec || size == 0 || size > max_entry_manifest_bytes(path))
 		return result;
 	std::ifstream input(path, std::ios::binary);
 	if (!input)
@@ -1051,15 +2254,10 @@ std::vector<EntryDrawing> entry_drawings_in(const osm_parser::RawOsmDocument &da
 	for (const auto &relation : data.relations)
 		present.insert("relation/" + std::to_string(relation.id));
 
-	constexpr std::array<std::int64_t, 3> max_size{256, 384, 256};
+	constexpr std::array<std::int64_t, 3> max_size{512, 384, 512};
 	constexpr std::int64_t max_cellar = 8;
 	constexpr double turn_tolerance = 3.0;
-	std::string home(ENTRIES_HOME);
-	if (const char *dev = std::getenv("ARNIS_BUILDING_ENTRIES_AT"); dev && *dev) {
-		home = dev;
-		if (!home.ends_with('/'))
-			home.push_back('/');
-	}
+	const auto home = entries_manifest_home(path);
 	const auto as_i64 = [](const Json &value) -> std::optional<std::int64_t> {
 		if (!value.is_number_integer())
 			return std::nullopt;
@@ -1082,8 +2280,8 @@ std::vector<EntryDrawing> entry_drawings_in(const osm_parser::RawOsmDocument &da
 				entry["replaces"].size() > 64 || !entry.contains("anchor") ||
 				!entry["anchor"].is_object() || !entry["anchor"].contains("lat") ||
 				!entry["anchor"]["lat"].is_number() || !entry["anchor"].contains("lon") ||
-				!entry["anchor"]["lon"].is_number() || !entry.contains("drawing") ||
-				!entry["drawing"].is_object())
+				!entry["anchor"]["lon"].is_number() ||
+				!entry_has_readable_payload(entry, home))
 			continue;
 		const auto entry_id = entry["id"].get<std::string>();
 		if (entry_id.empty() || entry_id.size() > 64 ||
@@ -1128,6 +2326,9 @@ std::vector<EntryDrawing> entry_drawings_in(const osm_parser::RawOsmDocument &da
 		if (!std::isfinite(lat) || !std::isfinite(lon) || std::abs(lat) > 90.0 ||
 				std::abs(lon) > 180.0)
 			continue;
+		// entry_has_readable_payload validates the complete entry's usable
+		// drawing, relief, or values payload. Preserve Rust's first-entry-wins
+		// replacement selection even when this particular pass has no drawing.
 		if (!seen_entries.insert(entry_id).second)
 			continue;
 		claimed_replacements.insert(replacements.begin(), replacements.end());
@@ -1184,13 +2385,26 @@ std::vector<EntryDrawing> entry_drawings_in(const osm_parser::RawOsmDocument &da
 		EntryDrawing model;
 		model.id = entry_id;
 		const auto listed_name = entry.find("name");
-		model.name = listed_name != entry.end() && listed_name->is_string()
-							 ? listed_name->get<std::string>()
-							 : entry_id;
+		model.name =
+				listed_name != entry.end() && listed_name->is_string()
+						? models_3d::catalogue::shown(listed_name->get<std::string>())
+						: entry_id;
+		if (model.name.empty())
+			model.name = entry_id;
+		model.credits = entry_credits(entry);
 		model.replaces = std::move(replacement_ids);
 		model.lat = lat;
 		model.lon = lon;
 		model.turn = turn;
+		model.levelled = drawing.contains("levelled") &&
+						 drawing["levelled"].is_boolean() &&
+						 drawing["levelled"].get<bool>();
+		if (drawing.contains("blocks") && drawing["blocks"].is_array() &&
+				drawing["blocks"].size() <= 1024) {
+			for (const auto &block : drawing["blocks"])
+				if (block.is_string())
+					model.blocks.push_back(block.get<std::string>());
+		}
 		for (std::size_t axis = 0; axis < 3; ++axis) {
 			model.size[axis] = static_cast<std::int32_t>(dimensions[axis]);
 			model.origin[axis] = static_cast<std::int32_t>(origin[axis]);
@@ -1204,7 +2418,9 @@ std::vector<EntryDrawing> entry_drawings_in(const osm_parser::RawOsmDocument &da
 }
 
 std::vector<EntryDrawing> entry_drawings_in(const std::vector<ProcessedElement> &elements,
-		const std::filesystem::path &entries_seed, std::optional<double> rotation)
+		const std::filesystem::path &entries_seed, std::optional<double> rotation,
+		const geographic::LLBBox *area, const std::filesystem::path *pinned_dir,
+		bool pin_unknown_squares)
 {
 	// The manifest matcher only needs the OSM identity set. Reuse its strict
 	// validation for callers that already own projected/processed elements.
@@ -1220,17 +2436,20 @@ std::vector<EntryDrawing> entry_drawings_in(const std::vector<ProcessedElement> 
 			identities.relations.push_back(std::move(relation));
 		}
 	}
-	return entry_drawings_in(identities, entries_seed, rotation);
+	return entry_drawings_in(
+			identities, entries_seed, rotation, area, pinned_dir, pin_unknown_squares);
 }
 
 std::vector<EntryRelief> entry_reliefs_in(const std::vector<ProcessedElement> &elements,
-		const std::filesystem::path &entries_seed)
+		const std::filesystem::path &entries_seed, const geographic::LLBBox *area,
+		const std::filesystem::path *pinned_dir, bool pin_unknown_squares)
 {
 	std::vector<EntryRelief> result;
-	const auto path = entries_list_path(entries_seed);
+	const auto path =
+			entries_list_path(entries_seed, area, pinned_dir, pin_unknown_squares);
 	std::error_code ec;
 	const auto length = std::filesystem::file_size(path, ec);
-	if (ec || length == 0 || length > MAX_ENTRIES_BYTES)
+	if (ec || length == 0 || length > max_entry_manifest_bytes(path))
 		return result;
 	std::ifstream input(path, std::ios::binary);
 	if (!input)
@@ -1250,12 +2469,7 @@ std::vector<EntryRelief> entry_reliefs_in(const std::vector<ProcessedElement> &e
 		if (element.is_way() || element.is_relation())
 			present.insert(
 					std::string(element.kind()) + "/" + std::to_string(element.id()));
-	std::string home(ENTRIES_HOME);
-	if (const char *dev = std::getenv("ARNIS_BUILDING_ENTRIES_AT"); dev && *dev) {
-		home = dev;
-		if (!home.ends_with('/'))
-			home.push_back('/');
-	}
+	const auto home = entries_manifest_home(path);
 	std::unordered_set<std::string> claimed_entries, claimed_replacements;
 	for (const auto &entry : root["entries"]) {
 		if (!entry.is_object() || !entry.contains("level") ||
@@ -1266,8 +2480,8 @@ std::vector<EntryRelief> entry_reliefs_in(const std::vector<ProcessedElement> &e
 				entry["replaces"].size() > 64 || !entry.contains("anchor") ||
 				!entry["anchor"].is_object() || !entry["anchor"].contains("lat") ||
 				!entry["anchor"]["lat"].is_number() || !entry["anchor"].contains("lon") ||
-				!entry["anchor"]["lon"].is_number() || !entry.contains("relief") ||
-				!entry["relief"].is_object())
+				!entry["anchor"]["lon"].is_number() ||
+				!entry_has_readable_payload(entry, home))
 			continue;
 		const auto id = entry["id"].get<std::string>();
 		if (id.empty() || id.size() > 64 || claimed_entries.contains(id) ||
@@ -1278,8 +2492,11 @@ std::vector<EntryRelief> entry_reliefs_in(const std::vector<ProcessedElement> &e
 		out.id = id;
 		const auto listed_name = entry.find("name");
 		out.name = listed_name != entry.end() && listed_name->is_string()
-						   ? listed_name->get<std::string>()
+						   ? models_3d::catalogue::shown(listed_name->get<std::string>())
 						   : id;
+		if (out.name.empty())
+			out.name = id;
+		out.credits = entry_credits(entry);
 		const double lat = entry["anchor"]["lat"].get<double>();
 		const double lon = entry["anchor"]["lon"].get<double>();
 		if (!std::isfinite(lat) || !std::isfinite(lon) || std::abs(lat) > 90.0 ||
@@ -1317,6 +2534,10 @@ std::vector<EntryRelief> entry_reliefs_in(const std::vector<ProcessedElement> &e
 							return claimed_replacements.contains(key);
 						}))
 			continue;
+		// Match Entries::read: a valid earlier entry owns its replacements
+		// even if this pass has no usable relief for it.
+		claimed_entries.insert(id);
+		claimed_replacements.insert(replacement_keys.begin(), replacement_keys.end());
 		const auto &relief = entry["relief"];
 		if (!relief.contains("level") || !relief["level"].is_number_unsigned() ||
 				relief["level"].get<unsigned>() > 1)
@@ -1431,8 +2652,6 @@ std::vector<EntryRelief> entry_reliefs_in(const std::vector<ProcessedElement> &e
 						   distance(point, std::pair{lat, lon}) > 500.0;
 				}))
 			continue;
-		claimed_entries.insert(id);
-		claimed_replacements.insert(replacement_keys.begin(), replacement_keys.end());
 		result.push_back(std::move(out));
 	}
 	return result;
@@ -2286,6 +3505,44 @@ std::optional<EntryReliefPlan> plan_entry_relief(
 	return result;
 }
 
+std::vector<std::pair<int, int>> EntryReliefPlan::columns() const
+{
+	std::vector<std::pair<int, int>> result;
+	if (!relief)
+		return result;
+	const auto world_cell = [&](int c, int t) {
+		const int depth = out * t;
+		return along_x ? std::pair{c, depth} : std::pair{depth, c};
+	};
+	for (const auto &column : shown)
+		for (int d = relief->d_min; d <= relief->d_max; ++d)
+			result.push_back(world_cell(column.c, column.t + d));
+	for (const auto &[c, t, unused_index] : margins) {
+		(void)unused_index;
+		for (int d = std::max(1, relief->d_min); d <= relief->d_max; ++d)
+			result.push_back(world_cell(c, t + d));
+	}
+	for (std::size_t i = 0; i < raised_parts.size() && i < relief->parts.size(); ++i) {
+		const auto &[c, t] = raised_parts[i];
+		const auto &part = relief->parts[i];
+		const int middle = part.u0 + int(part.size[0] / 2);
+		for (std::size_t iu = 0; iu < part.size[0]; ++iu) {
+			const int world_c = c + dir * (part.u0 + int(iu) - middle);
+			for (std::size_t depth = 0; depth < part.size[2]; ++depth) {
+				bool occupied = false;
+				for (std::size_t y = 0; y < part.size[1]; ++y)
+					occupied |= part.at(iu, y, depth) != 0;
+				if (occupied)
+					result.push_back(world_cell(
+							world_c, t + part.d_front - int(part.size[2] - 1 - depth)));
+			}
+		}
+	}
+	std::sort(result.begin(), result.end());
+	result.erase(std::unique(result.begin(), result.end()), result.end());
+	return result;
+}
+
 std::optional<int> entry_relief_eave(const std::filesystem::path &file)
 {
 	const auto relief = read_entry_relief(file);
@@ -2440,7 +3697,8 @@ std::optional<std::filesystem::path> fetch_entry_drawing(
 	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
 	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
 	curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-	curl_easy_setopt(curl, CURLOPT_USERAGENT, "Arnis-Cpp (+https://arnismc.com)");
+	const auto user_agent = retrieve_data::osm_user_agent();
+	curl_easy_setopt(curl, CURLOPT_USERAGENT, user_agent.c_str());
 	curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "identity");
 	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, append_http_body);
 	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
@@ -2517,7 +3775,8 @@ std::optional<std::filesystem::path> fetch_entry_relief(
 	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
 	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
 	curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-	curl_easy_setopt(curl, CURLOPT_USERAGENT, "Arnis-Cpp (+https://arnismc.com)");
+	const auto user_agent = retrieve_data::osm_user_agent();
+	curl_easy_setopt(curl, CURLOPT_USERAGENT, user_agent.c_str());
 	curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "identity");
 	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, append_http_body);
 	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
@@ -2612,7 +3871,9 @@ std::optional<Run> Run::load(const std::filesystem::path &path)
 std::optional<Run> Run::load_for_elements(
 		const std::optional<std::filesystem::path> &path,
 		const std::filesystem::path &entries_path,
-		const std::vector<ProcessedElement> &elements, bool include_entries)
+		const std::vector<ProcessedElement> &elements, bool include_entries,
+		const geographic::LLBBox *area, const std::filesystem::path *pinned_dir,
+		bool pin_unknown_squares)
 {
 	std::optional<Run> loaded;
 	if (path)
@@ -2620,10 +3881,12 @@ std::optional<Run> Run::load_for_elements(
 	Run run = loaded ? std::move(*loaded) : Run{};
 	if (!include_entries)
 		return run.records_.empty() ? std::nullopt : std::optional<Run>(std::move(run));
-	const auto selected_entries = entries_list_path(entries_path);
+	const auto selected_entries =
+			entries_list_path(entries_path, area, pinned_dir, pin_unknown_squares);
+	const auto manifest_home = entries_manifest_home(selected_entries);
 	std::error_code file_error;
 	const auto entries_bytes = std::filesystem::file_size(selected_entries, file_error);
-	if (file_error || entries_bytes > 32ULL * 1024 * 1024)
+	if (file_error || entries_bytes > max_entry_manifest_bytes(selected_entries))
 		return run.records_.empty() ? std::nullopt : std::optional<Run>(std::move(run));
 	std::ifstream input(selected_entries);
 	if (input) {
@@ -2648,8 +3911,7 @@ std::optional<Run> Run::load_for_elements(
 						!entry["level"].is_number_unsigned() ||
 						entry["level"].get<unsigned>() > 1 || !entry.contains("id") ||
 						!entry["id"].is_string() || !entry.contains("replaces") ||
-						!entry["replaces"].is_array() || !entry.contains("values") ||
-						!entry["values"].is_array() || entry["replaces"].empty() ||
+						!entry["replaces"].is_array() || entry["replaces"].empty() ||
 						entry["replaces"].size() > 64)
 					continue;
 				std::vector<std::pair<std::string, std::uint64_t>> replacements;
@@ -2678,7 +3940,6 @@ std::optional<Run> Run::load_for_elements(
 					const auto id = replacement["id"].get<std::uint64_t>();
 					if (std::find(replacements.begin(), replacements.end(),
 								std::pair{kind, id}) != replacements.end()) {
-						malformed_replacement = true;
 						continue;
 					}
 					replacements.emplace_back(kind, id);
@@ -2700,45 +3961,58 @@ std::optional<Run> Run::load_for_elements(
 						std::abs(entry_lat) > 90 || std::abs(entry_lon) > 180)
 					continue;
 				const auto first_record = run.records_.size();
-				for (const auto &value : entry["values"]) {
-					if (!value.is_object())
-						continue;
-					Json record_value = value;
-					if (!record_value.contains("anchor") && anchor != entry.end() &&
-							anchor->is_object() && anchor->contains("lat") &&
-							anchor->contains("lon"))
-						record_value["anchor"] =
-								Json::array({(*anchor)["lat"], (*anchor)["lon"]});
-					Record record;
-					record.value = std::move(record_value);
-					if (const auto osm = record.value.find("osm");
-							osm != record.value.end())
-						record.osm = parse_osm(*osm);
-					if (const auto point = record.value.find("anchor");
-							point != record.value.end() && point->is_array() &&
-							point->size() == 2 && (*point)[0].is_number() &&
-							(*point)[1].is_number()) {
-						const double lat = (*point)[0].get<double>();
-						const double lon = (*point)[1].get<double>();
-						if (std::isfinite(lat) && std::isfinite(lon) &&
-								std::abs(lat) <= 90 && std::abs(lon) <= 180)
-							record.anchor = Point{lat, lon};
-					}
-					record.area = number(record.value, "area_m2");
-					// Rust only accepts a value that names one of this entry's
-					// replacement elements and has a usable anchor.
-					if (!record.osm || !record.anchor)
-						continue;
-					if (std::find(replacements.begin(), replacements.end(),
-								*record.osm) != replacements.end()) {
-						record.entry = entry_id;
-						record.replacements = replacements;
-						run.records_.push_back(std::move(record));
+				if (entry.contains("values") && entry["values"].is_array()) {
+					for (const auto &value : entry["values"]) {
+						if (!value.is_object())
+							continue;
+						Json record_value = value;
+						if (!record_value.contains("anchor") && anchor != entry.end() &&
+								anchor->is_object() && anchor->contains("lat") &&
+								anchor->contains("lon"))
+							record_value["anchor"] =
+									Json::array({(*anchor)["lat"], (*anchor)["lon"]});
+						Record record;
+						record.value = std::move(record_value);
+						if (const auto osm = record.value.find("osm");
+								osm != record.value.end())
+							record.osm = parse_osm(*osm);
+						if (const auto point = record.value.find("anchor");
+								point != record.value.end() && point->is_array() &&
+								point->size() == 2 && (*point)[0].is_number() &&
+								(*point)[1].is_number()) {
+							const double lat = (*point)[0].get<double>();
+							const double lon = (*point)[1].get<double>();
+							if (std::isfinite(lat) && std::isfinite(lon) &&
+									std::abs(lat) <= 90 && std::abs(lon) <= 180)
+								record.anchor = Point{lat, lon};
+						}
+						const auto point = record.value.find("anchor");
+						const bool numeric_point =
+								point != record.value.end() && point->is_array() &&
+								point->size() == 2 && (*point)[0].is_number() &&
+								(*point)[1].is_number();
+						if (!record.anchor && !numeric_point) {
+							record.anchor = Point{entry_lat, entry_lon};
+							record.value["anchor"] = Json::array({entry_lat, entry_lon});
+						}
+						record.area = number(record.value, "area_m2");
+						// Rust only accepts a value that names one of this entry's
+						// replacement elements and has a usable anchor.
+						if (!record.osm || !record.anchor)
+							continue;
+						if (std::find(replacements.begin(), replacements.end(),
+									*record.osm) != replacements.end()) {
+							record.entry = entry_id;
+							record.replacements = replacements;
+							run.records_.push_back(std::move(record));
+						}
 					}
 				}
-				if (run.records_.size() != first_record)
+				const bool accepted = run.records_.size() != first_record ||
+									  entry_has_readable_payload(entry, manifest_home);
+				if (accepted)
 					claimed_entry_ids.insert(entry_id);
-				if (run.records_.size() != first_record)
+				if (accepted)
 					for (const auto &[kind, id] : replacements)
 						claimed_replacements.insert(kind + "/" + std::to_string(id));
 			}

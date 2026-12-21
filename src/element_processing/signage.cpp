@@ -1,4 +1,6 @@
 #include "signage.h"
+#include "guide_signs.h"
+#include "../fm_town_signs.h"
 #include "fm_pistes.h"
 #include "../block_definitions.h"
 #include "../fm_native_signs.h"
@@ -12,6 +14,7 @@
 #include "../unicode_text.h"
 #include <algorithm>
 #include <charconv>
+#include <cctype>
 #include <cmath>
 #include <limits>
 #include <map>
@@ -27,6 +30,8 @@ bool place_post(world_editor::WorldEditor &editor, int x, int z,
 		std::int8_t selected_facing = 3);
 namespace
 {
+constexpr std::uint32_t MAX_GUIDE_TILES = 4'000;
+
 bool is_unicode_whitespace(std::uint32_t codepoint)
 {
 	return (codepoint >= 0x0009 && codepoint <= 0x000d) || codepoint == 0x0020 ||
@@ -172,9 +177,78 @@ bool signed_road(const std::string &h)
 			"tertiary", "tertiary_link", "unclassified", "residential", "living_street"};
 	return kinds.contains(h);
 }
-decals::ShieldStyle shield(
-		const std::string &highway, const std::string &ref, decals::SignRegion region)
+decals::ShieldStyle shield(const std::string &highway, const std::string &ref,
+		decals::SignRegion region, std::string_view country)
 {
+	const auto prefix = [&]() {
+		std::string out;
+		for (const unsigned char c : ref) {
+			if (!std::isalpha(c))
+				break;
+			out.push_back(static_cast<char>(std::toupper(c)));
+		}
+		return out;
+	}();
+	if (prefix == "E" && country != "US" && country != "CA" && country != "MX" &&
+			country != "JP")
+		return decals::ShieldStyle::GreenWhite;
+	if (!country.empty()) {
+		if (country == "US" || country == "PR")
+			return prefix == "I" ? decals::ShieldStyle::Interstate
+								 : decals::ShieldStyle::White;
+		if (country == "GB" || country == "IE") {
+			if (prefix == "M" || highway.starts_with("motorway"))
+				return decals::ShieldStyle::Blue;
+			if (prefix == "A" || prefix == "N" || highway.starts_with("trunk"))
+				return decals::ShieldStyle::Green;
+			return decals::ShieldStyle::WhitePlate;
+		}
+		if (country == "DE" || country == "AT" || country == "LU") {
+			if (prefix == "A" || prefix == "S" || highway.starts_with("motorway"))
+				return decals::ShieldStyle::Blue;
+			if (country == "DE" && prefix == "B")
+				return decals::ShieldStyle::Yellow;
+			return decals::ShieldStyle::WhitePlate;
+		}
+		if (country == "PT")
+			return prefix == "A" ? decals::ShieldStyle::Blue
+								 : decals::ShieldStyle::WhitePlate;
+		if (country == "ES")
+			return prefix == "A" || prefix == "AP" || prefix == "R"
+						   ? decals::ShieldStyle::Blue
+				   : prefix == "N" ? decals::ShieldStyle::Red
+								   : decals::ShieldStyle::Orange;
+		if (country == "JP")
+			return prefix == "E" || prefix == "C" ? decals::ShieldStyle::GreenWhite
+												  : decals::ShieldStyle::Blue;
+		if (country == "CN")
+			return prefix == "S" ? decals::ShieldStyle::Yellow
+								 : decals::ShieldStyle::WhitePlate;
+		if (country == "AU" || country == "NZ")
+			return prefix == "M" ? decals::ShieldStyle::Green
+								 : decals::ShieldStyle::WhitePlate;
+		if (country == "NL" || country == "BE")
+			return prefix == "N" && country == "NL" ? decals::ShieldStyle::Yellow
+													: decals::ShieldStyle::Blue;
+		if (country == "CH" || country == "LI")
+			return prefix == "A" || prefix == "N" ? decals::ShieldStyle::Red
+												  : decals::ShieldStyle::Blue;
+		if (country == "FR")
+			return prefix == "D" || prefix == "M" ? decals::ShieldStyle::Yellow
+				   : prefix == "A" || prefix == "N" || prefix == "RN"
+						   ? decals::ShieldStyle::Red
+						   : decals::ShieldStyle::Blue;
+		if (country == "IT" || country == "SM")
+			return prefix == "A" || prefix == "RA" || prefix == "T"
+						   ? decals::ShieldStyle::GreenWhite
+						   : decals::ShieldStyle::Blue;
+		if (country == "PL" || country == "CZ" || country == "SK")
+			return prefix == "A" || prefix == "S" || prefix == "D" || prefix == "R"
+						   ? decals::ShieldStyle::Red
+						   : decals::ShieldStyle::Blue;
+		if (country == "CA" || country == "MX")
+			return decals::ShieldStyle::Oval;
+	}
 	if (region == decals::SignRegion::NorthAmerica)
 		return ref.starts_with('I') ? decals::ShieldStyle::Interstate
 									: decals::ShieldStyle::White;
@@ -654,7 +728,8 @@ IntersectionIndex build_intersection_index(
 	return result;
 }
 
-WaySigns highway_way_signs(const tags_t &tags, decals::SignRegion region)
+WaySigns highway_way_signs(
+		const tags_t &tags, decals::SignRegion region, std::string_view country)
 {
 	WaySigns out;
 	const auto highway = tags.get("highway");
@@ -697,7 +772,8 @@ WaySigns highway_way_signs(const tags_t &tags, decals::SignRegion region)
 		if (bytes < ref.size())
 			ref.resize(bytes);
 		if (!ref.empty() && decals::font::supports(ref))
-			out.shield = decals::RouteShieldKey{shield(highway, ref, region), ref};
+			out.shield =
+					decals::RouteShieldKey{shield(highway, ref, region, country), ref};
 	}
 	return out;
 }
@@ -1043,7 +1119,9 @@ std::string SignageContext::summary(bool verbose) const
 
 std::shared_ptr<const decals::DecalRegistry> build_registry(
 		const std::vector<ProcessedElement> &elements, SignageLevel level,
-		decals::SignRegion region, double scale, int first_map_id, bool winter)
+		decals::SignRegion region, double scale, int first_map_id, bool winter,
+		std::string_view country, const XZBBox *bounds,
+		const arnis::fm_town_signs::Plan *town_plan)
 {
 	if (level == SignageLevel::None)
 		return {};
@@ -1064,7 +1142,7 @@ std::shared_ptr<const decals::DecalRegistry> build_registry(
 				if (const auto number = house_number(way.tags, level))
 					keys.insert(*number);
 			}
-			auto signs = highway_way_signs(way.tags, region);
+			auto signs = highway_way_signs(way.tags, region, country);
 			for (const auto *key :
 					{&signs.speed, &signs.shield, &signs.no_entry, &signs.cycleway})
 				if (*key)
@@ -1127,6 +1205,21 @@ std::shared_ptr<const decals::DecalRegistry> build_registry(
 				keys.insert(*key);
 		}
 	}
+	auto guide = plan_guide_signs(elements, region, country, scale);
+	guide.trim(MAX_GUIDE_TILES);
+	for (const auto &key : guide.keys())
+		keys.insert(key);
+	if (bounds) {
+		arnis::fm_town_signs::Plan generated;
+		if (!town_plan) {
+			generated =
+					arnis::fm_town_signs::plan(elements, region, country, scale, *bounds);
+			generated.trim(4'000);
+			town_plan = &generated;
+		}
+		for (const auto &key : town_plan->keys())
+			keys.insert(key);
+	}
 	const decals::TextStyle blade_style{
 			decals::TextStyleKind::StreetName, decals::blade_style(region)};
 	const auto tile_count = [](const decals::DecalKey &key) {
@@ -1167,22 +1260,35 @@ std::shared_ptr<const decals::DecalRegistry> build_registry(
 std::shared_ptr<const SignageContext> build_context(
 		const std::vector<ProcessedElement> &elements, SignageLevel level,
 		decals::SignRegion region, double scale, const RoadMaskBitmap &carriageway,
-		int first_map_id, bool winter)
+		int first_map_id, bool winter, std::string_view country, const XZBBox *bounds)
 {
 	if (level == SignageLevel::None)
 		return {};
-	auto registry = build_registry(elements, level, region, scale, first_map_id, winter);
+	std::shared_ptr<const arnis::fm_town_signs::Plan> town;
+	if (bounds) {
+		auto generated =
+				arnis::fm_town_signs::plan(elements, region, country, scale, *bounds);
+		generated.trim(4'000);
+		town = std::make_shared<const arnis::fm_town_signs::Plan>(std::move(generated));
+	}
+	auto registry = build_registry(elements, level, region, scale, first_map_id, winter,
+			country, bounds, town.get());
 	if (!registry)
 		return {};
 	auto context = std::make_shared<SignageContext>();
 	context->registry = std::move(registry);
 	context->level = level;
 	context->region = region;
+	context->country = country;
 	context->intersections = build_intersection_index(elements, scale);
 	context->node_headings = build_node_headings(elements, level, scale);
 	context->crossing_rails = build_crossing_rails(elements);
 	context->scale = scale;
 	context->carriageway = carriageway;
+	auto guide = plan_guide_signs(elements, region, country, scale);
+	guide.trim(MAX_GUIDE_TILES);
+	context->guide = std::make_shared<const GuidePlan>(std::move(guide));
+	context->town = std::move(town);
 	return context;
 }
 
@@ -1276,7 +1382,10 @@ void place_way_signage(world_editor::WorldEditor &editor, const ProcessedWay &wa
 {
 	if (!editor.signage_enabled() || way.nodes.empty())
 		return;
-	const auto signs = highway_way_signs(way.tags, region);
+	const auto country = editor.signage_context
+								 ? std::string_view(editor.signage_context->country)
+								 : std::string_view{};
+	const auto signs = highway_way_signs(way.tags, region, country);
 	const auto &node = way.nodes.front();
 	for (const auto *key : {&signs.speed, &signs.shield, &signs.cycleway})
 		if (*key && place_post(editor, node.x, node.z, **key))
@@ -2026,7 +2135,7 @@ void generate_highway_way_signage(world_editor::WorldEditor &editor,
 			cells.emplace_back(std::get<0>(pt), std::get<2>(pt));
 	}
 
-	const auto signs = highway_way_signs(way.tags, ctx.region);
+	const auto signs = highway_way_signs(way.tags, ctx.region, ctx.country);
 	if (!signs.speed.has_value() && !signs.shield.has_value() &&
 			!signs.no_entry.has_value() && !signs.cycleway.has_value())
 		return;

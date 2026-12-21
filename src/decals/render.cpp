@@ -123,6 +123,8 @@ Canvas render(const DecalKey &key, const std::optional<PreviewRaster> &preview)
 					templates::piste_board(canvas, value.mark, value.number, value.name);
 				else if constexpr (std::is_same_v<Key, PisteMarkerKey>)
 					templates::piste_marker(canvas, value.colour, value.number);
+				else if constexpr (std::is_same_v<Key, GuideKey>)
+					canvas = render_guide_panel(value.panel);
 				else
 					templates::blank_plate(canvas, colors::LIGHT_GRAY);
 			},

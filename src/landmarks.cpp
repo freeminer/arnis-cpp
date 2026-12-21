@@ -20,6 +20,8 @@
 #include "ground_decoration.h"
 #include "unicode_text.h"
 #include "world_editor/floor_state.h"
+#include "projection/projection_spec.h"
+#include "clipping.h"
 
 #include <algorithm>
 #include <array>
@@ -33,13 +35,16 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <fstream>
 #include <cstdlib>
 #include <numeric>
+#include <set>
 #include <string_view>
 #include <thread>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 
 #include <nlohmann/json.hpp>
 #include "../../../../util/hashing.h"
@@ -49,6 +54,21 @@ namespace arnis::landmarks
 namespace
 {
 using Key = std::pair<std::string, std::uint64_t>;
+
+void say_entry_once(std::string key, std::string line)
+{
+	static std::mutex mutex;
+	static std::uint64_t run = 0;
+	static std::unordered_set<std::string> said;
+	std::lock_guard lock(mutex);
+	const auto current = net::run_number();
+	if (run != current) {
+		run = current;
+		said.clear();
+	}
+	if (said.insert(std::move(key)).second)
+		std::cout << line << '\n';
+}
 
 bool contains(const std::vector<Key> &keys, const Key &key)
 {
@@ -83,6 +103,123 @@ std::vector<std::pair<int, int>> points(const ProcessedElement &element)
 				result.push_back({node.x, node.z});
 		}
 	return result;
+}
+
+bool entry_relation_keeps_members_whole(const tags_t &tags)
+{
+	const bool water = tags.contains("water") || tags.get("natural") == "water" ||
+					   tags.get("natural") == "bay" || tags.get("waterway") == "dock";
+	const bool building_multipolygon =
+			(tags.contains("building") || tags.contains("building:part")) &&
+			tags.get("type") == "multipolygon";
+	return water || building_multipolygon;
+}
+
+bool entry_way_touches_rect(
+		const std::vector<ProcessedNode> &nodes, const cartesian::XZBBoxRect &rect)
+{
+	if (nodes.empty())
+		return false;
+	int min_x = nodes.front().x, max_x = min_x;
+	int min_z = nodes.front().z, max_z = min_z;
+	for (const auto &node : nodes) {
+		min_x = std::min(min_x, node.x);
+		max_x = std::max(max_x, node.x);
+		min_z = std::min(min_z, node.z);
+		max_z = std::max(max_z, node.z);
+	}
+	const auto min = rect.min();
+	const auto max = rect.max();
+	return max_x >= min.x && min_x <= max.x && max_z >= min.z && min_z <= max.z;
+}
+
+std::vector<ProcessedElement> entry_job_views(const std::vector<ProcessedElement> &local,
+		const std::vector<ProcessedElement> &whole, const Args &args)
+{
+	if (!args.one_world_run || !args.one_world_run->unit)
+		return local;
+	const auto &job = args.one_world_run->unit->job;
+	const cartesian::XZBBoxRect job_rect({job[0], job[1]}, {job[2], job[3]});
+	const auto clip_rect =
+			projection::ProjectionSpec::from_args(args).clip_bbox(job_rect);
+	const XZBBox clip(
+			clip_rect.min().x, clip_rect.min().z, clip_rect.max().x, clip_rect.max().z);
+	std::set<Key> held;
+	for (const auto &element : whole)
+		held.emplace(element.kind(), element.id());
+	std::vector<ProcessedElement> views;
+	for (const auto &element : whole) {
+		if (element.is_node()) {
+			const auto &node = element.as_node();
+			if (job_rect.contains({node.x, node.z}))
+				views.emplace_back(node);
+			continue;
+		}
+		if (element.is_way()) {
+			const auto &way = element.as_way();
+			auto nodes = clipping::clip_way_to_bbox(way.nodes, clip);
+			if (!nodes.empty() && entry_way_touches_rect(nodes, job_rect)) {
+				auto view = way;
+				view.nodes = std::move(nodes);
+				views.emplace_back(std::move(view));
+			}
+			continue;
+		}
+		auto relation = element.as_relation();
+		if (!entry_relation_keeps_members_whole(relation.tags)) {
+			std::vector<ProcessedMember> members;
+			members.reserve(relation.members.size());
+			for (const auto &member : relation.members) {
+				if (!member.way)
+					continue;
+				auto nodes = clipping::clip_way_to_bbox(member.way->nodes, clip);
+				if (nodes.empty())
+					continue;
+				auto way = std::make_shared<ProcessedWay>(*member.way);
+				way->nodes = std::move(nodes);
+				members.emplace_back(std::move(way), member.role);
+			}
+			relation.members = std::move(members);
+		}
+		if (!relation.members.empty())
+			views.emplace_back(std::move(relation));
+	}
+	for (const auto &element : local)
+		if (!held.contains({std::string(element.kind()), element.id()}))
+			views.push_back(element);
+	return views;
+}
+
+std::pair<geographic::LLBBox, std::optional<std::filesystem::path>> entry_area_for(
+		const WorldEditor &editor, const Args &args)
+{
+	const auto geo = editor.geographic_bounds();
+	geographic::LLBBox area(geo[0], geo[2], geo[1], geo[3]);
+	std::optional<std::filesystem::path> pinned;
+	if (args.one_world_run && args.one_world_run->unit &&
+			!args.one_world_run->unit->job_dir.empty()) {
+		const auto &job = args.one_world_run->unit->job;
+		try {
+			const cartesian::XZBBoxRect rect({job[0], job[1]}, {job[2], job[3]});
+			const projection::WebMercatorProjection projected(
+					args.one_world_run->origin_lat, args.one_world_run->origin_lon,
+					args.scale);
+			area = projection::llbbox_for_rect(projected, rect);
+			pinned = args.one_world_run->unit->job_dir / "building_entries";
+		} catch (const std::exception &) {
+			// Use the current piece's bounds if a malformed job cannot be projected.
+		}
+	}
+	return {std::move(area), std::move(pinned)};
+}
+
+std::array<int, 4> entry_piece_bounds(const WorldEditor &editor, const Args &args)
+{
+	if (args.one_world_run && args.one_world_run->unit)
+		return args.one_world_run->unit->rect;
+	const auto [min_x, min_z] = editor.get_min_coords();
+	const auto [max_x, max_z] = editor.get_max_coords();
+	return {min_x, min_z, max_x, max_z};
 }
 
 bool replaceable(const ProcessedElement &element)
@@ -297,12 +434,169 @@ std::shared_ptr<const structures::SchemDocument> load_entry_drawing_document(
 	std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(input)), {});
 	structures::SchemDecodeOptions options;
 	options.include_entities = false;
-	options.max_dimension = 384;
-	options.max_side = 256;
+	options.max_dimension = 512;
+	options.max_side = 512;
 	options.max_height = 384;
 	options.max_uncompressed_bytes = 32 * 1024 * 1024;
 	return std::make_shared<const structures::SchemDocument>(
 			structures::decode_sponge_schem(bytes, options));
+}
+
+bool entry_drawing_block_supported(const std::string &name, std::string &error)
+{
+	const auto colon = name.find(':');
+	if (colon != std::string::npos && name.substr(0, colon) != "minecraft") {
+		error = "entry drawing names a non-Minecraft block: " + name;
+		return false;
+	}
+	const auto base_start = colon == std::string::npos ? 0 : colon + 1;
+	const auto state = name.find('[', base_start);
+	const auto base = name.substr(base_start, state - base_start);
+	const auto word = [](std::string_view value, std::size_t limit) {
+		return !value.empty() && value.size() <= limit &&
+			   std::all_of(value.begin(), value.end(), [](unsigned char ch) {
+				   return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+						  ch == '_';
+			   });
+	};
+	if (!word(base, 64)) {
+		error = "entry drawing names a block in no form this build reads: " + name;
+		return false;
+	}
+	std::unordered_map<std::string_view, std::string_view> states;
+	std::size_t state_count = 0;
+	if (state != std::string::npos) {
+		if (name.back() != ']' || name.find('[', state + 1) != std::string::npos) {
+			error = "entry drawing has malformed block states: " + name;
+			return false;
+		}
+		std::string_view rest(name.data() + state + 1, name.size() - state - 2);
+		while (!rest.empty()) {
+			const auto comma = rest.find(',');
+			const auto pair = rest.substr(0, comma);
+			if (pair.empty()) {
+				if (comma == std::string_view::npos)
+					break;
+				rest.remove_prefix(comma + 1);
+				continue;
+			}
+			const auto equals = pair.find('=');
+			if (equals == std::string_view::npos ||
+					pair.find('=', equals + 1) != std::string_view::npos ||
+					state_count >= 16 || !word(pair.substr(0, equals), 32) ||
+					!word(pair.substr(equals + 1), 32)) {
+				error = "entry drawing has malformed block states: " + name;
+				return false;
+			}
+			++state_count;
+			const auto key = pair.substr(0, equals);
+			const auto value = pair.substr(equals + 1);
+			const auto one_of = [](std::string_view item, auto values) {
+				return std::find(values.begin(), values.end(), item) != values.end();
+			};
+			if ((key == "facing" && value != "up" && value != "down" &&
+						!one_of(value, std::array<std::string_view, 4>{"north", "east",
+											   "south", "west"})) ||
+					(key == "axis" && !one_of(value, std::array<std::string_view, 3>{
+															 "x", "y", "z"}))) {
+				error = "entry drawing has an unsupported directional state: " + name;
+				return false;
+			}
+			if (key == "rotation") {
+				unsigned rotation = 0;
+				const auto [end, ec] = std::from_chars(
+						value.data(), value.data() + value.size(), rotation);
+				if (ec != std::errc{} || end != value.data() + value.size() ||
+						rotation >= 16) {
+					error = "entry drawing has an unsupported rotation state: " + name;
+					return false;
+				}
+			}
+			if (key == "shape" && value.starts_with("ascending_") &&
+					!one_of(value.substr(10), std::array<std::string_view, 4>{"north",
+													  "east", "south", "west"})) {
+				error = "entry drawing has an unsupported rail shape: " + name;
+				return false;
+			}
+			states.emplace(pair.substr(0, equals), pair.substr(equals + 1));
+			if (comma == std::string_view::npos)
+				break;
+			rest.remove_prefix(comma + 1);
+		}
+	}
+	const auto has_state = [&](std::string_view key) {
+		return states.find(key) != states.end();
+	};
+	static constexpr std::array<std::string_view, 21> acting{"lava", "barrier", "bedrock",
+			"tnt", "command_block", "structure_", "jigsaw", "spawner", "portal",
+			"gateway", "piston", "infested_", "frogspawn", "turtle_egg", "sniffer_egg",
+			"dried_ghast", "_cauldron", "dragon_egg", "respawn_anchor", "sculk", "vault"};
+	static constexpr std::array<std::string_view, 8> acting_named{"fire", "soul_fire",
+			"frosted_ice", "redstone_block", "redstone_torch", "redstone_wall_torch",
+			"observer", "sponge"};
+	static constexpr std::array<std::string_view, 13> aged{"wheat", "carrots", "potatoes",
+			"beetroots", "nether_wart", "cocoa", "sweet_berry_bush", "melon_stem",
+			"pumpkin_stem", "torchflower_crop", "pitcher_crop", "chorus_flower",
+			"bamboo"};
+	const auto has_family = [&](const auto &families) {
+		return std::any_of(families.begin(), families.end(),
+				[&](auto family) { return base.find(family) != std::string::npos; });
+	};
+	const auto water_level = states.find("level");
+	if (has_family(acting) || has_family(aged) ||
+			std::find(acting_named.begin(), acting_named.end(), base) !=
+					acting_named.end() ||
+			has_state("orientation") ||
+			(base == "water" && water_level != states.end() &&
+					water_level->second != "0")) {
+		error = "entry drawing names an active or unsupported block: " + name;
+		return false;
+	}
+	if (base == "light" && water_level != states.end()) {
+		unsigned level = 0;
+		const auto [end, ec] = std::from_chars(water_level->second.data(),
+				water_level->second.data() + water_level->second.size(), level);
+		if (ec != std::errc{} ||
+				end != water_level->second.data() + water_level->second.size() ||
+				level > 15) {
+			error = "entry drawing names a block in no form this build reads: " + name;
+			return false;
+		}
+	}
+	if (base == "air" || base == "cave_air" || base == "void_air")
+		return true;
+	if (structures::resolve_schem_block(name) == block_definitions::AIR) {
+		error = "entry lists a block absent from the native block map: " + name;
+		return false;
+	}
+	return true;
+}
+
+bool entry_drawing_listing_supported(
+		const building_values::EntryDrawing &drawing, std::string &error)
+{
+	for (const auto &name : drawing.blocks) {
+		if (entry_drawing_block_supported(name, error))
+			continue;
+		return false;
+	}
+	return true;
+}
+
+bool entry_drawing_blocks_supported(const structures::SchemDocument &document,
+		const building_values::EntryDrawing &drawing, std::string &error)
+{
+	if (!entry_drawing_listing_supported(drawing, error))
+		return false;
+	std::unordered_set<std::string> checked;
+	for (const auto &voxel : document.voxels) {
+		if (voxel.resolved_block != block_definitions::AIR ||
+				!checked.insert(voxel.block).second ||
+				entry_drawing_block_supported(voxel.block, error))
+			continue;
+		return false;
+	}
+	return true;
 }
 
 std::optional<std::filesystem::path> entry_decisions_dir()
@@ -317,10 +611,13 @@ std::optional<std::filesystem::path> entry_decisions_dir()
 	return std::nullopt;
 }
 
-std::optional<std::filesystem::path> entry_decision_path(std::string_view id)
+std::optional<std::filesystem::path> entry_decision_path(
+		std::string_view id, const std::filesystem::path *override_dir = nullptr)
 {
-	const auto directory = entry_decisions_dir();
-	if (!directory)
+	const auto directory = override_dir ? override_dir : nullptr;
+	const auto fallback =
+			directory ? std::optional<std::filesystem::path>{} : entry_decisions_dir();
+	if (!directory && !fallback)
 		return std::nullopt;
 	const auto digest = hashing::sha256(id);
 	static constexpr char hex[] = "0123456789abcdef";
@@ -333,12 +630,13 @@ std::optional<std::filesystem::path> entry_decision_path(std::string_view id)
 	}
 	if (name.size() != 24)
 		return std::nullopt;
-	return *directory / (name + ".json");
+	return (directory ? *directory : *fallback) / (name + ".json");
 }
 
-std::optional<bool> read_entry_decision(std::string_view id)
+std::optional<bool> read_entry_decision(
+		std::string_view id, const std::filesystem::path *decision_dir = nullptr)
 {
-	const auto path = entry_decision_path(id);
+	const auto path = entry_decision_path(id, decision_dir);
 	if (!path)
 		return std::nullopt;
 	for (int attempt = 0; attempt < 20; ++attempt) {
@@ -361,18 +659,53 @@ std::optional<bool> read_entry_decision(std::string_view id)
 	return std::nullopt;
 }
 
-bool settle_entry_decision(std::string_view id, bool placed, std::string_view why)
+std::optional<int> read_entry_base(
+		std::string_view id, const std::filesystem::path *decision_dir = nullptr)
 {
-	if (const auto decision = read_entry_decision(id))
+	const auto path = entry_decision_path(id, decision_dir);
+	if (!path)
+		return std::nullopt;
+	for (int attempt = 0; attempt < 20; ++attempt) {
+		std::ifstream input(*path, std::ios::binary);
+		if (input) {
+			try {
+				nlohmann::json value;
+				input >> value;
+				if (value.is_object() && value.value("id", std::string{}) == id) {
+					// Rust's shared Decisions format calls this field `base`; accept
+					// the older C++ spelling too so an in-flight job can be resumed.
+					for (const auto key : {"base", "base_y"})
+						if (value.contains(key) && value[key].is_number_integer())
+							return value[key].get<int>();
+					return std::nullopt;
+				}
+				if (value.is_object() && value.value("id", std::string{}) == id)
+					return std::nullopt;
+			} catch (...) {
+			}
+		}
+		if (attempt != 19)
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	return std::nullopt;
+}
+
+bool settle_entry_decision(std::string_view id, bool placed, std::string_view why,
+		std::optional<int> base_y = std::nullopt,
+		const std::filesystem::path *decision_dir = nullptr)
+{
+	if (const auto decision = read_entry_decision(id, decision_dir))
 		return *decision;
-	const auto path = entry_decision_path(id);
+	const auto path = entry_decision_path(id, decision_dir);
 	if (!path)
 		return placed;
 	std::error_code ec;
 	std::filesystem::create_directories(path->parent_path(), ec);
 	if (ec)
 		return placed;
-	const nlohmann::json decision{{"id", id}, {"placed", placed}, {"why", why}};
+	nlohmann::json decision{{"id", id}, {"placed", placed}, {"why", why}};
+	if (base_y)
+		decision["base"] = *base_y;
 	const auto temp =
 			path->string() + "." +
 			std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id())) +
@@ -390,8 +723,41 @@ bool settle_entry_decision(std::string_view id, bool placed, std::string_view wh
 	std::filesystem::remove(temp, remove_error);
 	if (!ec)
 		return placed;
-	if (const auto existing = read_entry_decision(id))
+	if (const auto existing = read_entry_decision(id, decision_dir))
 		return *existing;
+	// Hard links are unavailable on some filesystems. Claim the decision
+	// atomically with a directory and publish the completed JSON with rename;
+	// this preserves first-writer-wins across streamed pieces without exposing
+	// an incomplete decision file to readers.
+	const auto claim = path->string() + ".claim";
+	std::error_code claim_error;
+	if (std::filesystem::create_directory(claim, claim_error)) {
+		const auto fallback_temp = path->string() + ".claim.tmp";
+		bool written = false;
+		{
+			std::ofstream output(fallback_temp, std::ios::binary | std::ios::trunc);
+			if (output) {
+				output << decision.dump();
+				written = bool(output);
+			}
+		}
+		if (written) {
+			std::error_code publish_error;
+			std::filesystem::rename(fallback_temp, *path, publish_error);
+			if (!publish_error) {
+				std::filesystem::remove(claim, claim_error);
+				return placed;
+			}
+		}
+		std::filesystem::remove(fallback_temp, remove_error);
+		std::filesystem::remove(claim, claim_error);
+	} else if (std::filesystem::exists(claim)) {
+		for (int attempt = 0; attempt < 20; ++attempt) {
+			if (const auto existing = read_entry_decision(id, decision_dir))
+				return *existing;
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		}
+	}
 	return placed;
 }
 
@@ -1069,6 +1435,62 @@ LandmarkModel make_model(const WorldEditor &editor,
 }
 } // namespace
 
+std::vector<std::pair<int, int>> drawn_columns(
+		const PrescanResult &plan, double scale, double rotation_degrees)
+{
+	std::set<std::pair<int, int>> cells;
+	if (scale <= 0.0 || !std::isfinite(scale) || !std::isfinite(rotation_degrees))
+		return {};
+	for (const auto &placement : plan.placements) {
+		if (!placement.landmark)
+			continue;
+		const auto &landmark = *placement.landmark;
+		const double model_rotation = landmark.drawing_rotation
+											  ? *landmark.drawing_rotation
+									  : landmark.turn ? 0.0
+													  : rotation_degrees;
+		std::shared_ptr<const structures::PalettizedSchematic> schematic;
+		try {
+			if (landmark.prepared_schematic)
+				schematic = landmark.prepared_schematic;
+			else if (landmark.built_model)
+				schematic = landmark.built_model();
+			else
+				schematic = structures::load_palettized_cached(asset_path(landmark));
+		} catch (...) {
+			continue;
+		}
+		if (!schematic)
+			continue;
+		const auto add = [&](const structures::PalettizedSchematic &model) {
+			for (const auto &voxel : model.voxels) {
+				const auto [dx, dz] = rotate(
+						(static_cast<double>(voxel.x) + 0.5 - landmark.anchor_x) * scale,
+						(static_cast<double>(voxel.z) + 0.5 - landmark.anchor_z) * scale,
+						model_rotation);
+				cells.emplace(static_cast<int>(std::floor(placement.world_x + dx)),
+						static_cast<int>(std::floor(placement.world_z + dz)));
+			}
+		};
+		add(*schematic);
+		if (landmark.shared_schematic_path) {
+			try {
+				if (const auto shared = structures::load_palettized_cached(
+							assets::path(landmark.shared_schematic_path)))
+					add(*shared);
+			} catch (...) {
+				// The model placement reports a shared-schematic error separately.
+			}
+		}
+	}
+	const auto occupied = cells;
+	for (const auto &[x, z] : occupied)
+		for (int dz = -1; dz <= 1; ++dz)
+			for (int dx = -1; dx <= 1; ++dx)
+				cells.emplace(x + dx, z + dz);
+	return {cells.begin(), cells.end()};
+}
+
 bool sturdy(const WorldEditor &editor, Block block)
 {
 	return sturdy_impl(editor, block);
@@ -1626,22 +2048,113 @@ std::vector<std::vector<std::pair<int, int>>> placement_regions(
 
 void add_entry_drawings(PrescanResult &plan,
 		const std::vector<ProcessedElement> &elements, WorldEditor &editor,
-		const Args &args, const std::filesystem::path &entries_seed)
+		const Args &args, const std::filesystem::path &entries_seed,
+		const std::vector<ProcessedElement> *whole_extract_elements)
 {
 	if (!placed(args) || args.scale != 1.0 || !std::isfinite(args.rotation))
 		return;
+	const bool has_whole_job =
+			whole_extract_elements && args.one_world_run && args.one_world_run->unit;
+	std::vector<ProcessedElement> job_views;
+	if (has_whole_job)
+		job_views = entry_job_views(elements, *whole_extract_elements, args);
+	const auto &drawing_elements =
+			has_whole_job ? job_views
+						  : (whole_extract_elements ? *whole_extract_elements : elements);
+	auto [area, pin] = entry_area_for(editor, args);
+	const bool pin_unknown_squares = args.one_world_run && args.one_world_run->unit;
 	const auto drawings =
-			building_values::entry_drawings_in(elements, entries_seed, args.rotation);
+			building_values::entry_drawings_in(drawing_elements, entries_seed,
+					args.rotation, &area, pin ? &*pin : nullptr, pin_unknown_squares);
+	std::filesystem::path shared_decision_dir;
+	const std::filesystem::path *decision_dir = nullptr;
+	if (args.one_world_run && args.one_world_run->unit &&
+			!args.one_world_run->unit->job_dir.empty()) {
+		shared_decision_dir =
+				args.one_world_run->unit->job_dir / "building_entries" / "decisions";
+		decision_dir = &shared_decision_dir;
+	}
 	std::size_t kept_bytes = 0;
 	constexpr std::size_t max_kept_bytes = 64 * 1024 * 1024;
 	for (const auto &drawing : drawings) {
 		const std::string decision_id = "entry/" + drawing.id;
-		const auto existing_decision = read_entry_decision(decision_id);
+		const auto existing_decision = read_entry_decision(decision_id, decision_dir);
 		if (existing_decision == false)
 			continue;
+		// In a streamed One World job, only a piece whose write area can reach
+		// the replacement may publish the shared placement decision. Nearby
+		// pieces still need to validate/place the same drawing, but must not
+		// claim the entry based on terrain they cannot write.
+		bool decides_entry = decision_dir == nullptr;
+		// A whole-extract entry list is shared by all streamed chunks, but only
+		// chunks near one of its replacement outlines need to fetch or retain it.
+		if (has_whole_job) {
+			int x0 = std::numeric_limits<int>::max();
+			int z0 = x0;
+			int x1 = std::numeric_limits<int>::min();
+			int z1 = x1;
+			for (const auto &[kind, id] : drawing.replaces) {
+				for (const auto &element : drawing_elements) {
+					if (element.kind() != kind || element.id() != id)
+						continue;
+					for (const auto &[x, z] : points(element)) {
+						x0 = std::min(x0, x);
+						z0 = std::min(z0, z);
+						x1 = std::max(x1, x);
+						z1 = std::max(z1, z);
+					}
+					break;
+				}
+			}
+			if (x0 > x1 || z0 > z1)
+				continue;
+			const auto own = entry_piece_bounds(editor, args);
+			const auto [own_x0, own_z0, own_x1, own_z1] = own;
+			constexpr int entry_reach = 64;
+			if (std::int64_t(x1) + entry_reach < own_x0 ||
+					std::int64_t(x0) - entry_reach > own_x1 ||
+					std::int64_t(z1) + entry_reach < own_z0 ||
+					std::int64_t(z0) - entry_reach > own_z1)
+				continue;
+			if (decision_dir) {
+				constexpr int entry_blocks = one_world::PIECE_HALO_BLOCKS;
+				decides_entry = std::int64_t(x1) + entry_blocks >= own_x0 &&
+								std::int64_t(x0) - entry_blocks <= own_x1 &&
+								std::int64_t(z1) + entry_blocks >= own_z0 &&
+								std::int64_t(z0) - entry_blocks <= own_z1;
+			}
+		}
+		if (decision_dir && !has_whole_job) {
+			int x0 = std::numeric_limits<int>::max();
+			int z0 = x0;
+			int x1 = std::numeric_limits<int>::min();
+			int z1 = x1;
+			for (const auto &[kind, id] : drawing.replaces) {
+				for (const auto &element : drawing_elements) {
+					if (element.kind() != kind || element.id() != id)
+						continue;
+					for (const auto &[x, z] : points(element)) {
+						x0 = std::min(x0, x);
+						z0 = std::min(z0, z);
+						x1 = std::max(x1, x);
+						z1 = std::max(z1, z);
+					}
+					break;
+				}
+			}
+			const auto own = entry_piece_bounds(editor, args);
+			const auto [own_x0, own_z0, own_x1, own_z1] = own;
+			constexpr int entry_blocks = one_world::PIECE_HALO_BLOCKS;
+			decides_entry = x0 <= x1 && z0 <= z1 &&
+							std::int64_t(x1) + entry_blocks >= own_x0 &&
+							std::int64_t(x0) - entry_blocks <= own_x1 &&
+							std::int64_t(z1) + entry_blocks >= own_z0 &&
+							std::int64_t(z0) - entry_blocks <= own_z1;
+		}
 		const auto reject = [&](std::string_view why) {
-			if (existing_decision != true)
-				(void)settle_entry_decision(decision_id, false, why);
+			if (decides_entry && existing_decision != true)
+				(void)settle_entry_decision(
+						decision_id, false, why, std::nullopt, decision_dir);
 		};
 		const bool already_replaced = std::any_of(
 				drawing.replaces.begin(), drawing.replaces.end(), [&](const auto &key) {
@@ -1651,6 +2164,13 @@ void add_entry_drawings(PrescanResult &plan,
 		if (already_replaced)
 			continue;
 		std::string error;
+		// The manifest's block list is authoritative enough to reject an
+		// unsupported drawing before downloading its schematic, matching Rust's
+		// pre-fetch validation. The decoded voxel palette is still checked below.
+		if (!entry_drawing_listing_supported(drawing, error)) {
+			reject(error);
+			continue;
+		}
 		const auto file = building_values::fetch_entry_drawing(drawing, &error);
 		if (!file) {
 			reject("drawing file is unavailable");
@@ -1674,6 +2194,11 @@ void add_entry_drawings(PrescanResult &plan,
 				schematic->height != drawing.size[1] ||
 				schematic->length != drawing.size[2]) {
 			reject("drawing size does not match its listing");
+			continue;
+		}
+		std::string block_error;
+		if (!entry_drawing_blocks_supported(*schematic, drawing, block_error)) {
+			reject(block_error);
 			continue;
 		}
 		auto safe_document = *schematic;
@@ -1712,7 +2237,7 @@ void add_entry_drawings(PrescanResult &plan,
 		std::vector<Key> replacements;
 		for (const auto &[kind, id] : drawing.replaces) {
 			replacements.emplace_back(kind, id);
-			for (const auto &element : elements) {
+			for (const auto &element : drawing_elements) {
 				if (element.id() == id && element.kind() == kind) {
 					auto geometry = points(element);
 					outline.insert(outline.end(), geometry.begin(), geometry.end());
@@ -1830,14 +2355,36 @@ void add_entry_drawings(PrescanResult &plan,
 			if (!inserted)
 				it->second = std::min(it->second, voxel.y);
 		}
-		std::vector<int> grounds;
-		const auto step = std::max<std::size_t>(1, (lowest.size() + 511) / 512);
-		std::size_t ordinal = 0;
+		std::vector<std::pair<int, int>> footing;
 		for (const auto &[cell, low] : lowest) {
-			if (low > drawing.origin[1] || ordinal++ % step != 0)
+			if (low > drawing.origin[1])
 				continue;
-			const auto [x, z] = world_point(cell.first, cell.second);
-			grounds.push_back(editor.get_ground_level(x, z));
+			footing.push_back(cell);
+		}
+		// Match the bounded, spatially scattered Rust sample. Sampling every
+		// occupied column makes large 512x512 drawings allocate and probe far
+		// more terrain than the placement decision needs.
+		constexpr std::size_t footing_samples = 512;
+		if (footing.size() > footing_samples) {
+			const auto sample_key = [](const std::pair<int, int> &cell) {
+				const auto x = static_cast<std::uint32_t>(
+						static_cast<std::int32_t>(static_cast<std::int16_t>(cell.first)));
+				const auto z = static_cast<std::uint32_t>(static_cast<std::int32_t>(
+						static_cast<std::int16_t>(cell.second)));
+				const auto mixed = x * 0x9E3779B1u ^ z * 0x85EBCA6Bu;
+				return std::tuple{mixed * 0xC2B2AE35u, cell.first, cell.second};
+			};
+			std::sort(footing.begin(), footing.end(), [&](const auto &a, const auto &b) {
+				return sample_key(a) < sample_key(b);
+			});
+			footing.resize(footing_samples);
+			std::sort(footing.begin(), footing.end());
+		}
+		std::vector<int> grounds;
+		grounds.reserve(footing.size());
+		for (const auto &[x, z] : footing) {
+			const auto [wx, wz] = world_point(x, z);
+			grounds.push_back(editor.get_ground_level(wx, wz));
 		}
 		// A schematic must sit on its replacement, not merely overlap its
 		// bounding box: most occupied columns must be close to the building and
@@ -1867,13 +2414,20 @@ void add_entry_drawings(PrescanResult &plan,
 		}
 		std::sort(grounds.begin(), grounds.end());
 		const auto tenth = grounds.size() / 10;
-		if (grounds[grounds.size() - 1 - tenth] - grounds[tenth] > 2 &&
+		if (grounds[grounds.size() - 1 - tenth] - grounds[tenth] >
+						(drawing.levelled ? 16 : 2) &&
 				existing_decision != true) {
 			reject("ground under the drawing is too uneven");
 			continue;
 		}
+		const auto base_rank =
+				drawing.levelled ? grounds.size() - 1 - tenth : grounds.size() / 2;
+		const int sampled_base =
+				std::max(grounds[base_rank] + 1, world_editor::min_y() + 2);
+		const int drawing_base =
+				read_entry_base(decision_id, decision_dir).value_or(sampled_base);
 		std::vector<Key> drawing_suppression = replacements;
-		for (const auto &element : elements) {
+		for (const auto &element : drawing_elements) {
 			// Rust only suppresses building parts that the non-empty drawing
 			// actually covers. Other replaceable features (for example pitches
 			// or nearby buildings) must remain in the world unless explicitly
@@ -1898,7 +2452,8 @@ void add_entry_drawings(PrescanResult &plan,
 				drawing_suppression.emplace_back(
 						std::string(element.kind()), element.id());
 		}
-		if (!settle_entry_decision(decision_id, true, "placed"))
+		if (decides_entry && !settle_entry_decision(decision_id, true, "placed",
+									 drawing_base, decision_dir))
 			continue;
 
 		auto dynamic = std::make_shared<Landmark>();
@@ -1916,6 +2471,8 @@ void add_entry_drawings(PrescanResult &plan,
 		dynamic->anchor_x = drawing.origin[0];
 		dynamic->anchor_z = drawing.origin[2];
 		dynamic->ground_y = drawing.origin[1];
+		dynamic->fixed_base_y =
+				read_entry_base(decision_id, decision_dir).value_or(drawing_base);
 		dynamic->suppress_half_x = drawing.size[0] / 2.0;
 		dynamic->suppress_half_z = drawing.size[2] / 2.0;
 		dynamic->reach_m = std::max(drawing.size[0], drawing.size[2]);
@@ -1928,6 +2485,10 @@ void add_entry_drawings(PrescanResult &plan,
 		placement.world_z = anchor_z;
 		placement.dynamic_owner = std::move(dynamic);
 		plan.placements.push_back(std::move(placement));
+		std::string line = "  Built " + drawing.name + " from its building entry";
+		if (!drawing.credits.empty())
+			line += ": " + drawing.credits;
+		say_entry_once("entry/" + drawing.id, std::move(line));
 		for (const auto &key : drawing_suppression)
 			plan.suppressed.push_back(key);
 		const auto regions = models_3d::region_keys_around(
@@ -1946,16 +2507,100 @@ void add_entry_drawings(PrescanResult &plan,
 
 void add_entry_relief_assets(PrescanResult &plan,
 		const std::vector<ProcessedElement> &elements, WorldEditor &editor,
-		const Args &args, const std::filesystem::path &entries_seed)
+		const Args &args, const std::filesystem::path &entries_seed,
+		const std::vector<ProcessedElement> *whole_extract_elements)
 {
 	if (!placed(args) || args.scale != 1.0 || !editor.mg)
 		return;
-	const auto entries = building_values::entry_reliefs_in(elements, entries_seed);
+	const bool has_whole_job =
+			whole_extract_elements && args.one_world_run && args.one_world_run->unit;
+	std::vector<ProcessedElement> job_views;
+	if (has_whole_job)
+		job_views = entry_job_views(elements, *whole_extract_elements, args);
+	const auto &drawing_elements =
+			has_whole_job ? job_views
+						  : (whole_extract_elements ? *whole_extract_elements : elements);
+	auto [area, pin] = entry_area_for(editor, args);
+	const bool pin_unknown_squares = args.one_world_run && args.one_world_run->unit;
+	const auto entries = building_values::entry_reliefs_in(drawing_elements, entries_seed,
+			&area, pin ? &*pin : nullptr, pin_unknown_squares);
+	std::filesystem::path shared_decision_dir;
+	const std::filesystem::path *decision_dir = nullptr;
+	if (args.one_world_run && args.one_world_run->unit &&
+			!args.one_world_run->unit->job_dir.empty()) {
+		shared_decision_dir =
+				args.one_world_run->unit->job_dir / "building_entries" / "decisions";
+		decision_dir = &shared_decision_dir;
+	}
 	for (const auto &entry : entries) {
+		bool decides_entry = decision_dir == nullptr;
+		if (has_whole_job) {
+			int x0 = std::numeric_limits<int>::max();
+			int z0 = x0;
+			int x1 = std::numeric_limits<int>::min();
+			int z1 = x1;
+			for (const auto &[kind, id] : entry.replaces) {
+				for (const auto &element : drawing_elements) {
+					if (element.kind() != kind || element.id() != id)
+						continue;
+					for (const auto &[x, z] : points(element)) {
+						x0 = std::min(x0, x);
+						z0 = std::min(z0, z);
+						x1 = std::max(x1, x);
+						z1 = std::max(z1, z);
+					}
+					break;
+				}
+			}
+			if (x0 > x1 || z0 > z1)
+				continue;
+			const auto own = entry_piece_bounds(editor, args);
+			const auto [own_x0, own_z0, own_x1, own_z1] = own;
+			constexpr int entry_reach = 64;
+			if (std::int64_t(x1) + entry_reach < own_x0 ||
+					std::int64_t(x0) - entry_reach > own_x1 ||
+					std::int64_t(z1) + entry_reach < own_z0 ||
+					std::int64_t(z0) - entry_reach > own_z1)
+				continue;
+			if (decision_dir) {
+				constexpr int entry_blocks = one_world::PIECE_HALO_BLOCKS;
+				decides_entry = std::int64_t(x1) + entry_blocks >= own_x0 &&
+								std::int64_t(x0) - entry_blocks <= own_x1 &&
+								std::int64_t(z1) + entry_blocks >= own_z0 &&
+								std::int64_t(z0) - entry_blocks <= own_z1;
+			}
+		}
+		if (decision_dir && !has_whole_job) {
+			int x0 = std::numeric_limits<int>::max();
+			int z0 = x0;
+			int x1 = std::numeric_limits<int>::min();
+			int z1 = x1;
+			for (const auto &[kind, id] : entry.replaces) {
+				for (const auto &element : drawing_elements) {
+					if (element.kind() != kind || element.id() != id)
+						continue;
+					for (const auto &[x, z] : points(element)) {
+						x0 = std::min(x0, x);
+						z0 = std::min(z0, z);
+						x1 = std::max(x1, x);
+						z1 = std::max(z1, z);
+					}
+					break;
+				}
+			}
+			const auto own = entry_piece_bounds(editor, args);
+			const auto [own_x0, own_z0, own_x1, own_z1] = own;
+			constexpr int entry_blocks = one_world::PIECE_HALO_BLOCKS;
+			decides_entry = x0 <= x1 && z0 <= z1 &&
+							std::int64_t(x1) + entry_blocks >= own_x0 &&
+							std::int64_t(x0) - entry_blocks <= own_x1 &&
+							std::int64_t(z1) + entry_blocks >= own_z0 &&
+							std::int64_t(z0) - entry_blocks <= own_z1;
+		}
 		// A drawing already accepted for this entry takes precedence. Refused
 		// drawings leave the relief as the Rust pipeline's next candidate.
-		if (read_entry_decision("entry/" + entry.id) == true ||
-				read_entry_decision("relief/" + entry.id) == false)
+		if (read_entry_decision("entry/" + entry.id, decision_dir) == true ||
+				read_entry_decision("relief/" + entry.id, decision_dir) == false)
 			continue;
 		const bool overlap = std::any_of(
 				entry.replaces.begin(), entry.replaces.end(), [&](const auto &key) {
@@ -2028,7 +2673,7 @@ void add_entry_relief_assets(PrescanResult &plan,
 		bool has_front_outline = false;
 		std::vector<std::pair<int, int>> matched_ring;
 		for (const auto &[kind, id] : entry.replaces) {
-			for (const auto &element : elements) {
+			for (const auto &element : drawing_elements) {
 				if (element.kind() != kind || element.id() != id)
 					continue;
 				const auto holds = [&](const std::vector<ProcessedNode> &nodes) {
@@ -2081,7 +2726,9 @@ void add_entry_relief_assets(PrescanResult &plan,
 				adjusted_data, front_world, front_nodes, matched_ring, &plan_error);
 		const std::string decision_id = "relief/" + entry.id;
 		if (!relief_plan) {
-			(void)settle_entry_decision(decision_id, false, plan_error);
+			if (decides_entry)
+				(void)settle_entry_decision(
+						decision_id, false, plan_error, std::nullopt, decision_dir);
 			continue;
 		}
 		std::vector<int> shown_ground;
@@ -2095,12 +2742,15 @@ void add_entry_relief_assets(PrescanResult &plan,
 			std::sort(shown_ground.begin(), shown_ground.end());
 			const auto tenth = shown_ground.size() / 10;
 			if (shown_ground[shown_ground.size() - 1 - tenth] - shown_ground[tenth] > 2) {
-				(void)settle_entry_decision(
-						decision_id, false, "the ground under its front is too uneven");
+				if (decides_entry)
+					(void)settle_entry_decision(decision_id, false,
+							"the ground under its front is too uneven", std::nullopt,
+							decision_dir);
 				continue;
 			}
 		}
-		if (!settle_entry_decision(decision_id, true, "placed"))
+		if (decides_entry && !settle_entry_decision(decision_id, true, "placed",
+									 std::nullopt, decision_dir))
 			continue;
 		building_values::EntryReliefAsset asset;
 		asset.entry = entry;
@@ -2113,6 +2763,11 @@ void add_entry_relief_assets(PrescanResult &plan,
 		asset.front_world = std::move(front_world);
 		asset.front_nodes = std::move(front_nodes);
 		plan.entry_reliefs.push_back(std::move(asset));
+		std::string line = "  Built " + entry.name +
+						   " from the values and the front relief of its building entry";
+		if (!entry.credits.empty())
+			line += ": " + entry.credits;
+		say_entry_once("relief/" + entry.id, std::move(line));
 	}
 }
 
@@ -2202,7 +2857,8 @@ bool place(WorldEditor &editor, const Placement &placement, double scale,
 				  << " model failed to load: no mapped blocks\n";
 		return false;
 	}
-	const int base = median_base_y(editor, placement, scale, model_rotation_degrees);
+	const int base = placement.landmark->fixed_base_y.value_or(
+			median_base_y(editor, placement, scale, model_rotation_degrees));
 	const auto [min_x, min_z] = editor.get_min_coords();
 	const auto [max_x, max_z] = editor.get_max_coords();
 	int world_min_x = std::numeric_limits<int>::max();
@@ -2236,13 +2892,16 @@ bool place(WorldEditor &editor, const Placement &placement, double scale,
 	constexpr int max_foundation_depth = 64;
 	const unsigned property_rotation = static_cast<unsigned>(
 			(std::llround(model_rotation_degrees / 90.0) % 4 + 4) % 4);
+	const auto rotate_properties = placement.landmark->drawing_rotation
+										   ? structures::rotate_drawing_schem_properties
+										   : structures::rotate_schem_properties;
 	std::vector<BlockWithProperties> rotated_palette;
 	rotated_palette.reserve(model.schematic->palette.size());
 	for (const auto &block : model.schematic->palette) {
 		auto properties = block.properties;
 		if (property_rotation && properties)
 			properties = BlockWithProperties::intern_properties(
-					structures::rotate_schem_properties(*properties, property_rotation));
+					rotate_properties(*properties, property_rotation));
 		rotated_palette.emplace_back(block.block, std::move(properties));
 	}
 	const std::optional<std::vector<Block>> empty_replacements{std::vector<Block>{}};

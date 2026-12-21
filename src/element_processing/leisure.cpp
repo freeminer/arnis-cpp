@@ -162,27 +162,34 @@ static void generate_leisure_area(WorldEditor &editor, const ProcessedWay &eleme
 					const bool has_cover =
 							editor.ground && editor.ground->has_land_cover();
 					const auto cover = has_cover ? editor.cover_class(x, z) : 0;
-					if (editor.in_bounds(x, z) &&
-							(!has_cover || cover == land_cover::LC_GRASSLAND ||
-									cover == land_cover::LC_BUILT_UP ||
-									cover == land_cover::LC_CROPLAND))
+					const bool lawn =
+							editor.in_bounds(x, z) &&
+							land_cover::mown_cover(
+									has_cover ? std::optional<std::uint8_t>(cover)
+											  : std::nullopt);
+					if (lawn)
 						editor.mark_ground(GroundMark::Lawn, x, z);
 
 					int random_choice = static_cast<int>(rng.uniform(1000));
 
-					if (random_choice < 30) {
+					if (random_choice < 30 && !lawn) {
 						if (random_choice < 22) {
 							ground_decoration::place_scattered_flower(editor, x, z,
 									ground_decoration::FlowerSetting::Garden);
 						} else {
 							editor.set_block(FERN, x, 1, z, std::nullopt, std::nullopt);
 						}
-					} else if (random_choice < 90) {
+					} else if (random_choice < 15) {
+						ground_decoration::place_scattered_flower(
+								editor, x, z, ground_decoration::FlowerSetting::Garden);
+					} else if (random_choice < 90 && !lawn) {
 						// Grass
 						editor.set_block(GRASS, x, 1, z, std::nullopt, std::nullopt);
-					} else if (random_choice < 105) {
+					} else if (random_choice >= 30 && random_choice < 45) {
+						editor.set_block(GRASS, x, 1, z, std::nullopt, std::nullopt);
+					} else if (random_choice >= 90 && random_choice < 105) {
 						bush::place(editor, x, z, bush::Kind::Garden);
-					} else if (random_choice < 120) {
+					} else if (random_choice >= 105 && random_choice < 120) {
 						if (editor.land_cover_backs_trees(x, z))
 							Tree::create(editor, {x, 1, z}, &building_footprints,
 									&bridge_surface);

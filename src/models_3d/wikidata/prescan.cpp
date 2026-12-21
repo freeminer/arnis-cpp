@@ -1,6 +1,7 @@
 #include "prescan.h"
 #include "../../landmarks.h"
 #include "../../../../arnis_adapter.h"
+#include "../../../../fm_model_footprint.h"
 #include "../palette.h"
 #include "../../colors.h"
 #include "../../block_definitions.h"
@@ -223,20 +224,17 @@ PrescanResult prescan(const std::vector<ProcessedElement> &elements, double rota
 		auto p = points(e);
 		if (p.empty())
 			continue;
-		long long sx = 0, sz = 0;
+		const auto anchor = model_element_anchor(e);
+		if (!anchor)
+			continue;
 		int minx = p[0].first, maxx = minx, minz = p[0].second, maxz = minz;
 		for (auto [x, z] : p) {
-			sx += x;
-			sz += z;
 			minx = std::min(minx, x);
 			maxx = std::max(maxx, x);
 			minz = std::min(minz, z);
 			maxz = std::max(maxz, z);
 		}
-		// Rust's centroid divides signed i64 sums by a signed i64 count.
-		// size_t would convert negative coordinates to unsigned before division.
-		const auto count = static_cast<long long>(p.size());
-		int ax = static_cast<int>(sx / count), az = static_cast<int>(sz / count);
+		const auto [ax, az] = *anchor;
 		bool raw = maxx > minx || maxz > minz;
 		Bounds fp = raw ? Bounds{minx, minz, maxx, maxz}
 						: Bounds{ax - 8, az - 8, ax + 8, az + 8};
@@ -267,13 +265,10 @@ PrescanResult prescan(const std::vector<ProcessedElement> &elements, double rota
 		auto p = points(e);
 		if (p.empty())
 			continue;
-		long long sx = 0, sz = 0;
-		for (auto [x, z] : p) {
-			sx += x;
-			sz += z;
-		}
-		const auto count = static_cast<long long>(p.size());
-		int x = static_cast<int>(sx / count), z = static_cast<int>(sz / count);
+		const auto anchor = model_element_anchor(e);
+		if (!anchor)
+			continue;
+		const auto [x, z] = *anchor;
 		for (const auto &owner : footprints)
 			if (owner.bounds.contains(x, z)) {
 				r.suppressed.push_back(key);

@@ -344,7 +344,8 @@ bool generate_world(WorldEditor &editor, const std::vector<ProcessedElement> &el
 		mapillary::FacadeJob *facade_job = nullptr,
 		std::optional<std::pair<int, int>> spawn_point = std::nullopt,
 		const bridges::BridgeContext *shared_bridges = nullptr,
-		const overture::OvertureHints *overture_hints = nullptr);
+		const overture::OvertureHints *overture_hints = nullptr,
+		const std::vector<ProcessedElement> *whole_extract_elements = nullptr);
 // Options-aware entry point matching Rust's generate_world_with_options for
 // library callers that already own the backend editor instance.
 bool generate_world_with_options(WorldEditor &editor,

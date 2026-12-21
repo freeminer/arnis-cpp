@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <climits>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -85,10 +86,21 @@ std::optional<std::string_view> tag(const tags_t &tags, std::string_view key)
 bool zero_or_missing(const tags_t &tags, std::string_view key)
 {
 	const auto value = tag(tags, key);
-	if (!value || *value == "no")
+	if (!value)
 		return true;
-	const auto parsed = strict_parse::f64(*value);
+	auto text = *value;
+	while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front())))
+		text.remove_prefix(1);
+	while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back())))
+		text.remove_suffix(1);
+	const auto parsed = strict_parse::f64(text);
 	return parsed && *parsed == 0.0;
+}
+
+bool no_or_missing(const tags_t &tags, std::string_view key)
+{
+	const auto value = tag(tags, key);
+	return !value || *value == "no";
 }
 
 Role role(const ProcessedWay &way)
@@ -107,8 +119,8 @@ Role role(const ProcessedWay &way)
 	const bool drawn =
 			highways::surface_highway_type(way).has_value() && !excluded_highway &&
 			!(closed && *highway == "pedestrian") && !bridges::is_bridge_way(way) &&
-			zero_or_missing(way.tags, "tunnel") && zero_or_missing(way.tags, "covered") &&
-			zero_or_missing(way.tags, "indoor") && zero_or_missing(way.tags, "layer") &&
+			no_or_missing(way.tags, "tunnel") && no_or_missing(way.tags, "covered") &&
+			no_or_missing(way.tags, "indoor") && zero_or_missing(way.tags, "layer") &&
 			zero_or_missing(way.tags, "level");
 	return drawn ? Role::Straightened : Role::Pins;
 }

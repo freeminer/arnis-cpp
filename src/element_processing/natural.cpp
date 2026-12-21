@@ -228,12 +228,29 @@ bool try_place_wetland_puddle(WorldEditor &editor, int x, int z)
 	return true;
 }
 
+// Place a two-block plant only when both cells are free. The terrain and
+// building passes may already have put a canopy, sign, or other decoration in
+// the upper cell; never leave a clipped half-plant in that case.
+void place_double_plant(WorldEditor &editor, int x, int z, Block lower, Block upper)
+{
+	const int y = editor.get_absolute_y(x, 1, z);
+	if (editor.block_exists_absolute(x, y, z) ||
+			editor.block_exists_absolute(x, y + 1, z))
+		return;
+	editor.set_block_absolute(lower, x, y, z, std::nullopt, std::nullopt);
+	editor.set_block_absolute(upper, x, y + 1, z, std::nullopt, std::nullopt);
+}
+
+void place_tall_grass(WorldEditor &editor, int x, int z)
+{
+	place_double_plant(editor, x, z, TALL_GRASS_BOTTOM, TALL_GRASS_TOP);
+}
+
 void place_grass_or_tall(WorldEditor &editor, ChaCha8Rng &rng, int x, int z)
 {
 	const int r = static_cast<int>(rng.uniform(100));
 	if (r < 10) {
-		editor.set_block(TALL_GRASS_BOTTOM, x, 1, z, std::nullopt, std::nullopt);
-		editor.set_block(TALL_GRASS_TOP, x, 2, z, std::nullopt, std::nullopt);
+		place_tall_grass(editor, x, z);
 	} else if (r < 25) {
 		editor.set_block(GRASS, x, 1, z, std::nullopt, std::nullopt);
 	}
@@ -577,10 +594,7 @@ static void generate_natural_area(WorldEditor &editor, const ProcessedElement &e
 					if (random_choice < 250) {
 						editor.set_block(GRASS, x, 1, z, std::nullopt, std::nullopt);
 					} else {
-						editor.set_block(
-								TALL_GRASS_BOTTOM, x, 1, z, std::nullopt, std::nullopt);
-						editor.set_block(
-								TALL_GRASS_TOP, x, 2, z, std::nullopt, std::nullopt);
+						place_tall_grass(editor, x, z);
 					}
 				}
 			} else if (natural_type == "tree_row" || natural_type == "wood") {
@@ -667,10 +681,7 @@ static void generate_natural_area(WorldEditor &editor, const ProcessedElement &e
 					continue;
 				if (wetland_type == "reedbed") {
 					if (rng.uniform(100) < 45) {
-						editor.set_block(
-								TALL_GRASS_BOTTOM, x, 1, z, std::nullopt, std::nullopt);
-						editor.set_block(
-								TALL_GRASS_TOP, x, 2, z, std::nullopt, std::nullopt);
+						place_tall_grass(editor, x, z);
 					}
 				} else if (wetland_type == "swamp" || wetland_type == "mangrove") {
 					const int r = static_cast<int>(rng.uniform(40));
@@ -811,9 +822,7 @@ static void generate_natural_area(WorldEditor &editor, const ProcessedElement &e
 					editor.set_block(GRASS, x, 1, z, std::nullopt, std::nullopt);
 				} else if (hill_chance < 650) {
 					// 5% chance for tall grass
-					editor.set_block(
-							TALL_GRASS_BOTTOM, x, 1, z, std::nullopt, std::nullopt);
-					editor.set_block(TALL_GRASS_TOP, x, 2, z, std::nullopt, std::nullopt);
+					place_tall_grass(editor, x, z);
 				}
 				// 35% chance for bare grass block
 			}

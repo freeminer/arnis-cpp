@@ -385,6 +385,8 @@ struct Args
 	climate::ClimateMode climate_mode{climate::ClimateMode::Origin};
 	RoadDetail road_detail{RoadDetail::Max};
 	WaterDetail water_detail{WaterDetail::Default};
+	// Raise mapped water sources and flood connected low ground by this many metres.
+	double flood_level{0.0};
 	RiverBed river_bed{RiverBed::Off};
 	ChristmasMode christmas{ChristmasMode::Auto};
 
@@ -438,10 +440,11 @@ struct Args
 		apply_mode_defaults();
 		if (is_earth(body))
 			return;
+		// There are no rivers or seas to raise on the Moon or Mars.
+		flood_level = 0.0;
 		winter = false;
 		post_apocalyptic = false;
 		christmas = ChristmasMode::Off;
-		lidar = false;
 		scale = celestial_world_scale(body);
 		mode = GenerationMode::TerrainOnly;
 		world_type = WorldType::Void;
@@ -691,6 +694,8 @@ struct Args
 	// diagnostic/error type.
 	std::optional<std::string> validation_error() const
 	{
+		if (!std::isfinite(flood_level) || flood_level < 0.0 || flood_level > 100.0)
+			return "Flood level must be between 0 and 100 metres.";
 		if (min_y || max_y) {
 			constexpr std::int32_t vanilla_min_y = -64;
 			constexpr std::int32_t vanilla_max_y = 319;

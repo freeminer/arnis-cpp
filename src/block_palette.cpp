@@ -64,10 +64,14 @@ std::vector<Block> all_building_palette_blocks()
 	auto walls = models_3d::all_blocks_for_usage(USE_WALL);
 	auto roofs = models_3d::all_blocks_for_usage(USE_ROOF);
 	auto facade = models_3d::all_blocks_for_usage(USE_FACADE);
+	auto paint = models_3d::all_blocks_for_usage(USE_PAINT);
 	for (const Block block : roofs)
 		if (std::find(walls.begin(), walls.end(), block) == walls.end())
 			walls.push_back(block);
 	for (const Block block : facade)
+		if (std::find(walls.begin(), walls.end(), block) == walls.end())
+			walls.push_back(block);
+	for (const Block block : paint)
 		if (std::find(walls.begin(), walls.end(), block) == walls.end())
 			walls.push_back(block);
 	return walls;

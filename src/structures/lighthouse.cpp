@@ -27,7 +27,8 @@ void place(WorldEditor &editor, int x, int z)
 	const int base_y = editor.get_absolute_y(x, 1, z);
 	if (!place_structure(editor, *schematic, x, base_y, z, rotation))
 		return;
-	for (const auto &[cx, cz] : structure_base(*schematic, x, z, rotation, GROUND_STOREY))
+	for (const auto &[cx, cz] :
+			structure_footing(*schematic, x, z, rotation, GROUND_STOREY))
 		waterfront::drive_pile(
 				editor, cx, cz, base_y - 1, block_definitions::STONE_BRICKS);
 }

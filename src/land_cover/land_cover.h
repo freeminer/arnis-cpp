@@ -42,6 +42,15 @@ inline constexpr uint8_t LC_SNOW_ICE = 70;
 inline constexpr uint8_t LC_WATER = 80;
 inline constexpr uint8_t LC_WETLAND = 90;
 inline constexpr uint8_t LC_MANGROVES = 95;
+
+// Open grass, built ground and cropland can be kept as a mown lawn. Forest and
+// scrub in a park retain their wild undergrowth; without land cover, use the
+// mapped leisure area as a lawn, matching Rust's mown_cover(None).
+inline bool mown_cover(std::optional<uint8_t> cover)
+{
+	return !cover || *cover == LC_GRASSLAND || *cover == LC_BUILT_UP ||
+		   *cover == LC_CROPLAND;
+}
 inline constexpr uint8_t LC_MOSS = 100;
 
 // A decoded ESA WorldCover tile.  Pixels are row-major, with (0, 0) at the

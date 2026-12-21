@@ -6,6 +6,8 @@
 #include "element_processing/fm_bridge_context.h"
 // ===
 #include "fm_datapack_disasters.h"
+#include "fm_flood.h"
+#include "progress.h"
 #include "fm_arnis_bench.h"
 #include "element_processing/fm_highway_connectivity.h"
 #include "fm_ecoregion_cache.h"
@@ -126,6 +128,7 @@
 #include "mapillary/pipeline.h"
 #include "mapillary/fetch.h"
 #include "net.h"
+#include "fm_country.h"
 #include "httpfetch.h"
 #include "floodfill_cache.h"
 #include "ground_generation.h"
@@ -2380,7 +2383,8 @@ bool generate_world(WorldEditor &editor,
 		std::optional<std::pair<int, int>> spawn_point,
 		// fm: Immutable bridge profiles shared by streamed chunks.
 		const bridges::BridgeContext *shared_bridges,
-		const overture::OvertureHints *overture_hints)
+		const overture::OvertureHints *overture_hints,
+		const std::vector<ProcessedElement> *whole_extract_elements)
 // ===
 {
 	WriteBoundsRestore write_bounds_restore(editor);
@@ -2469,11 +2473,32 @@ bool generate_world(WorldEditor &editor,
 	std::optional<building_values::Run> building_value_run;
 	std::vector<ProcessedElement> building_value_input;
 	const std::vector<ProcessedElement> *base_generation_input = &parsed_generation_input;
+	const auto entry_geo = editor.geographic_bounds();
+	geographic::LLBBox entry_area(entry_geo[0], entry_geo[2], entry_geo[1], entry_geo[3]);
+	std::filesystem::path entry_pinned_dir;
+	const std::filesystem::path *entry_pin = nullptr;
+	if (args.one_world_run && args.one_world_run->unit &&
+			!args.one_world_run->unit->job_dir.empty()) {
+		const auto &job = args.one_world_run->unit->job;
+		try {
+			const cartesian::XZBBoxRect job_rect({job[0], job[1]}, {job[2], job[3]});
+			const projection::WebMercatorProjection job_projection(
+					args.one_world_run->origin_lat, args.one_world_run->origin_lon,
+					args.scale);
+			entry_area = projection::llbbox_for_rect(job_projection, job_rect);
+			entry_pinned_dir = args.one_world_run->unit->job_dir / "building_entries";
+			entry_pin = &entry_pinned_dir;
+		} catch (const std::exception &) {
+			// The current piece's geographic bounds remain a safe fallback.
+		}
+	}
 	if (!skip_osm && args.buildings &&
 			(args.building_values || (args.use_3d && !args.skip_objects()))) {
 		if (auto values = building_values::Run::load_for_elements(args.building_values,
 					assets::path("building_entries.json"), parsed_generation_input,
-					args.use_3d && !args.skip_objects())) {
+					args.use_3d && !args.skip_objects(), &entry_area, entry_pin,
+					args.one_world_run && args.one_world_run->unit &&
+							args.one_world_run->unit->extending)) {
 			building_value_input = parsed_generation_input;
 			values->apply_map(building_value_input, editor, args.scale);
 			building_value_run.emplace(std::move(*values));
@@ -3271,10 +3296,31 @@ bool generate_world(WorldEditor &editor,
 	// Building-entry drawings use the same landmark placement plan as bundled
 	// models, so replacement suppression and deferred-region holds are visible
 	// to every later generator pass.
-	landmarks::add_entry_drawings(
-			landmark_plan, elements, editor, args, assets::path("building_entries.json"));
-	landmarks::add_entry_relief_assets(
-			landmark_plan, elements, editor, args, assets::path("building_entries.json"));
+	landmarks::add_entry_drawings(landmark_plan, elements, editor, args,
+			assets::path("building_entries.json"), whole_extract_elements);
+	landmarks::add_entry_relief_assets(landmark_plan, elements, editor, args,
+			assets::path("building_entries.json"), whole_extract_elements);
+	// Rust's HeldColumns is assembled from the resolved landmark and entry
+	// placements before vegetation runs. Keep the corresponding columns in the
+	// native editor as a shared bitmap so tile workers and their halos see the
+	// same drawing exclusions.
+	auto drawn_columns = std::make_shared<fm::DrawnColumns>();
+	const auto mark_drawn = [&](int x, int z) { drawn_columns->set(x, z); };
+	for (const auto &[x, z] :
+			landmarks::drawn_columns(landmark_plan, args.scale, args.rotation))
+		mark_drawn(x, z);
+	for (const auto &relief : landmark_plan.entry_reliefs) {
+		if (!relief.plan)
+			continue;
+		for (const auto &[x, z] : relief.plan->columns())
+			for (int dz = -1; dz <= 1; ++dz)
+				for (int dx = -1; dx <= 1; ++dx)
+					mark_drawn(x + dx, z + dz);
+	}
+	if (drawn_columns->empty())
+		editor.set_drawn(std::shared_ptr<const fm::DrawnColumns>{});
+	else
+		editor.set_drawn(std::move(drawn_columns));
 	auto provider_suppression = landmark_plan.suppressed;
 	// Match Rust's prescan ordering: 3DMR claims first, then Wikidata claims,
 	// before stadiums decide which remaining OSM geometry they can replace.
@@ -3560,6 +3606,10 @@ bool generate_world(WorldEditor &editor,
 	const auto water_areas = std::make_shared<const CoordinateBitmap>(
 			flood_fill_cache.collect_water_areas(elements, clip_bbox));
 	editor.set_water_areas(water_areas);
+	const auto flood_map = editor.ground && args.flood_level > 0.0
+								   ? fm_flood::FloodMap::build(*editor.ground,
+											 *water_areas, xzbbox, args.flood_level)
+								   : std::shared_ptr<const fm_flood::FloodMap>{};
 	const auto mapped_paths =
 			std::make_shared<const CoordinateBitmap>(highways::collect_mapped_path_coords(
 					elements, editor, clip_bbox, args.scale, args.water_detail));
@@ -3572,7 +3622,12 @@ bool generate_world(WorldEditor &editor,
 			lower_streets ? highways::collect_square_cells(
 									elements, *sunk_streets, clip_bbox, args.scale)
 						  : CoordinateBitmap::new_empty());
-	editor.set_sunk_streets(sunk_streets);
+	// Like Rust, absence of the optional sunk-street mask means street lowering
+	// is disabled; an allocated but empty mask is still an active lowering pass.
+	if (lower_streets)
+		editor.set_sunk_streets(sunk_streets);
+	else
+		editor.set_sunk_streets({});
 	editor.set_squares(std::move(squares));
 	editor.set_walks_by_sunk(
 			std::make_shared<const CoordinateBitmap>(std::move(walks_by_sunk)));
@@ -3695,9 +3750,23 @@ bool generate_world(WorldEditor &editor,
 		if (signage_enabled(args.signage)) {
 			auto signage_carriageway =
 					highways::collect_carriageway_coords(elements, xzbbox, args.scale);
+			std::string country;
+			// Rust chooses guide-sign standards from Ground::anchor(), falling
+			// back to the generation bounds only when no fixed ground anchor exists.
+			if (tree_anchor_lat >= 22.10 && tree_anchor_lat <= 22.22 &&
+					tree_anchor_lon >= 113.52 && tree_anchor_lon <= 113.60) {
+				country = "MO";
+			} else if (tree_anchor_lat >= 22.15 && tree_anchor_lat <= 22.51 &&
+					   tree_anchor_lon >= 113.83 && tree_anchor_lon <= 114.45) {
+				country = "HK";
+			} else if (const auto code =
+							   fm_country::country_at(tree_anchor_lat, tree_anchor_lon)) {
+				country.assign(*code);
+			}
 			context = signage::build_context(elements, args.signage,
-					decals::detect_region(centre_lat, centre_lon), args.scale,
-					signage_carriageway, editor.first_decal_map_id, args.winter);
+					decals::detect_region(tree_anchor_lat, tree_anchor_lon), args.scale,
+					signage_carriageway, editor.first_decal_map_id, args.winter, country,
+					&xzbbox);
 		}
 		editor.set_signage_context(context);
 		editor.set_decal_registry(context ? context->registry : nullptr);
@@ -4153,6 +4222,11 @@ bool generate_world(WorldEditor &editor,
 			},
 			args.scale,
 			pavement_region == building_style::BuildingRegion::Europe ? 0.3 : 0.6);
+	// Rust's facade classifier shares one rank map across all buildings. Build it
+	// from the retained, final-mode elements so mapped sidewalks, squares and
+	// service ways influence frontage consistently without per-building rescans.
+	const auto facade_street_ranks = building_facade::StreetRanks::build(
+			elements, xzbbox, args.scale, args.one_world_run.has_value());
 	std::optional<building_eras::EraIndex> building_era_index;
 	if (!args.one_world_run)
 		building_era_index.emplace(building_eras::EraIndex::build(elements, args.scale));
@@ -4440,7 +4514,7 @@ bool generate_world(WorldEditor &editor,
 		world_style::apply_region(
 				editor, args, building_footprints, region.first, region.second);
 		if (world_style::is_active(args)) {
-			if (!deferred_write_regions.contains(region))
+			if (!flood_map && !deferred_write_regions.contains(region))
 				editor.release_road_surface_overrides(region.first, region.second);
 			editor.release_transparent_to_snow(region.first, region.second);
 		}
@@ -4745,6 +4819,58 @@ bool generate_world(WorldEditor &editor,
 				dispatch_state.highway_tunnel_cells.end(),
 				state.highway_tunnel_cells.begin(), state.highway_tunnel_cells.end());
 	};
+	struct GroundMarksOnlyScope
+	{
+		WorldEditor &editor;
+		bool previous;
+		explicit GroundMarksOnlyScope(WorldEditor &e) :
+				editor(e), previous(e.is_ground_marks_only())
+		{
+			editor.set_ground_marks_only(true);
+		}
+		~GroundMarksOnlyScope() { editor.set_ground_marks_only(previous); }
+	};
+	auto mark_landmark_replaced_building = [&](WorldEditor &target,
+												   const ProcessedElement &element) {
+		if (effective_args.mode == GenerationMode::Blueprint)
+			return;
+		GroundMarksOnlyScope marks_only(target);
+		if (element.is_way()) {
+			const auto &way = element.as_way();
+			if ((!way.tags.contains("building") && !way.tags.contains("building:part")) ||
+					way.tags.get("man_made") == std::optional<std::string>("pier") ||
+					attractions::claims(way.tags) ||
+					fuel_stations::is_station_canopy(target, way) ||
+					station_cover_buildings.contains(way.id))
+				return;
+			const auto group = building_part_groups.find(way.id);
+			buildings::generate_buildings(&target, way, effective_args, std::nullopt,
+					flood_fill_cache, building_passages, nullptr,
+					group == building_part_groups.end()
+							? std::nullopt
+							: std::optional<std::uint64_t>(group->second),
+					&road_mask, &building_footprints, &building_group_members,
+					interior_use_index ? &*interior_use_index : nullptr, &rail_passages,
+					&building_neighbour_heights, &attached_building_insets, &party_tops,
+					building_era_index ? &*building_era_index : nullptr,
+					&landmark_plan.entry_reliefs, &bridge_surface, &facade_street_ranks);
+			return;
+		}
+		if (element.is_relation()) {
+			const auto &relation = element.as_relation();
+			if (element_processing::relation_area(relation.tags) !=
+					std::optional<element_processing::RelationArea>(
+							element_processing::RelationArea::Building))
+				return;
+			buildings::generate_building_from_relation(target, relation, effective_args,
+					flood_fill_cache, clip_bbox, building_passages,
+					interior_use_index ? &*interior_use_index : nullptr, &road_mask,
+					&building_footprints, &building_group_members, &rail_passages,
+					&party_tops, &building_data.relation_part_groups,
+					building_era_index ? &*building_era_index : nullptr,
+					&landmark_plan.entry_reliefs, &facade_street_ranks);
+		}
+	};
 	auto process_assigned_element = [&](WorldEditor &target, ElementDispatchState &state,
 											std::size_t task_index,
 											std::size_t element_index) {
@@ -4759,6 +4885,13 @@ bool generate_world(WorldEditor &editor,
 			release_task_fills(task_index);
 			return;
 		}
+		const std::pair<std::string, std::uint64_t> suppression_key{
+				std::string(element.kind()), element.id()};
+		if (!outline_suppression.contains(suppression_key) &&
+				std::find(landmark_plan.suppressed.begin(),
+						landmark_plan.suppressed.end(),
+						suppression_key) != landmark_plan.suppressed.end())
+			mark_landmark_replaced_building(editor, element);
 		if (outline_suppression.count({std::string(element.kind()), element.id()})) {
 			release_task_fills(task_index);
 			return;
@@ -4836,7 +4969,8 @@ bool generate_world(WorldEditor &editor,
 								&rail_passages, &building_neighbour_heights,
 								&attached_building_insets, &party_tops,
 								building_era_index ? &*building_era_index : nullptr,
-								&landmark_plan.entry_reliefs, &bridge_surface);
+								&landmark_plan.entry_reliefs, &bridge_surface,
+								&facade_street_ranks);
 					}
 					if (editor.signage_enabled())
 						signage::generate_building_signage(editor, way, anchor);
@@ -4871,6 +5005,10 @@ bool generate_world(WorldEditor &editor,
 				if (editor.signage_enabled())
 					signage::generate_highway_way_signage(
 							editor, way, building_footprints, road_mask);
+				signage::generate_guide_signage(
+						editor, way, building_footprints, bridge_surface);
+				signage::generate_town_signage(
+						editor, way, building_footprints, bridge_surface);
 			} else if (way.tags.get("amenity") == std::optional<std::string>("fuel")) {
 				fuel_stations::generate_station(editor, element, flood_fill_cache,
 						building_footprints, road_mask, args.scale, args.timeout);
@@ -5083,7 +5221,7 @@ bool generate_world(WorldEditor &editor,
 								&rail_passages, &party_tops,
 								&building_data.relation_part_groups,
 								building_era_index ? &*building_era_index : nullptr,
-								&landmark_plan.entry_reliefs);
+								&landmark_plan.entry_reliefs, &facade_street_ranks);
 					}
 					break;
 				case element_processing::RelationArea::Water: {
@@ -5688,10 +5826,8 @@ bool generate_world(WorldEditor &editor,
 	}
 	if (apply_world_style)
 		editor.release_sealed_surface();
-	// The final style pass is the last consumer of road elevations. Rust drops
-	// them per region after styling; this non-streaming editor releases the
-	// equivalent generation-only index at the same lifetime edge.
-	editor.release_road_surface_overrides();
+	// Retain road surfaces through the flood pass: its final fill boundary must
+	// use the same road and sunk-street ground levels as Rust's region editor.
 	// Resolve preset facade candidates only after all neighbouring building
 	// blocks exist; party-wall panels are cropped from their finished rooflines.
 	// The enabled registry preflights both sources together and flushes Mapillary
@@ -5717,6 +5853,22 @@ bool generate_world(WorldEditor &editor,
 	// generation-only network before backend persistence finalization.
 	if (bedrock_world)
 		editor.car_network.reset();
+	if (flood_map) {
+		fm_flood::apply(editor, *flood_map, xzbbox);
+		const double km2 = static_cast<double>(flood_map->wet_columns()) /
+						   (args.scale * args.scale) / 1'000'000.0;
+		const auto levels = flood_map->levels();
+		std::cout << "  Flooding the area " << args.flood_level << " m (" << +levels
+				  << " block" << (levels == 1 ? "" : "s") << ") above its water: about "
+				  << km2 << " km² under water.\n";
+	} else if (editor.ground && args.flood_level > 0.0) {
+		std::cout
+				<< "  Flood level: no river, lake or sea here is large enough to rise from, so the world stays dry.\n";
+		progress::emit_gui_progress_update(progress::MESSAGE_ONLY, "flood_dry");
+	}
+	// No later pass reads road elevations; release the generation-only index
+	// after flood fill has consumed it.
+	editor.release_road_surface_overrides();
 	// Match Rust's generation-time map/branding display. The entity and chest
 	// payloads remain backend-neutral records for the host to persist.
 	if (place_branding) {

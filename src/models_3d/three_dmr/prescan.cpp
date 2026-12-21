@@ -1,5 +1,6 @@
 #include "prescan.h"
 #include "../../../../arnis_adapter.h"
+#include "../../../../fm_model_footprint.h"
 #include "../../strict_parse.h"
 #include "../../tile.h"
 #include "../../unicode_text.h"
@@ -94,19 +95,17 @@ PrescanResult prescan(const std::vector<ProcessedElement> &elements, double rota
 		auto pts = points(e);
 		if (pts.empty())
 			continue;
-		long long sx = 0, sz = 0;
+		const auto anchor = model_element_anchor(e);
+		if (!anchor)
+			continue;
 		int x0 = pts[0].first, x1 = x0, z0 = pts[0].second, z1 = z0;
 		for (auto [x, z] : pts) {
-			sx += x;
-			sz += z;
 			x0 = std::min(x0, x);
 			x1 = std::max(x1, x);
 			z0 = std::min(z0, z);
 			z1 = std::max(z1, z);
 		}
-		// Keep the divisor signed, as in Rust's i64 centroid, for negative X/Z.
-		const auto count = static_cast<long long>(pts.size());
-		int ax = static_cast<int>(sx / count), az = static_cast<int>(sz / count);
+		const auto [ax, az] = *anchor;
 		// Match Rust's osm_bbox: a node (or degenerate one-point geometry)
 		// retains its actual point-sized footprint. Do not synthesize an area.
 		Bounds fp{x0, z0, x1, z1};
@@ -125,13 +124,10 @@ PrescanResult prescan(const std::vector<ProcessedElement> &elements, double rota
 		auto p = points(e);
 		if (p.empty())
 			continue;
-		long long sx = 0, sz = 0;
-		for (auto [x, z] : p) {
-			sx += x;
-			sz += z;
-		}
-		const auto count = static_cast<long long>(p.size());
-		int x = static_cast<int>(sx / count), z = static_cast<int>(sz / count);
+		const auto anchor = model_element_anchor(e);
+		if (!anchor)
+			continue;
+		const auto [x, z] = *anchor;
 		if (std::any_of(footprints.begin(), footprints.end(),
 					[&](const Bounds &b) { return b.contains(x, z); }))
 			r.suppressed.push_back(key);

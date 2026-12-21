@@ -500,7 +500,8 @@ bool street_side(const WorldEditor &editor, int x, int z)
 		return false;
 	};
 	return near_([&](int a, int b) { return editor.on_carriageway(a, b); }, lane_reach) &&
-		   near_([&](int a, int b) { return editor.on_wall_footprint(a, b); }, wall_reach);
+		   near_([&](int a, int b) { return editor.on_wall_footprint(a, b); },
+				   wall_reach);
 }
 
 bool is_road_top(Block block)
@@ -675,7 +676,8 @@ bool shift_ground_column(WorldEditor &editor, int x, int y, int z, int delta)
 		const auto block = editor.get_block_absolute(x, yy, z);
 		if (!block || *block == AIR)
 			continue;
-		if (block_holds_data(editor, *block))
+		const auto name = editor.block_name(*block);
+		if (block_holds_data(editor, *block) || (name && name->ends_with("rail")))
 			return false;
 		stack.push_back(*block);
 	}

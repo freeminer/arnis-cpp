@@ -8,7 +8,6 @@
 #include <algorithm>
 #include <array>
 #include <limits>
-#include <map>
 #include <numeric>
 #include <set>
 
@@ -745,9 +744,25 @@ RailDeckLayout rail_deck_layout(const bridges::BridgeSurfaceMap &surface,
 		layout.curbs.push_back(std::move(row));
 	}
 
-	// Assign each ballast/gap cell to its nearest centerline sample. The map also makes
-	// overlap resolution deterministic when two samples are equally close.
-	std::map<pair<int, int>, pair<int, size_t>> nearest;
+	// Assign each ballast/gap cell to its nearest centerline sample. Keeping one sample
+	// per cell makes the first centerline sample win equal-distance overlaps.
+	struct CellHash
+	{
+		size_t operator()(const pair<int, int> &cell) const noexcept
+		{
+			// Rust uses FnvHashMap here; hash the i32 pair in its little-endian byte form.
+			uint64_t hash = 14695981039346656037ull;
+			for (const int coordinate : {cell.first, cell.second}) {
+				const auto bits = static_cast<uint32_t>(coordinate);
+				for (unsigned shift = 0; shift < 32; shift += 8) {
+					hash ^= (bits >> shift) & 0xffu;
+					hash *= 1099511628211ull;
+				}
+			}
+			return static_cast<size_t>(hash);
+		}
+	};
+	std::unordered_map<pair<int, int>, pair<int, size_t>, CellHash> nearest;
 	for (size_t i = 0; i < points.size(); ++i) {
 		const int radius = static_cast<int>(std::ceil(
 				std::max(layout.sides[i][0].reach(), layout.sides[i][1].reach())));
@@ -1490,9 +1505,14 @@ void generate_rail_bridge(WorldEditor &editor, const ProcessedWay &way,
 				open_share(0) * 2 >= total, open_share(1) * 2 >= total};
 		if (catenary_wanted(way))
 			place_bridge_catenary(editor, all_points, bridge_ys, layout);
-		bridge_styles::decorate_rail_bridge_above_deck(editor, style, bridge_path,
-				RAIL_DECK_HALF_WIDTH - 1, *rail_open_sides, start_is_boundary,
-				end_is_boundary);
+		std::size_t hung_samples = 0;
+		for (std::size_t i = 0; i < total && i < rail_deck->hung.size(); ++i)
+			hung_samples += rail_deck->hung[i];
+		const bool under_cables = hung_samples * 4 >= total;
+		if (!under_cables)
+			bridge_styles::decorate_rail_bridge_above_deck(editor, style, bridge_path,
+					RAIL_DECK_HALF_WIDTH - 1, *rail_open_sides, start_is_boundary,
+					end_is_boundary);
 		const Block slab = bridge_styles::rail_foundation_block(style);
 		const Block ballast =
 				style == bridge_styles::BridgeStyle::Boardwalk ? OAK_PLANKS : GRAVEL;
@@ -1597,11 +1617,14 @@ void generate_rail_bridge(WorldEditor &editor, const ProcessedWay &way,
 						cx == bx && cz == bz);
 			}
 		}
-		const bool cables_carry_deck = !bridge_styles::default_pylons(
-				support, total, start_is_boundary, end_is_boundary)
-												.empty();
+		const bool cables_carry_deck =
+				!under_cables && !bridge_styles::default_pylons(support, total,
+										 start_is_boundary, end_is_boundary)
+										  .empty();
 		const std::size_t pier_interval =
-				bridge_styles::pillar_interval(support, RAIL_DECK_HALF_WIDTH);
+				cables_carry_deck
+						? 0
+						: bridge_styles::pillar_interval(support, RAIL_DECK_HALF_WIDTH);
 		if (!cables_carry_deck && pier_interval > 0)
 			for (std::size_t i = 0; i < total; ++i) {
 				const auto &[x, z] = all_points[i];
@@ -1615,6 +1638,7 @@ void generate_rail_bridge(WorldEditor &editor, const ProcessedWay &way,
 				const int grid_remainder =
 						((axis_coordinate % interval) + interval) % interval;
 				if (grid_remainder != 0 ||
+						(i < rail_deck->hung.size() && rail_deck->hung[i]) ||
 						(i > 0 && axis(all_points[i - 1]) == axis(all_points[i])))
 					continue;
 				if (support == bridge_styles::BridgeStyle::Boardwalk) {
@@ -1644,13 +1668,33 @@ void clear_rail_gauge(WorldEditor &editor, const CoordinateBitmap &building_foot
 	leaves_and_wood.insert(leaves_and_wood.end(), wood.begin(), wood.end());
 	const std::optional<std::vector<Block>> leaf_whitelist{leaves};
 	const std::optional<std::vector<Block>> branch_whitelist{leaves_and_wood};
+	static const std::array known_rails{RAIL, RAIL_NORTH_SOUTH, RAIL_EAST_WEST,
+			RAIL_ASCENDING_EAST, RAIL_ASCENDING_WEST, RAIL_ASCENDING_NORTH,
+			RAIL_ASCENDING_SOUTH, RAIL_NORTH_EAST, RAIL_NORTH_WEST, RAIL_SOUTH_EAST,
+			RAIL_SOUTH_WEST};
 	for (const auto &[x, z, y] : editor.take_laid_rails()) {
 		for (int dx = -1; dx <= 1; ++dx) {
 			for (int dz = -1; dz <= 1; ++dz) {
 				if (building_footprints.contains(x + dx, z + dz))
 					continue;
 				for (int dy = 0; dy <= CATENARY_WIRE_HEIGHT - 1; ++dy) {
-					const auto &replace = dy == 0 ? leaf_whitelist : branch_whitelist;
+					// Wood immediately under another rail is its deck sleeper, not a
+					// branch in this track's gauge. Leave it while clearing leaves.
+					bool sleeper = false;
+					if (dy > 0) {
+						const auto above =
+								editor.get_block_absolute(x + dx, y + dy + 1, z + dz);
+						if (above) {
+							sleeper = std::find(known_rails.begin(), known_rails.end(),
+											  *above) != known_rails.end();
+							if (!sleeper) {
+								const auto name = editor.block_name(*above);
+								sleeper = name && name->ends_with("rail");
+							}
+						}
+					}
+					const auto &replace =
+							dy == 0 || sleeper ? leaf_whitelist : branch_whitelist;
 					editor.set_block_absolute(
 							AIR, x + dx, y + dy, z + dz, replace, std::nullopt);
 				}

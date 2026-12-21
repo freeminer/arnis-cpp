@@ -27,6 +27,8 @@ std::pair<std::uint32_t, std::uint32_t> DecalKey::dims() const
 					return {2, 2};
 				if constexpr (std::is_same_v<Key, PisteBoardKey>)
 					return {2, 1};
+				if constexpr (std::is_same_v<Key, GuideKey>)
+					return key.panel.dims();
 				return {1, 1};
 			},
 			*this);

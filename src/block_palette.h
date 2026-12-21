@@ -14,6 +14,7 @@ inline constexpr std::uint8_t USE_MODEL = 1;
 inline constexpr std::uint8_t USE_WALL = 2;
 inline constexpr std::uint8_t USE_ROOF = 4;
 inline constexpr std::uint8_t USE_FACADE = 8;
+inline constexpr std::uint8_t USE_PAINT = 16;
 
 Block closest_block(RGBTuple color);
 Block closest_of(const std::vector<std::pair<RGBTuple, Block>> &choices, RGBTuple color);

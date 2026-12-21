@@ -16,13 +16,19 @@ std::uint8_t usage_for(Block block)
 	const std::array model_wall = {DIORITE, POLISHED_DIORITE, CHISELED_STONE_BRICKS,
 			CRACKED_STONE_BRICKS, COBBLESTONE, COBBLED_DEEPSLATE, NETHERITE_BLOCK,
 			OAK_LOG, SPRUCE_LOG, DARK_OAK_LOG, GRANITE, POLISHED_GRANITE,
-			END_STONE_BRICKS, RED_CONCRETE, ORANGE_CONCRETE, YELLOW_CONCRETE,
-			LIME_CONCRETE, MOSSY_COBBLESTONE, BLUE_CONCRETE, PURPLE_CONCRETE,
-			MAGENTA_CONCRETE};
+			END_STONE_BRICKS, RED_CONCRETE, BLUE_CONCRETE};
 	if (std::find(model_only.begin(), model_only.end(), block) != model_only.end())
 		return USE_MODEL;
-	if (block == HAY_BALE || block == MOSS_BLOCK)
+	if (block == HAY_BALE || block == MOSS_BLOCK || block == WAXED_COPPER_BLOCK ||
+			block == WAXED_EXPOSED_COPPER || block == WAXED_OXIDIZED_COPPER)
 		return USE_MODEL | USE_ROOF;
+	if (block == ORANGE_CONCRETE || block == YELLOW_CONCRETE || block == LIME_CONCRETE ||
+			block == MOSSY_COBBLESTONE || block == PURPLE_CONCRETE ||
+			block == MAGENTA_CONCRETE)
+		return USE_MODEL | USE_PAINT;
+	if (block == PINK_TERRACOTTA || block == LIME_TERRACOTTA ||
+			block == GREEN_STAINED_HARDENED_CLAY)
+		return USE_WALL;
 	if (std::find(model_wall.begin(), model_wall.end(), block) != model_wall.end())
 		return USE_MODEL | USE_WALL;
 	return USE_MODEL | USE_WALL | USE_ROOF;
@@ -74,18 +80,21 @@ const auto &current_palette()
 			{{216, 203, 156}, SANDSTONE}, {{224, 214, 170}, SMOOTH_SANDSTONE},
 			{{218, 224, 162}, END_STONE_BRICKS}, {{166, 136, 38}, HAY_BALE},
 			{{151, 98, 83}, BRICK}, {{143, 61, 47}, RED_TERRACOTTA},
-			{{161, 39, 35}, RED_WOOL}, {{142, 33, 33}, RED_CONCRETE},
-			{{70, 7, 9}, RED_NETHER_BRICKS}, {{44, 22, 26}, NETHER_BRICK},
-			{{152, 94, 68}, TERRACOTTA}, {{162, 84, 38}, ORANGE_TERRACOTTA},
-			{{241, 118, 20}, ORANGE_WOOL}, {{224, 97, 1}, ORANGE_CONCRETE},
-			{{192, 108, 80}, WAXED_COPPER_BLOCK}, {{161, 126, 104}, WAXED_EXPOSED_COPPER},
-			{{241, 175, 21}, YELLOW_CONCRETE}, {{186, 133, 35}, YELLOW_TERRACOTTA},
-			{{249, 198, 40}, YELLOW_WOOL}, {{246, 208, 62}, GOLD_BLOCK},
-			{{73, 91, 36}, GREEN_CONCRETE}, {{85, 110, 28}, GREEN_WOOL},
-			{{94, 169, 24}, LIME_CONCRETE}, {{89, 110, 45}, MOSS_BLOCK},
-			{{110, 118, 95}, MOSSY_COBBLESTONE}, {{82, 163, 133}, WAXED_OXIDIZED_COPPER},
-			{{45, 47, 143}, BLUE_CONCRETE}, {{74, 60, 91}, BLUE_TERRACOTTA},
-			{{53, 57, 157}, BLUE_WOOL}, {{77, 81, 85}, GRAY_CONCRETE_POWDER, USE_FACADE},
+			{{162, 78, 79}, PINK_TERRACOTTA, USE_WALL}, {{161, 39, 35}, RED_WOOL},
+			{{142, 33, 33}, RED_CONCRETE}, {{70, 7, 9}, RED_NETHER_BRICKS},
+			{{44, 22, 26}, NETHER_BRICK}, {{152, 94, 68}, TERRACOTTA},
+			{{162, 84, 38}, ORANGE_TERRACOTTA}, {{241, 118, 20}, ORANGE_WOOL},
+			{{224, 97, 1}, ORANGE_CONCRETE}, {{192, 108, 80}, WAXED_COPPER_BLOCK},
+			{{161, 126, 104}, WAXED_EXPOSED_COPPER}, {{241, 175, 21}, YELLOW_CONCRETE},
+			{{186, 133, 35}, YELLOW_TERRACOTTA}, {{249, 198, 40}, YELLOW_WOOL},
+			{{246, 208, 62}, GOLD_BLOCK}, {{73, 91, 36}, GREEN_CONCRETE},
+			{{85, 110, 28}, GREEN_WOOL}, {{94, 169, 24}, LIME_CONCRETE},
+			{{103, 117, 52}, LIME_TERRACOTTA, USE_WALL},
+			{{76, 83, 42}, GREEN_STAINED_HARDENED_CLAY, USE_WALL},
+			{{89, 110, 45}, MOSS_BLOCK}, {{110, 118, 95}, MOSSY_COBBLESTONE},
+			{{82, 163, 133}, WAXED_OXIDIZED_COPPER}, {{45, 47, 143}, BLUE_CONCRETE},
+			{{74, 60, 91}, BLUE_TERRACOTTA}, {{53, 57, 157}, BLUE_WOOL},
+			{{77, 81, 85}, GRAY_CONCRETE_POWDER, USE_FACADE},
 			{{126, 85, 54}, BROWN_CONCRETE_POWDER, USE_FACADE},
 			{{36, 137, 199}, LIGHT_BLUE_CONCRETE},
 			{{113, 109, 138}, LIGHT_BLUE_TERRACOTTA}, {{100, 32, 156}, PURPLE_CONCRETE},
@@ -121,9 +130,18 @@ Block closest_block(RGBTuple color)
 {
 	const auto &palette = current_palette();
 	const auto target = oklab_components(color);
-	return std::min_element(palette.begin(), palette.end(), [&](const E &a, const E &b) {
-		return oklab_distance(target, a.lab) < oklab_distance(target, b.lab);
-	})->block;
+	const E *best = nullptr;
+	float best_distance = std::numeric_limits<float>::infinity();
+	for (const auto &entry : palette) {
+		if ((entry.usage & (USE_MODEL | USE_FACADE)) == 0)
+			continue;
+		const float distance = oklab_distance(target, entry.lab);
+		if (distance < best_distance) {
+			best = &entry;
+			best_distance = distance;
+		}
+	}
+	return best ? best->block : STONE_BRICKS;
 }
 
 Block paint_block_for_color(RGBTuple color)
@@ -135,7 +153,8 @@ Block paint_block_for_color(RGBTuple color)
 	Block best = STONE_BRICKS;
 	float best_distance = std::numeric_limits<float>::infinity();
 	for (const auto &entry : palette) {
-		if ((entry.usage & USE_WALL) == 0 ||
+		if ((entry.usage & USE_MODEL) == 0 ||
+				(entry.usage & (USE_WALL | USE_PAINT)) == 0 ||
 				std::find(metal_look.begin(), metal_look.end(), entry.block) !=
 						metal_look.end())
 			continue;
@@ -157,6 +176,8 @@ Block facade_block_for_color(RGBTuple color)
 		std::vector<std::pair<std::array<float, 3>, Block>> eligible;
 		for (const auto &entry : current_palette()) {
 			const Block block = entry.block;
+			if ((entry.usage & (USE_MODEL | USE_FACADE)) == 0)
+				continue;
 			const bool excluded =
 					block == WAXED_COPPER_BLOCK || block == WAXED_EXPOSED_COPPER ||
 					block == WAXED_OXIDIZED_COPPER || block == HAY_BALE ||
@@ -190,7 +211,8 @@ std::vector<Block> closest_blocks(RGBTuple color, std::size_t k)
 	std::vector<std::pair<float, Block>> values;
 	values.reserve(palette.size());
 	for (const auto &entry : palette)
-		values.emplace_back(oklab_distance(target, entry.lab), entry.block);
+		if ((entry.usage & (USE_MODEL | USE_FACADE)) != 0)
+			values.emplace_back(oklab_distance(target, entry.lab), entry.block);
 	std::stable_sort(values.begin(), values.end(),
 			[](const auto &a, const auto &b) { return a.first < b.first; });
 	std::vector<Block> out;

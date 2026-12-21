@@ -214,22 +214,49 @@ std::string shown(std::string_view text, std::size_t max_chars)
 	std::string out;
 	out.reserve(std::min(text.size(), max_chars));
 	std::size_t chars = 0;
-	for (unsigned char c : text) {
-		if (c < 0x20 || c == 0x7f) {
-			if (c == '\n' && chars < max_chars) {
+	for (std::size_t i = 0; i < text.size();) {
+		const auto first = static_cast<unsigned char>(text[i]);
+		std::size_t length = first < 0x80			  ? 1
+							 : (first & 0xe0) == 0xc0 ? 2
+							 : (first & 0xf0) == 0xe0 ? 3
+							 : (first & 0xf8) == 0xf0 ? 4
+													  : 1;
+		if (i + length > text.size())
+			length = 1;
+		std::uint32_t codepoint = first & (length == 1			? 0x7f
+												  : length == 2 ? 0x1f
+												  : length == 3 ? 0x0f
+																: 0x07);
+		bool valid_utf8 = true;
+		for (std::size_t j = 1; j < length; ++j) {
+			const auto byte = static_cast<unsigned char>(text[i + j]);
+			if ((byte & 0xc0) != 0x80) {
+				valid_utf8 = false;
+				break;
+			}
+			codepoint = (codepoint << 6) | (byte & 0x3f);
+		}
+		if (!valid_utf8)
+			length = 1, codepoint = first;
+		const bool directional_mark = codepoint == 0x200e || codepoint == 0x200f ||
+									  (codepoint >= 0x202a && codepoint <= 0x202e) ||
+									  (codepoint >= 0x2066 && codepoint <= 0x2069);
+		const bool control = codepoint < 0x20 || (codepoint >= 0x7f && codepoint <= 0x9f);
+		if (directional_mark || control) {
+			if (codepoint == '\n' && chars < max_chars) {
 				out.push_back(' ');
 				++chars;
 			}
+			i += length;
 			continue;
 		}
 		if (chars == max_chars) {
 			out += "…";
 			break;
 		}
-		out.push_back(static_cast<char>(c));
-		// Count UTF-8 code points, not bytes.
-		if ((c & 0xc0) != 0x80)
-			++chars;
+		out.append(text.substr(i, length));
+		++chars;
+		i += length;
 	}
 	return out;
 }

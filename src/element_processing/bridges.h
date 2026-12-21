@@ -61,6 +61,8 @@ struct RailDeckInfo
 	RailDeckKind kind = RailDeckKind::Level;
 	int level_y = 0;
 	std::vector<int> ys;
+	// Per centerline cell, a mapped cable span carries the track from above.
+	std::vector<bool> hung;
 	bool start_is_boundary = true;
 	bool end_is_boundary = true;
 };
@@ -154,6 +156,12 @@ public:
 			const WorldEditor *editor = nullptr);
 
 	std::optional<int> deck_y_at(int x, int z) const;
+	// Lowest and highest structural surface of the lane deck at a cell. Rail-only
+	// decks and the fill between separate lanes are not part of this span.
+	std::optional<std::pair<int, int>> lane_span_at(int x, int z) const;
+	std::optional<int> rail_deck_at(int x, int z) const;
+	std::optional<int> curb_at(int x, int z) const;
+	std::optional<int> fill_at(int x, int z) const;
 	std::optional<std::pair<std::pair<int, int>, int>> nearest_deck_cell(
 			int x, int z, int radius) const;
 	std::optional<std::pair<std::pair<int, int>, int>> nearest_railing(
@@ -195,6 +203,7 @@ private:
 	std::unordered_map<std::pair<int, int>, int, PairHash> deck_low_y_;
 	std::unordered_map<std::pair<int, int>, int, PairHash> railings_;
 	std::unordered_map<std::pair<int, int>, int, PairHash> rail_deck_y_;
+	std::unordered_set<std::pair<int, int>, PairHash> fills_;
 	std::unordered_map<std::pair<int, int>, std::pair<std::uint64_t, int>, PairHash>
 			rail_tracks_;
 	std::unordered_set<std::pair<int, int>, PairHash> grade_crossings_;

@@ -623,78 +623,71 @@ void draw_lights(WorldEditor &editor, const LightSpan &span)
 	using namespace block_definitions;
 	const int ground = std::max(editor.get_ground_level(span.a.first, span.a.second),
 			editor.get_ground_level(span.b.first, span.b.second));
-	const auto wall_at = [&](Point end, Point into, int y) {
-		const auto block = editor.get_block_absolute(
-				end.first + into.first, y, end.second + into.second);
-		return block && *block != AIR;
+	const Point step{(span.b.first - span.a.first) < 0
+							 ? -1
+							 : ((span.b.first - span.a.first) > 0 ? 1 : 0),
+			(span.b.second - span.a.second) < 0
+					? -1
+					: ((span.b.second - span.a.second) > 0 ? 1 : 0)};
+	const int length = std::abs(span.a.first - span.b.first) +
+					   std::abs(span.a.second - span.b.second);
+	const auto cell = [&](int i) {
+		return Point{span.a.first + step.first * i, span.a.second + step.second * i};
+	};
+	const auto solid = [&](Point p, int y) {
+		const auto block = editor.get_block_absolute(p.first, y, p.second);
+		if (!block || *block == AIR)
+			return false;
+		const auto name = editor.block_name(*block);
+		return !name || !name->ends_with("_leaves");
+	};
+	const auto holds = [&](Point p, int y) {
+		const auto block = editor.get_block_absolute(p.first, y, p.second);
+		if (!block || *block == AIR || !connected_blocks::whole_block(*block, editor))
+			return false;
+		const auto name = editor.block_name(*block);
+		return !name || name->find("glass") == std::string::npos;
+	};
+	const Point wall_a{
+			span.a.first + span.into_a.first, span.a.second + span.into_a.second};
+	const Point wall_b{
+			span.b.first + span.into_b.first, span.b.second + span.into_b.second};
+	const auto run = [&](int y) -> std::optional<std::pair<int, int>> {
+		if (!holds(wall_a, y) || !holds(wall_b, y))
+			return std::nullopt;
+		const int edge = std::min(2, length);
+		std::optional<int> lo, hi;
+		for (int i = 0; i <= edge; ++i)
+			if (!solid(cell(i), y)) {
+				lo = i;
+				break;
+			}
+		for (int i = length; i >= length - edge; --i)
+			if (!solid(cell(i), y)) {
+				hi = i;
+				break;
+			}
+		if (lo && hi && *hi - *lo >= 2)
+			return std::pair{*lo, *hi};
+		return std::nullopt;
 	};
 	int y = ground + 9;
-	while (y >= ground + 6 &&
-			!(wall_at(span.a, span.into_a, y) && wall_at(span.b, span.into_b, y)))
-		--y;
-	if (y < ground + 6)
+	std::optional<std::pair<int, int>> bounds;
+	for (; y >= ground + 6; --y)
+		if ((bounds = run(y)))
+			break;
+	if (!bounds)
 		return;
-	const double length = std::abs(span.a.first - span.b.first) +
-						  std::abs(span.a.second - span.b.second);
-	const double sag = length > 12.0 && y >= ground + 7 ? 2.0 : 1.0;
-	const auto point = [&](double t) {
-		return structure_kit::Point3{
-				span.a.first + 0.5 + (span.b.first - span.a.first) * t,
-				y + 0.5 - sag * 4.0 * t * (1.0 - t),
-				span.a.second + 0.5 + (span.b.second - span.a.second) * t};
-	};
-	std::vector<std::pair<std::array<int, 3>, std::uint8_t>> cells;
-	constexpr int pieces = 8;
-	for (int i = 0; i < pieces; ++i)
-		for (const auto &cell : structure_kit::line_cells(
-					 point(double(i) / pieces), point(double(i + 1) / pieces)))
-			if (cells.empty() || cells.back().first != cell.first)
-				cells.push_back(cell);
-	if (cells.empty())
-		return;
-	size_t middle = 0;
-	for (size_t i = 0; i < cells.size(); ++i)
-		if (cells[i].second != 1 &&
-				std::abs(static_cast<std::int64_t>(i) -
-						 static_cast<std::int64_t>(cells.size() / 2)) <
-						std::abs(static_cast<std::int64_t>(middle) -
-								 static_cast<std::int64_t>(cells.size() / 2)))
-			middle = i;
-	const std::array<std::pair<Point, const char *>, 2> along =
-			span.into_a.first ? std::array{std::pair{Point{1, 0}, "east"},
-										std::pair{Point{-1, 0}, "west"}}
-							  : std::array{std::pair{Point{0, 1}, "south"},
-										std::pair{Point{0, -1}, "north"}};
-	std::vector<bool> hangs(cells.size(), false);
-	int links = 0;
-	for (std::size_t i = 0; i < cells.size(); ++i) {
-		if (cells[i].second == 1)
-			continue;
-		++links;
-		if ((i == middle && length >= 6.0) ||
-				(links % 3 == 2 && (i > middle ? i - middle : middle - i) > 2))
-			hangs[i] = true;
-	}
-	for (std::size_t i = 0; i < cells.size(); ++i) {
-		const auto &[coord, axis] = cells[i];
-		const auto [x, cy, z] = coord;
-		const bool hang = hangs[i];
-		const Block chain = hang || axis == 1 ? CHAIN_Y : axis == 2 ? CHAIN_Z : CHAIN_X;
-		editor.set_block_absolute(chain, x, cy, z);
-		if (!hang || editor.get_block_absolute(x, cy, z) != std::optional<Block>(CHAIN_Y))
-			continue;
-		editor.set_block_with_properties_absolute(
-				structure_kit::with_props(LANTERN, {{"hanging", "true"}}), x, cy - 1, z);
-		if (i == middle) {
-			for (const auto &[dir, facing] : along)
-				editor.set_block_with_properties_absolute(
-						structure_kit::with_props(END_ROD, {{"facing", facing}}),
-						x + dir.first, cy - 1, z + dir.second);
-			if (cy - 2 >= ground + 4)
-				editor.set_block_with_properties_absolute(
-						structure_kit::with_props(END_ROD, {{"facing", "down"}}), x,
-						cy - 2, z);
-		}
+	const Block link = step.first ? CHAIN_X : CHAIN_Z;
+	for (int i = bounds->first; i <= bounds->second; ++i) {
+		const auto [x, z] = cell(i);
+		if (std::min(i, length - i) % 2 == 1)
+			editor.set_block_with_properties_absolute(
+					structure_kit::with_props(
+							END_ROD, {{"facing", step.first ? "east" : "south"}}),
+					x, y, z);
+		else
+			editor.set_block_absolute(link, x, y, z);
 	}
 }
 
@@ -1079,6 +1072,12 @@ bool undergrowth(const WorldEditor &editor, int x, int y, int z)
 void draw_tree(WorldEditor &editor, int x, int z, int height, std::uint64_t seed)
 {
 	const int radius = tree_radius(height);
+	const int clear_radius = radius + 1;
+	for (int dz = -clear_radius; dz <= clear_radius; ++dz)
+		for (int dx = -clear_radius; dx <= clear_radius; ++dx)
+			if (dx * dx + dz * dz <= clear_radius * clear_radius + clear_radius &&
+					editor.in_drawn(x + dx, z + dz))
+				return;
 	int base = std::numeric_limits<int>::min();
 	for (int dz = -1; dz <= 1; ++dz)
 		for (int dx = -1; dx <= 1; ++dx)

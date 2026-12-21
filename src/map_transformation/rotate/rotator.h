@@ -3,6 +3,7 @@
 #include <utility>
 #include <vector>
 #include <string>
+#include <optional>
 
 #include "../../floodfill_cache.h"
 #include "../operator.h"
@@ -14,6 +15,10 @@ void rotate_world(double angle_degrees, std::vector<ProcessedElement> &elements,
 		cartesian::XZBBox &xzbbox);
 void rotate_world(double angle_degrees, std::vector<ProcessedElement> &elements,
 		cartesian::XZBBox &xzbbox, Ground &ground);
+/// Rotate OSM and ground, placing the resulting ground on `onto` when supplied.
+void rotate_world_onto(double angle_degrees, std::vector<ProcessedElement> &elements,
+		cartesian::XZBBox &xzbbox, Ground &ground,
+		std::optional<cartesian::XZBBoxRect> onto);
 
 struct Rotator : map_transformation::Operator
 {
@@ -32,6 +37,6 @@ std::pair<int, int> rotate_xz_point(
 // overload rotate_world(..., ground).
 void rotate_world_with_ground(double angle_degrees,
 		std::vector<ProcessedElement> &elements, cartesian::XZBBox &xzbbox,
-		Ground &ground);
+		Ground &ground, std::optional<cartesian::XZBBoxRect> onto = std::nullopt);
 
 }

@@ -15,6 +15,10 @@
 
 namespace arnis
 {
+namespace geographic
+{
+class LLBBox;
+}
 namespace building_values
 {
 inline constexpr std::string_view ENTRY = "arnis:entry";
@@ -23,12 +27,16 @@ struct EntryDrawing
 {
 	std::string id;
 	std::string name;
+	// Sanitized attribution text, joined as the entries list presents it.
+	std::string credits;
 	std::vector<std::pair<std::string, std::uint64_t>> replaces;
 	double lat{};
 	double lon{};
 	double turn{};
 	std::array<std::int32_t, 3> size{};
 	std::array<std::int32_t, 3> origin{};
+	bool levelled{};
+	std::vector<std::string> blocks;
 	std::string url;
 	std::string sha256;
 	std::uint64_t bytes{};
@@ -46,6 +54,7 @@ struct EntryRelief
 {
 	std::string id;
 	std::string name;
+	std::string credits;
 	std::vector<std::pair<std::string, std::uint64_t>> replaces;
 	double lat{};
 	double lon{};
@@ -119,6 +128,8 @@ struct EntryReliefPlan
 	std::size_t wall_columns{}, shown_columns{}, left_out_open{};
 	std::size_t steps{}, steps_of_two{}, torn_rows{};
 	bool exact{};
+	// Union of the world columns written by the relief strip and raised parts.
+	std::vector<std::pair<int, int>> columns() const;
 };
 
 struct EntryReliefPiece
@@ -144,11 +155,20 @@ struct EntryReliefAsset
 /// Listed entry drawings present in raw OSM input. A missing rotation means the run's
 /// turn has not yet been settled (for example by street alignment), so every turn is kept.
 std::vector<EntryDrawing> entry_drawings_in(const osm_parser::RawOsmDocument &data,
-		const std::filesystem::path &entries_seed, std::optional<double> rotation);
+		const std::filesystem::path &entries_seed, std::optional<double> rotation,
+		const geographic::LLBBox *area = nullptr,
+		const std::filesystem::path *pinned_dir = nullptr,
+		bool pin_unknown_squares = true);
 std::vector<EntryDrawing> entry_drawings_in(const std::vector<ProcessedElement> &elements,
-		const std::filesystem::path &entries_seed, std::optional<double> rotation);
+		const std::filesystem::path &entries_seed, std::optional<double> rotation,
+		const geographic::LLBBox *area = nullptr,
+		const std::filesystem::path *pinned_dir = nullptr,
+		bool pin_unknown_squares = true);
 std::vector<EntryRelief> entry_reliefs_in(const std::vector<ProcessedElement> &elements,
-		const std::filesystem::path &entries_seed);
+		const std::filesystem::path &entries_seed,
+		const geographic::LLBBox *area = nullptr,
+		const std::filesystem::path *pinned_dir = nullptr,
+		bool pin_unknown_squares = true);
 // Relief front geometry helpers ported from entries/relief/lay.rs. Coordinates
 // are world X/Z in blocks; span is in metres along the listed front.
 double entry_relief_off_grid(std::pair<double, double> a, std::pair<double, double> b);
@@ -194,7 +214,10 @@ public:
 	static std::optional<Run> load_for_elements(
 			const std::optional<std::filesystem::path> &path,
 			const std::filesystem::path &entries_path,
-			const std::vector<ProcessedElement> &elements, bool include_entries = true);
+			const std::vector<ProcessedElement> &elements, bool include_entries = true,
+			const geographic::LLBBox *area = nullptr,
+			const std::filesystem::path *pinned_dir = nullptr,
+			bool pin_unknown_squares = true);
 	void apply_map(
 			std::vector<ProcessedElement> &elements, WorldEditor &editor, double scale);
 	void apply_measured(std::vector<ProcessedElement> &elements, WorldEditor &editor);

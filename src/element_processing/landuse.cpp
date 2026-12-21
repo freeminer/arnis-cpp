@@ -550,9 +550,8 @@ static void generate_landuse_area(WorldEditor &editor, ProcessedWay const &eleme
 				editor.check_for_block(x, 0, z,
 						std::optional<std::vector<Block>>{
 								std::vector<Block>{GRASS_BLOCK}}) &&
-				(!has_land_cover || cover == land_cover::LC_GRASSLAND ||
-						cover == land_cover::LC_BUILT_UP ||
-						cover == land_cover::LC_CROPLAND))
+				land_cover::mown_cover(has_land_cover ? std::optional<std::uint8_t>(cover)
+													  : std::nullopt))
 			editor.mark_ground(GroundMark::Lawn, x, z);
 
 		// Scatter only on the owning tile and never on land-cover water. The
