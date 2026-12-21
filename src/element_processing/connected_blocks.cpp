@@ -67,7 +67,7 @@ bool joins_with_editor(
 		   (!bars_or_pane(own, &editor) && fence_gate(neighbour, &editor));
 }
 
-bool whole_block(const Block &block, const WorldEditor &editor)
+bool whole_block_impl(const Block &block, const WorldEditor &editor)
 {
 	static constexpr std::array<std::string_view, 24> partial_ends = {"_slab", "_stairs",
 			"_wall", "_fence", "_fence_gate", "_pane", "_door", "_trapdoor", "_sign",
@@ -98,7 +98,7 @@ std::array<bool, 4> tie_run_ends(
 {
 	const auto solid = [&](int dx, int dz) {
 		const auto block = editor.get_block_absolute(x + dx, y, z + dz);
-		return block && whole_block(*block, editor);
+		return block && whole_block_impl(*block, editor);
 	};
 	const auto [north, south, east, west] = sides;
 	return {north || (south && solid(0, -1)), south || (north && solid(0, 1)),
@@ -130,6 +130,10 @@ void refresh(WorldEditor &e, const Block &b, int x, int y, int z)
 	e.set_block_with_properties_absolute(
 			joined, x, y, z, std::optional<std::vector<Block>>{{b}}, std::nullopt);
 }
+}
+bool whole_block(const Block &block, const WorldEditor &editor)
+{
+	return whole_block_impl(block, editor);
 }
 bool joins(const Block &own, const Block &neighbour)
 {
