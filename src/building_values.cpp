@@ -2538,7 +2538,13 @@ std::vector<EntryRelief> entry_reliefs_in(const std::vector<ProcessedElement> &e
 		// even if this pass has no usable relief for it.
 		claimed_entries.insert(id);
 		claimed_replacements.insert(replacement_keys.begin(), replacement_keys.end());
-		const auto &relief = entry["relief"];
+		// An entry without a relief only claims its replacements above. The read
+		// only key access must not be used for a missing key: without assertions
+		// it returns an invalid reference.
+		const auto relief_found = entry.find("relief");
+		if (relief_found == entry.end())
+			continue;
+		const auto &relief = *relief_found;
 		if (!relief.contains("level") || !relief["level"].is_number_unsigned() ||
 				relief["level"].get<unsigned>() > 1)
 			continue;
