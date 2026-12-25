@@ -1129,27 +1129,58 @@ void main() {
       if (ins.top) boxes.push({ left: w / 2 - 100, top: 0, right: w / 2 + 100, bottom: ins.top });
       if (ins.bottom) boxes.push({ left: 0, top: h - ins.bottom, right: w, bottom: h });
     }
-    const fits = (x, y) => x - br >= 10 && x + br <= w - 10 && y - br >= 10 && y + br + 34 <= h - 10 &&
-      !boxes.some((b) => x + br + 8 > b.left && x - br - 8 < b.right && y + br + 34 > b.top && y - br - 8 < b.bottom);
+    // Where its middle may be, with its label: inside the window, and not inside any of the boxes.
+    const inside = { left: br + 10, top: br + 10, right: w - br - 10, bottom: h - br - 44 };
+    const taken = boxes.map((b) => ({ left: b.left - br - 8, top: b.top - br - 34, right: b.right + br + 8, bottom: b.bottom + br + 8 }));
+    // From and to which distance the line out from the globe's middle runs through a box.
+    const through = (b, ux, uy) => {
+      let from = -Infinity, to = Infinity;
+      for (const [u, lo, hi] of [[ux, b.left - cx, b.right - cx], [uy, b.top - cy, b.bottom - cy]]) {
+        if (Math.abs(u) < 1e-9) {
+          if (lo >= 0 || hi <= 0) return null;
+          continue;
+        }
+        from = Math.max(from, Math.min(lo / u, hi / u));
+        to = Math.min(to, Math.max(lo / u, hi / u));
+      }
+      return from < to ? { from, to } : null;
+    };
     const near = r + br * 2;
+    const far = Math.max(reach, near);
+    // Out as far as wanted, or as far as there is room; null without any at this angle. Worked out,
+    // not tried in steps: those hit a narrow gap in one frame and miss it in the next.
+    const farthest = (turn) => {
+      const ux = Math.cos(a + turn * RAD), uy = Math.sin(a + turn * RAD);
+      const room = through(inside, ux, uy);
+      if (!room) return null;
+      let d = Math.min(far, room.to);
+      const hits = taken.map((b) => through(b, ux, uy)).filter(Boolean);
+      for (let hit; (hit = hits.find((s) => d > s.from && d < s.to));) d = hit.from;
+      return d >= Math.max(near, room.from) ? d : null;
+    };
+    const at = (turn, d) => ({ x: cx + Math.cos(a + turn * RAD) * d, y: cy + Math.sin(a + turn * RAD) * d });
     const prev = memo && typeof memo.turn === 'number' ? memo.turn : 0;
     const cost = (turn) => Math.abs(turn) + 0.5 * Math.abs(turn - prev);
     const turns = [];
-    for (let turn = -180; turn <= 180; turn += 5) turns.push(turn);
+    for (let turn = -180; turn <= 180; turn++) turns.push(turn);
+    // Where it was on the screen last time, which may be in a gap between two of them.
+    if (memo && typeof memo.a === 'number') turns.push(wrapLng(prev - (a - memo.a) / RAD));
+    if (memo) memo.a = a;
     turns.sort((p, q) => cost(p) - cost(q));
     for (const turn of turns) {
-      const t = a + turn * RAD;
-      // Out as far as wanted, or as far as the window allows.
-      for (let d = Math.max(reach, near); d >= near; d -= 4) {
-        const x = cx + Math.cos(t) * d, y = cy + Math.sin(t) * d;
-        if (fits(x, y)) {
-          if (memo) memo.turn = turn;
-          return { x, y };
-        }
+      if (farthest(turn) === null) continue;
+      // Back towards its real direction as far as there is room, so it moves evenly with the globe
+      // instead of from one of these angles to the next.
+      let good = turn, bad = turn - Math.sign(turn) * Math.min(1, Math.abs(turn));
+      for (let i = 0; i < 12 && good !== bad; i++) {
+        const mid = (good + bad) / 2;
+        if (farthest(mid) === null) bad = mid; else good = mid;
       }
+      if (memo) memo.turn = good;
+      return at(good, farthest(good));
     }
     if (memo) memo.turn = 0;
-    return { x: cx + Math.cos(a) * reach, y: cy + Math.sin(a) * reach };
+    return at(0, reach);
   }
 
   // A body beside the globe eases to a new spot instead of jumping there: as the globe turns, as
@@ -1516,7 +1547,13 @@ void main() {
       return true;
     }
 
+    // Where a body is first seen: the Earth from above the computer's part of it.
+    function landing(body) {
+      return body === 'earth' && home ? [home.lng, home.lat] : (BODIES[body].center || [10, 30]);
+    }
+
     // opening: 'intro' flies in from deep space, 'still' starts there (reduced motion).
+    // A body picked on the flat map starts as its whole globe too, as it does after a flight.
     function show(opening) {
       if (active || !enabled()) return;
       const intro = opening === 'intro';
@@ -1525,6 +1562,13 @@ void main() {
       if (opts.body() !== 'earth' && loaded[pic] !== true) {
         asset(pic).then((p) => { if (p && lmap.getZoom() <= LEAFLET_GLOBE_AT) show(opening); });
         return;
+      }
+      const picked = !opening && opts.body() !== (globe ? globe.body : 'earth');
+      if (picked) {
+        const at = landing(opts.body());
+        busy = true;
+        lmap.setView([at[1], at[0]], LEAFLET_GLOBE_AT, { animate: false });
+        busy = false;
       }
       const c = lmap.getCenter().wrap();
       const z = lmap.getZoom() - 1;
@@ -1560,6 +1604,12 @@ void main() {
           globe.map.once('moveend', () => { atRest = true; idle(); });
         };
         if (globe.map.loaded()) setTimeout(go, 500); else globe.map.once('load', () => setTimeout(go, 500));
+      } else if (picked) {
+        const f = restFrame();
+        const rest = zoomForDisc(globe.map, f.r, center[1]);
+        globe.map.jumpTo({ zoom: rest + 0.25, padding: padFor(f) });
+        globe.map.easeTo({ zoom: rest, duration: reduced ? 0 : 700, easing: ease });
+        globe.map.once('moveend', () => { atRest = true; });
       } else if (!opening) {
         // A short pull back into space while it fades in.
         globe.map.easeTo({ zoom: z, duration: reduced ? 0 : 700, easing: ease });
@@ -1601,7 +1651,7 @@ void main() {
       // It arrives a little smaller than it rests, then settles in.
       const rest = restFrame();
       const finalR = rest.r * 0.82;
-      const dest = to === 'earth' && home ? [home.lng, home.lat] : (BODIES[to].center || [10, 30]);
+      const dest = landing(to);
       const sunView = sprite ? sprite.sunView : [-0.48, 0.42, 0.8];
       const t = {
         out: 0,

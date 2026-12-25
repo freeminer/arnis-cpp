@@ -14,6 +14,11 @@
   <script>
     // The Globe theme: the map's box is space before its frame paints, not grey (globe.css).
     try {
+      // Everyone starts on the globe once, also those with another map saved. A map picked after that stays.
+      if (localStorage.getItem('arnis-globe-start') === null) {
+        localStorage.setItem('arnis-globe-start', '1');
+        localStorage.removeItem('selectedTileTheme');
+      }
       var theme = localStorage.getItem('selectedTileTheme');
       if (!theme || theme === 'globe') document.documentElement.classList.add('globe-boot');
     } catch (e) { /* grey as before */ }
@@ -29,8 +34,17 @@
   <script>
     // The page's layout before its first paint, so Classic never shows for a moment (main.js applyStoredLayout).
     (function () { try {
-      var layout = (JSON.parse(localStorage.getItem('arnis-settings') || '{}').values || {})['layout-select'];
-      if (layout !== 'classic') document.body.classList.add('map-first');
+      var saved = JSON.parse(localStorage.getItem('arnis-settings') || '{}');
+      var values = saved.values || {};
+      // Everyone starts in Explorer once, also those who had picked Classic by 3.5.0. Picked again, Classic stays.
+      if (localStorage.getItem('arnis-explorer-start') === null) {
+        if (values['layout-select'] === 'classic') {
+          delete values['layout-select'];
+          localStorage.setItem('arnis-settings', JSON.stringify(saved));
+        }
+        localStorage.setItem('arnis-explorer-start', '1');
+      }
+      if (values['layout-select'] !== 'classic') document.body.classList.add('map-first');
     } catch (e) { /* main.js sets it */ } })();
   </script>
   <!-- Icon sprite for the settings page and the dialogs, drawn in the same
@@ -1969,7 +1983,7 @@
                     <svg class="icon setting-icon" aria-hidden="true"><use href="#i-signpost"></use></svg>
                     <span class="setting-text">
                       <span class="setting-heading">
-                        <span data-localize="meld_road_detail">Road Detail</span><span class="tooltip-icon" data-preview-seg="road-detail" data-tooltip-key="meld_road_detail_tip" data-tooltip="Max builds every marking and way as mapped. Clean removes lane dividers except on one-way roads wider than 5 blocks, every line on service and pedestrian ways and roads under 4 blocks wide, and paints crossing bars 2 blocks apart. Compact is Clean with longer dashes, and also leaves out footways, paths, cycleways, steps, tracks, crossings and minor service roads such as parking aisles and driveways.">?</span>
+                        <span data-localize="meld_road_detail">Road Detail</span><span class="tooltip-icon" data-preview-seg="road-detail" data-tooltip-key="meld_road_detail_tip" data-tooltip="Max builds every marking and way as mapped. Clean removes edge lines, lane dividers except on one-way roads wider than 5 blocks, every line on service and pedestrian ways and roads under 4 blocks wide, and paints crossing bars 2 blocks apart. Compact is Clean with longer dashes, and also leaves out footways, paths, cycleways, steps, tracks, crossings and minor service roads such as parking aisles and driveways.">?</span>
                       </span>
                       <span class="setting-desc" data-localize="meld_road_detail_desc">How many road markings and minor roads to build.</span>
                     </span>
@@ -2454,6 +2468,24 @@
       </div>
     </section>
 
+    <!-- GitHub's film about Arnis: found in Munich's Olympiapark on the map, or offered once (main.js offerFilm) -->
+    <section id="film-card" class="prompt-card" role="dialog" aria-labelledby="film-card-title" hidden>
+      <button type="button" class="film-card-still" onclick="watchFilm()" aria-label="Watch the film" data-localize-aria-label="film_watch">
+        <img src="./images/github-film.jpg" alt="" width="640" height="360">
+        <svg class="film-card-play" viewBox="0 0 48 48" aria-hidden="true"><circle cx="24" cy="24" r="24"/><path d="M19 14.5v19l15-9.5z"/></svg>
+        <span class="film-card-length">1:50</span>
+      </button>
+      <h2 id="film-card-title" data-localize="film_title">GitHub made a film about Arnis</h2>
+      <p data-localize="film_text">Just under two minutes, shot in Munich.</p>
+      <div class="tour-actions">
+        <button type="button" class="tour-link" onclick="closeFilmCard()" data-localize="discord_modal_dismiss">No thanks</button>
+        <button type="button" class="tour-primary" onclick="watchFilm()">
+          <svg class="icon" aria-hidden="true"><use href="#i-external"></use></svg>
+          <span data-localize="film_watch">Watch the film</span>
+        </button>
+      </div>
+    </section>
+
     <!-- One World: asks before chunks already in the world are generated again -->
     <div id="one-world-confirm-modal" class="modal" style="display: none;">
       <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="one-world-confirm-title" tabindex="-1">
@@ -2552,6 +2584,13 @@
       <a href="https://github.com/louis-e/arnis" target="_blank" rel="noopener noreferrer" class="footer-link" data-localize="footer_text">
         © {year} Arnis v{version} by louis-e
       </a>
+      <!-- A newer release is out (main.js renderUpdateNotice): the whole sentence in Classic, the short
+           one in place of the line above in Explorer. -->
+      <button type="button" id="update-notice" class="update-notice" aria-haspopup="dialog" hidden>
+        <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
+        <span class="update-notice-short"></span>
+        <span class="update-notice-full"></span>
+      </button>
     </footer>
   </main>
 </body>

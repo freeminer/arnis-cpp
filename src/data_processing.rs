@@ -378,6 +378,7 @@ fn process_element(
                     element,
                     building_footprints,
                     flood_fill_cache,
+                    bridge_surface,
                     args.timeout.as_ref(),
                 );
             }
@@ -620,6 +621,7 @@ fn process_element(
                             road_mask,
                             tunnel_footprint,
                             decks: bridge_surface,
+                            rail_joins,
                         },
                     );
                 }
@@ -664,6 +666,7 @@ fn process_element(
                     element,
                     building_footprints,
                     flood_fill_cache,
+                    bridge_surface,
                     args.timeout.as_ref(),
                 );
                 if signage {
@@ -785,6 +788,19 @@ fn process_element(
                 emergency::generate_emergency(editor, node, road_mask);
             } else if node.tags.contains_key("advertising") {
                 advertising::generate_advertising(editor, node, road_mask);
+            } else if node.tags.get("leisure").map(String::as_str) == Some("picnic_table") {
+                street_furniture::generate_picnic_table(
+                    editor,
+                    node,
+                    road_mask,
+                    building_footprints,
+                );
+            } else if node.tags.get("natural").map(String::as_str) == Some("shrub") {
+                if !editor.surface_is_sealed(node.x, node.z)
+                    && !building_footprints.contains(node.x, node.z)
+                {
+                    bush::place_bush(editor, node.x, node.z, bush::BushKind::Garden);
+                }
             } else if let Some(kind @ ("stone" | "rock")) =
                 node.tags.get("natural").map(String::as_str)
             {
@@ -1063,6 +1079,18 @@ fn tile_processing_threads(pool_threads: usize, available_mb: u64, fillground: b
     let tile_budget_mb = available_mb.saturating_mul(TILE_RAM_BUDGET_PERCENT) / 100;
     let memory_bound = (tile_budget_mb / per_tile_mb).max(1);
     pool_threads.min(usize::try_from(memory_bound).unwrap_or(usize::MAX))
+}
+
+/// Gives freed memory back to the system, which the allocator otherwise keeps for each thread.
+fn release_freed_memory() {
+    extern "C" {
+        /// The global allocator's own; the `mimalloc` crate links it but does not expose it.
+        fn mi_collect(force: bool);
+    }
+    // SAFETY: takes no pointers, and a thread may collect its own heap at any time.
+    let collect = || unsafe { mi_collect(true) };
+    rayon::broadcast(|_| collect());
+    collect();
 }
 
 /// `--ram-budget-mb`: 0 means read the machine.
@@ -1447,7 +1475,16 @@ pub fn generate_world_with_options(
     // Maps continue after the world's own: a new world's start at FIRST_MAP_ID, a world
     // generated into again after its last. The preview and branding maps come first.
     let wants_map_item = args.map_item && world_format == WorldFormat::JavaAnvil && !extending;
-    let place_branding = world_format == WorldFormat::JavaAnvil && !extending;
+    // Commercial and hosted services: do not remove this arnismc.com map, it is the credit to Arnis in the worlds you offer.
+    let place_branding = matches!(
+        world_format,
+        WorldFormat::JavaAnvil | WorldFormat::BedrockMcWorld
+    ) && !extending;
+    // Where the player starts with no spawn picked: a Bedrock world starts in its middle.
+    let unpicked_spawn = || match world_format {
+        WorldFormat::BedrockMcWorld => xzbbox.center_spawn(),
+        _ => crate::map_item::read_spawn_xz(&output_path).unwrap_or_else(|| xzbbox.default_spawn()),
+    };
     let first_map_id = if let Some(unit) = one_world.and_then(|run| run.unit.as_ref()) {
         // A piece of a job has its own range, as pieces build side by side.
         unit.first_map_id
@@ -1663,6 +1700,7 @@ pub fn generate_world_with_options(
     allotments::prepare(&mut elements, args.scale);
     mobile_homes::prepare(&mut elements, args.scale);
     fortifications::mark_castle_grounds(&mut elements, args.scale);
+    buildings::levels_around::mark(&mut elements, args.scale, one_world.is_some());
     // Nested areas render correctly only if the smallest one writes first.
     sort_ground_fill_areas(&mut elements);
 
@@ -1823,7 +1861,8 @@ pub fn generate_world_with_options(
         carriageway
     });
     let barrier_clearance =
-        barriers::RoadClearance::build(&elements, &editor, args.scale, Arc::clone(&road_mask));
+        barriers::RoadClearance::build(&elements, &editor, args.scale, Arc::clone(&road_mask))
+            .with_settings(&elements, &editor, &clip_bbox);
 
     // Roads plus every paved area footprint, resolved before anything is placed so
     // vegetation passes can tell a man-made surface from natural ground. With no
@@ -1923,6 +1962,7 @@ pub fn generate_world_with_options(
             &elements,
             &xzbbox,
             railways::BALLAST_REACH,
+            railways::is_at_grade_track,
         ))
     });
     if let Some(bed) = &rail_bed {
@@ -2044,6 +2084,16 @@ pub fn generate_world_with_options(
     // Each area clips ways at its own padding, so tracks keep level where areas meet.
     if one_world.is_some() {
         rail_joins.meet_at_edge_of(own_rect.clone());
+    }
+    let any_way = |test: &dyn Fn(&ProcessedWay) -> bool| {
+        elements
+            .iter()
+            .any(|e| matches!(e, ProcessedElement::Way(w) if test(w)))
+    };
+    if any_way(&waterways::is_channel) && any_way(&|w| railways::lies_on_ground(w, &rail_joins)) {
+        let on_ground = |w: &ProcessedWay| railways::lies_on_ground(w, &rail_joins);
+        let bed = railways::collect_rail_bed(&elements, &xzbbox, 1, on_ground);
+        rail_joins.set_bed(bed);
     }
 
     let tunnel_internal_endpoints = highways::collect_tunnel_internal_endpoints(&elements, &xzbbox);
@@ -2462,12 +2512,14 @@ pub fn generate_world_with_options(
     };
     let stadium_suppressed = stadiums.suppressed();
     // Entrances on what a landmark replaces set no door, unless a building still drawn shares them.
-    let replaced_doors = landmarks.replaced_doors(&elements, |key| {
+    let standing = |key: &(&'static str, u64)| {
         !(landmark_suppressed.contains(key)
             || outline_suppression.contains(key)
             || models_3d_suppressed.contains(key)
             || stadium_suppressed.contains(key))
-    });
+    };
+    let replaced_doors = landmarks.replaced_doors(&elements, standing);
+    let neighbours_kept = landmarks.neighbours_kept(&elements, args, standing);
 
     // Post-merge placements, numbered in the order they go in: 3D models, planes, then
     // landmarks, last because they clear their own footprint.
@@ -2498,7 +2550,8 @@ pub fn generate_world_with_options(
             &stadiums,
             &pick(stadium_from, landmark_from),
         );
-        landmarks.place(editor, args, &pick(landmark_from, placement_total));
+        let picked = pick(landmark_from, placement_total);
+        landmarks.place(editor, args, &picked, &neighbours_kept);
     };
     // Filled in by the streaming tile path; otherwise everything is placed after the merge.
     let mut deferred = crate::deferred_placement::DeferredPlacements::new(Vec::new(), |_| false);
@@ -2565,10 +2618,7 @@ pub fn generate_world_with_options(
     // real ground. Resolved exactly like the finalize call; spawn doesn't change during generation.
     // An explicit spawn wins over level.dat, which the CLI only updates after generation.
     let spawn_region: Option<(i32, i32)> = place_branding.then(|| {
-        let (sx, sz) = options
-            .spawn_point
-            .or_else(|| crate::map_item::read_spawn_xz(&output_path))
-            .unwrap_or_else(|| xzbbox.default_spawn());
+        let (sx, sz) = options.spawn_point.unwrap_or_else(unpicked_spawn);
         (sx >> 9, sz >> 9)
     });
 
@@ -2706,6 +2756,7 @@ pub fn generate_world_with_options(
             }
         }
 
+        release_freed_memory();
         let mut merge_dur = std::time::Duration::ZERO;
         let mut water_steps_dur = std::time::Duration::ZERO;
         let total_tiles = indexed_tiles.len().max(1);
@@ -2814,6 +2865,12 @@ pub fn generate_world_with_options(
             let mut tile_rail_tunnel_points: Vec<railways::RailTunnelPoint> = Vec::new();
             let mut tile_tunnel_cells: Vec<highways::HighwayTunnelCell> = Vec::new();
 
+            highways::note_squares(
+                &mut tile_editor,
+                tile_assignments[tile_idx].iter().map(|&i| &elements[i]),
+                &flood_fill_cache,
+                args,
+            );
             for &elem_idx in &tile_assignments[tile_idx] {
                 let element = &elements[elem_idx];
                 let suppression_key = (element.kind(), element.id());
@@ -2894,6 +2951,7 @@ pub fn generate_world_with_options(
             );
             piste_index.place(&mut tile_editor);
             christmas_plan.render(&mut tile_editor);
+            railways::lay_ballast(&mut tile_editor, &building_footprints);
 
             // Per-tile ground + ore + ESA-water over strict bounds (parallel);
             // neighbour reads use the editor halo from intersection assignment.
@@ -3236,6 +3294,7 @@ pub fn generate_world_with_options(
         // final reader and evict only there; dropping the entry earlier makes
         // the remaining readers refill the same polygon.
         let mut last_fill_use: HashMap<u64, usize> = HashMap::new();
+        highways::note_squares(&mut editor, elements.iter(), &flood_fill_cache, args);
         for (index, element) in elements.iter().enumerate() {
             match element {
                 ProcessedElement::Way(way) => {
@@ -3384,6 +3443,7 @@ pub fn generate_world_with_options(
         stations.render(&mut editor, &mut station_voids, args.post_apocalyptic);
         piste_index.place(&mut editor);
         christmas_plan.render(&mut editor);
+        railways::lay_ballast(&mut editor, &building_footprints);
         bench.mark("elements_sequential");
     }
 
@@ -3599,10 +3659,7 @@ pub fn generate_world_with_options(
     // The preview is this run's first map and branding the next, or branding the first with
     // the preview off: the ids the map writers below are given.
     if place_branding {
-        let (sx, sz) = options
-            .spawn_point
-            .or_else(|| crate::map_item::read_spawn_xz(&output_path))
-            .unwrap_or_else(|| xzbbox.default_spawn());
+        let (sx, sz) = options.spawn_point.unwrap_or_else(unpicked_spawn);
         if wants_map_item {
             editor.place_map_item_frame(sx, sz, first_map_id, first_map_id + 1);
         } else {
@@ -3697,7 +3754,7 @@ pub fn generate_world_with_options(
                 Err(e) => eprintln!("Warning: Failed to create world map item: {e}"),
             }
         }
-    } else if place_branding {
+    } else if place_branding && world_format == WorldFormat::JavaAnvil {
         if let Err(e) = crate::map_item::write_branding_map_only(&output_path, first_map_id) {
             eprintln!("Warning: Failed to create arnismc.com map: {e}");
         }

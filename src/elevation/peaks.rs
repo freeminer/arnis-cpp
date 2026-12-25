@@ -6,12 +6,14 @@
 //! hand-off carries the tall landmark models, so the height fit leaves them room,
 //! and the tall buildings, so it can tell whether the vanilla build height holds them.
 
-use std::collections::{HashMap, HashSet};
+use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::Mutex;
 
 use crate::coordinate_system::geographic::LLBBox;
+use crate::osm_parser::{IdMap, IdSet};
 
 /// A surveyed summit.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -54,6 +56,9 @@ pub struct TerrainHints {
     pub buildings: crate::elevation::surface_model::Buildings,
 }
 
+/// The outlines generation replaces with their parts, worked out at most once for both messages.
+pub type ReplacedOutlines = OnceCell<crate::osm_parser::OutlineSuppression>;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StationHint {
     pub lat: f64,
@@ -69,6 +74,7 @@ impl TerrainHints {
         data: &crate::osm_parser::OsmData,
         args: &crate::args::Args,
         peaks: &PeakSource,
+        replaced: &ReplacedOutlines,
     ) -> Self {
         // The graded ways only matter where the steep-slope detail can run, on Mapterhorn
         // terrain. Terrain-only builds no roads but keeps the waterways.
@@ -96,7 +102,7 @@ impl TerrainHints {
                 models
             },
             tall_structures: if wants_structures(args) {
-                tall_structures_in(data, args.scale, None)
+                tall_structures_in(data, args.scale, None, replaced)
             } else {
                 Vec::new()
             },
@@ -125,11 +131,12 @@ impl TerrainHints {
         data: &crate::osm_parser::OsmData,
         args: &crate::args::Args,
         overture: &crate::overture::OvertureData,
+        replaced: &ReplacedOutlines,
     ) -> Self {
         let mut tall_structures = if overture.hints.len() == 0 {
             Vec::new()
         } else {
-            tall_structures_in(data, args.scale, Some(&overture.hints))
+            tall_structures_in(data, args.scale, Some(&overture.hints), replaced)
         };
         tall_structures.extend_from_slice(&overture.tall_structures);
         Self {
@@ -164,7 +171,7 @@ fn station_hints(data: &crate::osm_parser::OsmData) -> Vec<StationHint> {
         depth_key, is_low, is_rail_platform, tagged_surface, tagged_underground,
     };
     let elements = data.elements();
-    let ways: HashMap<u64, &[u64]> = elements
+    let ways: IdMap<&[u64]> = elements
         .iter()
         .filter(|e| e.r#type == "way")
         .filter_map(|e| Some((e.id, e.nodes.as_deref()?)))
@@ -213,12 +220,12 @@ fn station_hints(data: &crate::osm_parser::OsmData) -> Vec<StationHint> {
             .filter_map(|e| e.nodes.as_deref())
             .collect()
     };
-    let wanted_nodes: HashSet<u64> = platforms
+    let wanted_nodes: IdSet = platforms
         .iter()
         .flat_map(|p| p.1.iter().copied())
         .chain(bores.iter().flat_map(|n| n.iter().copied()))
         .collect();
-    let at: HashMap<u64, (f64, f64)> = elements
+    let at: IdMap<(f64, f64)> = elements
         .iter()
         .filter(|e| e.r#type == "node" && wanted_nodes.contains(&e.id))
         .filter_map(|e| Some((e.id, (e.lat?, e.lon?))))
@@ -330,17 +337,16 @@ pub(crate) fn may_pass_vanilla(height_m: f64, scale: f64) -> bool {
 const BORE_STEP_M: f64 = 2.0;
 
 /// Whether a way with these tags is bored as a tunnel: a road or track tagged as one, or a
-/// subway not tagged otherwise. Errs wide, as a hint only leaves room.
+/// subway mapped under the ground. Errs wide, as a hint only leaves room.
 fn is_bored(tags: &HashMap<String, String>) -> bool {
     let tunnel = tags.get("tunnel").map(String::as_str);
     let railway = tags.get("railway").map(String::as_str);
-    let subway = tags.get("subway").map(String::as_str);
     let track = matches!(
         railway,
-        Some("rail" | "light_rail" | "tram" | "narrow_gauge" | "monorail")
+        Some("rail" | "subway" | "light_rail" | "tram" | "narrow_gauge" | "monorail")
     );
     (tunnel == Some("yes") && (tags.contains_key("highway") || railway.is_some()))
-        || ((railway == Some("subway") || (track && subway == Some("yes"))) && tunnel != Some("no"))
+        || (track && crate::element_processing::railways::subway_under_ground(tags))
 }
 
 /// Points along the bored ways, and the `(lat, lon)` lines of the graded ones.
@@ -419,6 +425,7 @@ fn is_graded(tags: &HashMap<String, String>, roads: bool) -> bool {
                 "railway",
                 &[
                     "rail",
+                    "subway",
                     "light_rail",
                     "narrow_gauge",
                     "tram",
@@ -447,8 +454,8 @@ fn way_lines<const N: usize>(
     if ways.is_empty() {
         return lines;
     }
-    let wanted: HashSet<u64> = ways.iter().flat_map(|(_, w)| w.iter().copied()).collect();
-    let at: HashMap<u64, (f64, f64)> = data
+    let wanted: IdSet = ways.iter().flat_map(|(_, w)| w.iter().copied()).collect();
+    let at: IdMap<(f64, f64)> = data
         .elements()
         .iter()
         .filter(|e| e.r#type == "node" && wanted.contains(&e.id))
@@ -667,7 +674,7 @@ fn buildings(data: &crate::osm_parser::OsmData) -> crate::elevation::surface_mod
     // Building ways by their index, relations by theirs with their member ways' ids.
     let mut ways: Vec<(usize, f64)> = Vec::new();
     let mut relations: Vec<(usize, f64)> = Vec::new();
-    let mut members: HashMap<u64, Option<usize>> = HashMap::new();
+    let mut members: IdMap<Option<usize>> = IdMap::default();
     for (i, e) in elements.iter().enumerate() {
         let Some(tags) = e.tags.as_ref().filter(|t| above_ground(t)) else {
             continue;
@@ -746,7 +753,7 @@ fn buildings(data: &crate::osm_parser::OsmData) -> crate::elevation::surface_mod
     // Relations are few: their nodes in the map the ring stitching reads.
     for (i, height_m) in relations {
         let (outer, inner) = (member_nodes(i, false), member_nodes(i, true));
-        let coords: HashMap<u64, (f64, f64)> = outer
+        let coords: IdMap<(f64, f64)> = outer
             .iter()
             .chain(&inner)
             .flatten()
@@ -799,6 +806,7 @@ pub fn tall_structures_in(
     data: &crate::osm_parser::OsmData,
     scale: f64,
     overture: Option<&crate::overture::OvertureHints>,
+    replaced: &ReplacedOutlines,
 ) -> Vec<TallModel> {
     use crate::element_processing::buildings::{mapped_top_m, mapped_walls_m, HeightHint};
     use crate::element_processing::man_made::{mast_metres, top_over_roof_m};
@@ -807,7 +815,6 @@ pub fn tall_structures_in(
     let mut outlines: Vec<Outline> = Vec::new();
     let mut relations: Vec<(usize, &[crate::osm_parser::OsmMember])> = Vec::new();
     let mut masts: Vec<Mast> = Vec::new();
-    let mut replaced: Option<crate::osm_parser::OutlineSuppression> = None;
     for e in data.elements() {
         let Some(tags) = e.tags.as_ref() else {
             continue;
@@ -850,7 +857,7 @@ pub fn tall_structures_in(
         }
         // Only worked out once a tall outline turns up.
         if replaced
-            .get_or_insert_with(|| crate::osm_parser::outlines_replaced_by_parts(data))
+            .get_or_init(|| crate::osm_parser::outlines_replaced_by_parts(data))
             .contains(&(kind, e.id))
         {
             continue;
@@ -866,11 +873,11 @@ pub fn tall_structures_in(
         });
     }
     if !relations.is_empty() {
-        let members: HashSet<u64> = relations
+        let members: IdSet = relations
             .iter()
             .flat_map(|(_, m)| m.iter().filter(|m| m.r#type == "way").map(|m| m.r#ref))
             .collect();
-        let way_nodes: HashMap<u64, &[u64]> = data
+        let way_nodes: IdMap<&[u64]> = data
             .elements()
             .iter()
             .filter(|e| e.r#type == "way" && members.contains(&e.id))
@@ -892,7 +899,7 @@ pub fn tall_structures_in(
     if outlines.is_empty() && masts.is_empty() {
         return Vec::new();
     }
-    let wanted: HashSet<u64> = outlines
+    let wanted: IdSet = outlines
         .iter()
         .flat_map(|o| {
             o.outer
@@ -902,7 +909,7 @@ pub fn tall_structures_in(
         })
         .chain(masts.iter().flat_map(|m| m.nodes.iter().copied()))
         .collect();
-    let coords: HashMap<u64, (f64, f64)> = data
+    let coords: IdMap<(f64, f64)> = data
         .elements()
         .iter()
         .filter(|e| e.r#type == "node" && wanted.contains(&e.id))
@@ -911,7 +918,7 @@ pub fn tall_structures_in(
     let point = |id: &u64| coords.get(id).copied();
 
     // The highest top standing on each node, and the roofs a mast may stand on.
-    let mut node_top: HashMap<u64, f64> = HashMap::new();
+    let mut node_top: IdMap<f64> = IdMap::default();
     let mut roofs: Vec<Roof> = Vec::new();
     for outline in &outlines {
         let nodes = || {
@@ -1369,7 +1376,7 @@ fn ring_mean(grid: &[Vec<f64>], gx: f64, gy: f64, radius_m: f64, m_per_cell: f64
                 .filter(|v| v.is_finite())
         })
         .fold((0.0, 0usize), |(s, n), v| (s + v, n + 1));
-    (n > 0).then(|| sum / n as f64)
+    (n > 0).then_some(sum / n as f64)
 }
 
 /// Of `SIDES` directions out to `RELIEF_M` from a grid point, how many reach
@@ -1520,9 +1527,10 @@ mod tests {
                 {"type": "node", "id": 5, "lat": 48.01, "lon": 11.0},
                 {"type": "node", "id": 6, "lat": 48.01, "lon": 11.001},
                 {"type": "way", "id": 10, "nodes": [1, 2], "tags": {"railway": "platform"}},
-                {"type": "way", "id": 11, "nodes": [3, 4], "tags": {"railway": "subway"}},
+                {"type": "way", "id": 11, "nodes": [3, 4], "tags": {"railway": "subway", "tunnel": "yes"}},
                 {"type": "way", "id": 12, "nodes": [5, 6], "tags": {"railway": "platform"}},
-                {"type": "way", "id": 13, "nodes": [1, 2], "tags": {"railway": "platform", "tunnel": "no"}}
+                {"type": "way", "id": 13, "nodes": [1, 2], "tags": {"railway": "platform", "tunnel": "no"}},
+                {"type": "way", "id": 14, "nodes": [5, 6], "tags": {"railway": "subway"}}
             ]}"#,
         )
         .unwrap();
@@ -1557,7 +1565,7 @@ mod tests {
             ]}"#,
         )
         .unwrap();
-        let found = tall_structures_in(&data, 1.0, None);
+        let found = tall_structures_in(&data, 1.0, None, &OnceCell::new());
         let at = |lat: f64, lon: f64, height_m: f64| TallModel { lat, lon, height_m };
         // Each node keeps the tallest top standing on it, as the building stands on the
         // highest ground under it. 100 office storeys at 4 blocks each, plus the taller
@@ -1572,7 +1580,7 @@ mod tests {
             ]
         );
         // At scale 0.02 even the 541 m tower stays under 13 blocks.
-        assert!(tall_structures_in(&data, 0.02, None).is_empty());
+        assert!(tall_structures_in(&data, 0.02, None, &OnceCell::new()).is_empty());
 
         // Only a run that builds them and still picks its build height wants them.
         let hints = |extra: &[&str]| {
@@ -1580,7 +1588,8 @@ mod tests {
             let mut cmd = vec!["arnis", "--output-dir", ".", "--bbox", "1,2,3,4"];
             cmd.extend_from_slice(extra);
             let args = crate::args::Args::parse_from(cmd);
-            TerrainHints::from_osm(&data, &args, &PeakSource::none()).tall_structures
+            TerrainHints::from_osm(&data, &args, &PeakSource::none(), &OnceCell::new())
+                .tall_structures
         };
         assert_eq!(hints(&[]).len(), 4);
         assert_eq!(hints(&["--mode", "geo-only"]).len(), 4);
@@ -1604,7 +1613,7 @@ mod tests {
             let mut cmd = vec!["arnis", "--bbox", "48.1740,11.5530,48.1743,11.5536"];
             cmd.extend_from_slice(extra);
             let args = crate::args::Args::parse_from(cmd);
-            TerrainHints::from_osm(&empty, &args, &PeakSource::none())
+            TerrainHints::from_osm(&empty, &args, &PeakSource::none(), &OnceCell::new())
                 .tall_models
                 .len()
         };
@@ -1636,22 +1645,24 @@ mod tests {
                 {"type": "way", "id": 17, "nodes": [1, 2], "tags": {"natural": "cliff"}},
                 {"type": "way", "id": 18, "nodes": [1, 99], "tags": {"waterway": "river"}},
                 {"type": "way", "id": 19, "nodes": [1, 2], "tags": {"railway": "rail", "bridge": "viaduct"}},
-                {"type": "way", "id": 20, "nodes": [1, 2], "tags": {"railway": "subway"}},
+                {"type": "way", "id": 20, "nodes": [1, 2], "tags": {"railway": "subway", "layer": "-1"}},
                 {"type": "way", "id": 21, "nodes": [1, 2, 1], "tags": {"building": "hut"}},
-                {"type": "way", "id": 22, "nodes": [1, 98, 2], "tags": {"highway": "tertiary"}}
+                {"type": "way", "id": 22, "nodes": [1, 98, 2], "tags": {"highway": "tertiary"}},
+                {"type": "way", "id": 23, "nodes": [1, 2], "tags": {"railway": "subway"}}
             ]}"#,
         )
         .unwrap();
-        // The road, the track, the railway, both waterways and the hut, not the viaduct or
-        // the subway; the river keeps the node the fetch has.
+        // The road, the track, the railway, both waterways, the hut and the subway in the
+        // open, not the viaduct or the subway below; the river keeps the node the fetch has.
         let lines = terrain_ways(&data, Some(true)).1;
         let (p1, p2) = ((46.000, 8.000), (46.001, 8.000));
-        assert_eq!(lines.len(), 8);
+        assert_eq!(lines.len(), 9);
         assert_eq!(lines[0], vec![p1, p2]);
         assert_eq!(lines[4], vec![p1]);
         assert_eq!(lines[5], vec![p1, p2, p1]);
         // A way missing a node in the middle is split there, not joined across the gap.
-        assert_eq!(&lines[6..], &[vec![p1], vec![p2]]);
+        assert_eq!(&lines[6..8], &[vec![p1], vec![p2]]);
+        assert_eq!(lines[8], vec![p1, p2]);
         // Without roads only the waterways.
         assert_eq!(terrain_ways(&data, Some(false)).1.len(), 2);
         // Nor anything where no detail can run.
@@ -1667,9 +1678,9 @@ mod tests {
                 {"type": "node", "id": 2, "lat": 40.700, "lon": -74.000},
                 {"type": "node", "id": 3, "lat": 40.705, "lon": -74.010},
                 {"type": "node", "id": 4, "lat": 40.705, "lon": -74.000},
-                {"type": "way", "id": 10, "nodes": [1, 2], "tags": {"railway": "subway"}},
+                {"type": "way", "id": 10, "nodes": [1, 2], "tags": {"railway": "subway", "layer": "-1"}},
                 {"type": "way", "id": 11, "nodes": [3, 4], "tags": {"highway": "primary", "tunnel": "yes"}},
-                {"type": "way", "id": 12, "nodes": [1, 3], "tags": {"railway": "subway", "tunnel": "no"}},
+                {"type": "way", "id": 12, "nodes": [1, 3], "tags": {"railway": "subway"}},
                 {"type": "way", "id": 13, "nodes": [2, 4], "tags": {"highway": "footway", "tunnel": "building_passage"}},
                 {"type": "way", "id": 14, "nodes": [1, 4], "tags": {"highway": "primary"}}
             ]}"#,
@@ -1739,7 +1750,7 @@ mod tests {
             ]}"#;
             let data: crate::osm_parser::OsmData =
                 serde_json::from_str(&json.replace("KEY", part_key)).unwrap();
-            tall_structures_in(&data, 1.0, None)
+            tall_structures_in(&data, 1.0, None, &OnceCell::new())
                 .into_iter()
                 .map(|m| m.height_m)
                 .reduce(f64::max)
@@ -1788,7 +1799,7 @@ mod tests {
             serde_json::from_str(&json.replace("ANTENNA", antenna_m)).unwrap()
         };
         let height_at = |data: &crate::osm_parser::OsmData, lat: f64, lon: f64| {
-            tall_structures_in(data, 1.0, None)
+            tall_structures_in(data, 1.0, None, &OnceCell::new())
                 .into_iter()
                 .find(|m| m.lat == lat && m.lon == lon)
                 .map(|m| m.height_m)
@@ -1828,7 +1839,7 @@ mod tests {
             ]}"#,
         )
         .unwrap();
-        let found = tall_structures_in(&data, 1.0, None);
+        let found = tall_structures_in(&data, 1.0, None, &OnceCell::new());
         let at = |lat: f64, lon: f64| {
             found
                 .iter()

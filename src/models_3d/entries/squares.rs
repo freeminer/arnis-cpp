@@ -1,11 +1,11 @@
-//! The entries by zoom-8 square of the web map, each square kept on disk and asked for at most daily.
+//! The entries by zoom-8 square of the web map, each square kept on disk and asked for at most every two hours.
 
 use super::list::{self, Entries, MAX_SQUARE_BYTES};
 use crate::coordinate_system::geographic::LLBBox;
 use crate::elevation::cache::write_atomic;
 use crate::models_3d::catalogue::client::Turns;
 use crate::models_3d::catalogue::index::shown;
-use crate::models_3d::published::{locked, time_of, LockFault, FRESH_SECS, RETRY_SECS};
+use crate::models_3d::published::{locked, time_of, LockFault};
 use crate::models_3d::Body;
 use reqwest::blocking::{Client, Response};
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,9 @@ pub(super) const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 /// After its first step a square's body must keep coming at this rate: 8 MiB in 16 s more.
 const SLOWEST_BYTES_PER_SEC: f64 = 512.0 * 1024.0;
 const NOTE_VERSION: u32 = 1;
+/// How long a square's answer is used before it is asked for again, and how long after a failed ask.
+const FRESH_SECS: u64 = 2 * 3600;
+const RETRY_SECS: u64 = 3600;
 /// What a job pins for a square without entries.
 const NONE: &[u8] = b"none";
 /// What a pin's end file says: written whole, or given up on by a reader.
@@ -116,7 +119,7 @@ struct Note {
 }
 
 impl Note {
-    /// Never asked, a day after an answer, hours after a failure, or the clock went back.
+    /// Never asked, two hours after an answer, an hour after a failure, or the clock went back.
     fn due(&self, now: u64) -> bool {
         let wait = if self.failed { RETRY_SECS } else { FRESH_SECS };
         self.version != NOTE_VERSION || now < self.tried_at || now - self.tried_at >= wait
@@ -274,14 +277,32 @@ impl Asker<'_> {
             return Err(out_of_time());
         }
         // Once sent, a request has its own step per read and least rate, never what is left of the run's.
-        let mut request = client.get(&url);
-        if !etag.is_empty() {
-            request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+        let send = |target: &str| {
+            let mut request = client.get(target);
+            if !etag.is_empty() {
+                request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+            }
+            request.send()
+        };
+        let mut target = crate::tile_mirror::route(&url).into_owned();
+        let mut sent = send(&target);
+        // The host out of reach: once more at the other address (see tile_mirror).
+        let failure = match &sent {
+            Err(e) => Some((None, crate::net::failure_kind(e))),
+            Ok(r) if r.status().is_success() || r.status().is_redirection() => None,
+            Ok(r) => Some((
+                Some(r.status().as_u16()),
+                format!("HTTP {}", r.status().as_u16()),
+            )),
+        };
+        if let Some((status, why)) = failure {
+            if crate::tile_mirror::failed(&target, status, &why) && !left().is_zero() {
+                target = crate::tile_mirror::route(&url).into_owned();
+                sent = send(&target);
+            }
         }
         let host = |why: String| Fault::Host(why);
-        let resp = request
-            .send()
-            .map_err(|e| host(crate::net::failure_kind(&e)))?;
+        let resp = sent.map_err(|e| host(crate::net::failure_kind(&e)))?;
         match resp.status() {
             reqwest::StatusCode::NOT_MODIFIED => return Ok(Answer::Same),
             reqwest::StatusCode::NOT_FOUND => return Ok(Answer::Gone),
@@ -297,8 +318,15 @@ impl Asker<'_> {
                 Err(_) => Answer::Unfit("not text".into()),
             }),
             Ok(Body::TooLong) => Ok(Answer::Unfit("too long".into())),
-            Ok(Body::TooSlow) => Err(host("too slow".into())),
-            Err(_) => Err(host("broken off".into())),
+            // A body that stalls is the host out of reach too (Cloudflare in Russia).
+            Ok(Body::TooSlow) => {
+                crate::tile_mirror::failed(&target, None, "too slow");
+                Err(host("too slow".into()))
+            }
+            Err(_) => {
+                crate::tile_mirror::failed(&target, None, "broken off");
+                Err(host("broken off".into()))
+            }
         }
     }
 

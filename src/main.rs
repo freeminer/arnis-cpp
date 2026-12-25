@@ -81,6 +81,7 @@ mod terrain_surface;
 #[cfg(test)]
 mod test_utilities;
 mod tile;
+mod tile_mirror;
 mod transfer;
 mod trees;
 mod vehicle_models;
@@ -1011,8 +1012,9 @@ fn run_generation_cli(mut args: Args, asked_mob_spawning: args::MobSpawning) {
         }
         // The terrain thread waits on this before fitting its height range. Overture's
         // building heights follow once it is in, for the thread to wait on only if needed.
+        let replaced = Default::default();
         let _ = peak_tx.send(crate::elevation::TerrainHints::from_osm(
-            &raw_data, &args, &peaks,
+            &raw_data, &args, &peaks, &replaced,
         ));
 
         // A panicked worker already reported itself through the panic hook, so
@@ -1030,6 +1032,7 @@ fn run_generation_cli(mut args: Args, asked_mob_spawning: args::MobSpawning) {
                 &raw_data,
                 &args,
                 &overture_data,
+                &replaced,
             ));
         }
         // Nothing more follows, so a terrain thread still waiting is let go before the join.
