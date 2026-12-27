@@ -116,18 +116,22 @@ struct GuidePanel
 	std::vector<GuideLine> lines;
 	std::uint8_t cols{1};
 	std::uint8_t rows{1};
+	bool folded{false};
 
 	static std::optional<GuidePanel> make(GuideLayout layout, GuideTint tint,
 			GuideKind kind, GuideSide side, std::optional<std::string> exit,
 			std::vector<GuideRoute> routes, std::vector<GuideLine> lines);
+	GuidePanel folded_panel() const;
 	bool is_advance() const { return kind.type == GuideKind::Type::Advance; }
 	std::pair<std::uint32_t, std::uint32_t> dims() const { return {cols, rows}; }
+	bool is_folded() const { return folded; }
 	bool operator==(const GuidePanel &) const = default;
 	bool operator<(const GuidePanel &other) const
 	{
-		return std::tie(layout, tint, kind, side, exit, routes, lines, cols, rows) <
+		return std::tie(layout, tint, kind, side, exit, routes, lines, cols, rows,
+					   folded) <
 			   std::tie(other.layout, other.tint, other.kind, other.side, other.exit,
-					   other.routes, other.lines, other.cols, other.rows);
+					   other.routes, other.lines, other.cols, other.rows, other.folded);
 	}
 };
 

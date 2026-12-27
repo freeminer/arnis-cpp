@@ -487,6 +487,54 @@ void place_skylight(WorldEditor &editor, RoofDeck &deck, std::pair<int, int> ori
 	deck.reserve(x0, z0, width, depth);
 }
 
+bool has_rooflights(const RooftopBrief &brief, bool hall, std::size_t usable)
+{
+	const double cells =
+			brief.whole ? static_cast<double>((*brief.whole)[2] - (*brief.whole)[0]) *
+								  ((*brief.whole)[3] - (*brief.whole)[1])
+						: static_cast<double>(usable);
+	const double least = hall ? 600.0 : 1500.0;
+	const bool kind = hall || brief.category == BuildingCategory::Commercial ||
+					  brief.category == BuildingCategory::Default;
+	if (!kind || brief.green || brief.residential || brief.height > brief.scaled(14) ||
+			cells < least * brief.scale * brief.scale)
+		return false;
+	auto rng = element_rng(brief.seed ^ 0x2F0F70F500000002ULL);
+	return rng.random_bool(hall ? 0.75 : 0.5);
+}
+
+void lay_rooflights(WorldEditor &editor, RoofDeck &deck, const RooftopBrief &brief)
+{
+	const auto bounds = brief.whole.value_or(std::array<int, 4>{deck.grid.min_x,
+			deck.grid.min_z, deck.grid.min_x + deck.grid.width - 1,
+			deck.grid.min_z + deck.grid.height - 1});
+	const int gw = bounds[2] - bounds[0] + 1;
+	const int gh = bounds[3] - bounds[1] + 1;
+	const bool along_x = gw >= gh;
+	const int len = brief.scaled(6), wide = brief.scaled(4);
+	const int w = along_x ? wide : len;
+	const int d = along_x ? len : wide;
+	const double area = static_cast<double>(brief.scaled(9) * brief.scaled(12));
+	const double spread =
+			std::max(1.0, std::sqrt(static_cast<double>(gw) * gh / area / 100.0));
+	const auto pitch = [&](int v) {
+		return static_cast<int>(std::lround(brief.scaled(v) * spread));
+	};
+	const int px = along_x ? pitch(9) : pitch(12);
+	const int pz = along_x ? pitch(12) : pitch(9);
+	const auto first = [](int size, int p, int own) {
+		return ((size - own) % p + p) % p / 2;
+	};
+	for (int x = first(gw, px, w); x + w <= gw; x += px)
+		for (int z = first(gh, pz, d); z + d <= gh; z += pz) {
+			const int at_x = bounds[0] + x, at_z = bounds[1] + z;
+			if (deck.fits(at_x, at_z, w, d, 3)) {
+				place_skylight(editor, deck, {at_x, at_z}, w, d);
+				deck.reserve(at_x - 1, at_z - 1, w + 2, d + 2);
+			}
+		}
+}
+
 bool place_penthouse(
 		WorldEditor &editor, RoofDeck &deck, const RooftopBrief &brief, ChaCha8Rng &rng)
 {
@@ -800,7 +848,7 @@ void fit_out_roof(WorldEditor &editor, RoofDeck &deck, const RooftopBrief &brief
 {
 	auto rng = element_rng(brief.seed ^ 0x2F0F70F500000001ULL);
 	const auto usable = deck.count_at_least(2);
-	if (!usable)
+	if (!usable || brief.car_deck)
 		return;
 	const bool na = brief.region == building_style::BuildingRegion::NorthAmerica;
 	const bool europe = brief.region == building_style::BuildingRegion::Europe;
@@ -915,12 +963,17 @@ void fit_out_roof(WorldEditor &editor, RoofDeck &deck, const RooftopBrief &brief
 
 	const bool industrial =
 			cat == BuildingCategory::Industrial || cat == BuildingCategory::Warehouse;
+	const bool rows_of_lights = has_rooflights(brief, industrial, usable);
+	if (rows_of_lights)
+		lay_rooflights(editor, deck, brief);
 	const std::size_t skylights =
-			industrial ? count(120.0, 8)
-					   : (usable >= 60 && rng.random_bool(.4 * std::min(density, 1.0))
-										 ? 1 + (usable >= 200 && rng.random_bool(.5) ? 1u
-																					 : 0u)
-										 : 0u);
+			rows_of_lights ? 0
+			: industrial
+					? count(120.0, 8)
+					: (usable >= 60 && rng.random_bool(.4 * std::min(density, 1.0))
+									  ? 1 + (usable >= 200 && rng.random_bool(.5) ? 1u
+																				  : 0u)
+									  : 0u);
 	const auto [sw, sd] = oriented(brief.scaled(4), brief.scaled(3));
 	for (std::size_t i = 0; i < skylights; ++i) {
 		const int offset = i % 2 == 0 ? static_cast<int>(i / 2) * 6

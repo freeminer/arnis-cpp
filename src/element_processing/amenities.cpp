@@ -285,12 +285,6 @@ bool place_furniture_decals(WorldEditor &editor,
 	return true;
 }
 
-static std::optional<std::pair<int, int>> get_nearest_road_block(
-		int x, int z, int max_radius, const RoadMaskBitmap &road_mask)
-{
-	return element_processing::get_nearest_road_block(x, z, max_radius, road_mask);
-}
-
 void drop_furniture_in_water(crate::world_editor::WorldEditor &editor)
 {
 	for (const auto &cells : editor.take_furniture()) {
@@ -479,49 +473,18 @@ void generate_amenities(crate::world_editor::WorldEditor &editor,
 	}
 
 	if (amenity_type == "bench") {
+		if (element.is_way()) {
+			street_furniture::generate_bench_line(editor, element.as_way());
+			return;
+		}
 		if (first_node.has_value()) {
-			auto rng = element_rng(static_cast<std::uint64_t>(element.id()));
-			auto road_pos =
-					get_nearest_road_block(first_node->x, first_node->z, 4, road_mask);
-			bool use_east_west;
-			const auto fits_deck = [&](int dx, int dz) {
-				return bridge_surface.contains(first_node->x - dx, first_node->z - dz) &&
-					   bridge_surface.contains(first_node->x + dx, first_node->z + dz);
+			const int base = above(first_node->x, first_node->z) - 1;
+			const auto stands = [&](int x, int z) {
+				return !deck || bridge_surface.contains(x, z);
 			};
-			if (deck && (fits_deck(1, 0) != fits_deck(0, 1))) {
-				use_east_west = fits_deck(1, 0);
-			} else if (road_pos.has_value()) {
-				int dx = std::abs(road_pos->first - first_node->x);
-				int dz = std::abs(road_pos->second - first_node->z);
-				use_east_west = dz >= dx;
-			} else {
-				use_east_west = rng.random_bool(0.5);
-			}
-
-			const StairFacing facing_a =
-					use_east_west ? StairFacing::West : StairFacing::North;
-			const StairFacing facing_b =
-					use_east_west ? StairFacing::East : StairFacing::South;
-			const int dx = use_east_west ? 1 : 0;
-			const int dz = use_east_west ? 0 : 1;
-			const int abs_y = above(first_node->x, first_node->z);
-			const std::vector<Block> blacklist{crate::block_definitions::OAK_LOG,
-					crate::block_definitions::SPRUCE_LOG};
-			const auto stair_a = top_stair(
-					create_stair_with_properties(crate::block_definitions::OAK_STAIRS,
-							facing_a, StairShape::Straight));
-			editor.set_block_with_properties_absolute(stair_a, first_node->x - dx, abs_y,
-					first_node->z - dz, std::nullopt, blacklist);
-			editor.set_block_absolute(crate::block_definitions::OAK_SLAB_TOP,
-					first_node->x, abs_y, first_node->z, std::nullopt, blacklist);
-			const auto stair_b = top_stair(
-					create_stair_with_properties(crate::block_definitions::OAK_STAIRS,
-							facing_b, StairShape::Straight));
-			editor.set_block_with_properties_absolute(stair_b, first_node->x + dx, abs_y,
-					first_node->z + dz, std::nullopt, blacklist);
-			editor.register_furniture({{first_node->x - dx, abs_y, first_node->z - dz},
-					{first_node->x, abs_y, first_node->z},
-					{first_node->x + dx, abs_y, first_node->z + dz}});
+			street_furniture::generate_bench(editor, element.tags(),
+					static_cast<std::uint64_t>(element.id()),
+					{first_node->x, first_node->z}, base, road_mask, stands);
 		}
 		return;
 	}

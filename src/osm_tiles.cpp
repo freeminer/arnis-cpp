@@ -1,5 +1,6 @@
 #include "osm_tiles.h"
 #include "cache_root.h"
+#include "fm_tile_mirror.h"
 #include "net.h"
 #include "overture/pmtiles.h"
 #include "retrieve_data.h"
@@ -313,46 +314,68 @@ std::optional<std::vector<std::uint8_t>> http_range(const std::string &url,
 				return bytes;
 		}
 	}
-	CURL *curl = curl_easy_init();
-	if (!curl) {
-		if (error)
-			*error = "curl initialization failed";
-		return std::nullopt;
-	}
-	std::vector<std::uint8_t> body;
 	const auto range = std::to_string(offset) + "-" + std::to_string(offset + length - 1);
-	curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-	curl_easy_setopt(curl, CURLOPT_RANGE, range.c_str());
-	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, append_bytes);
-	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
-	const auto user_agent = retrieve_data::osm_user_agent();
-	curl_easy_setopt(curl, CURLOPT_USERAGENT, user_agent.c_str());
-	curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
-	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
-	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
+	struct Response
+	{
+		CURLcode code = CURLE_FAILED_INIT;
+		long status = 0;
+		std::vector<std::uint8_t> body;
+	};
+	auto request = [&](const std::string &target) {
+		Response response;
+		CURL *curl = curl_easy_init();
+		if (!curl)
+			return response;
+		curl_easy_setopt(curl, CURLOPT_URL, target.c_str());
+		curl_easy_setopt(curl, CURLOPT_RANGE, range.c_str());
+		curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, append_bytes);
+		curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response.body);
+		const auto user_agent = retrieve_data::osm_user_agent();
+		curl_easy_setopt(curl, CURLOPT_USERAGENT, user_agent.c_str());
+		curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
+		curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+		curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
+		curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
+		response.code = curl_easy_perform(curl);
+		curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response.status);
+		curl_easy_cleanup(curl);
+		return response;
+	};
 	[[maybe_unused]] auto permit = net::request_permit("OSM tile");
-	const auto rc = curl_easy_perform(curl);
-	long status = 0;
-	curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-	curl_easy_cleanup(curl);
-	if (rc != CURLE_OK || (status != 206 && !(offset == 0 && status == 200))) {
+	auto target = tile_mirror::route(url);
+	auto response = request(target);
+	if (response.code != CURLE_OK ||
+			(response.status != 206 && !(offset == 0 && response.status == 200))) {
+		const auto why = net::failure_kind(
+				response.code, response.code == CURLE_OK ? response.status : 0);
+		const std::optional<long> status = response.code == CURLE_OK
+												   ? std::optional<long>(response.status)
+												   : std::nullopt;
+		if (tile_mirror::failed(target, status, why)) {
+			target = tile_mirror::route(url);
+			response = request(target);
+		}
+	}
+	if (response.code != CURLE_OK ||
+			(response.status != 206 && !(offset == 0 && response.status == 200))) {
 		if (error)
-			*error = "range request to " + url + " failed [" +
-					 net::failure_kind(rc, rc == CURLE_OK ? status : 0) + "]";
+			*error = "range request to " + target + " failed [" +
+					 net::failure_kind(response.code,
+							 response.code == CURLE_OK ? response.status : 0) +
+					 "]";
 		return std::nullopt;
 	}
-	if (status == 206 && body.size() != length) {
+	if (response.status == 206 && response.body.size() != length) {
 		if (error)
 			*error = "range response has unexpected length";
 		return std::nullopt;
 	}
-	if (!cached.empty() && body.size() == length) {
+	if (!cached.empty() && response.body.size() == length) {
 		std::error_code ec;
 		std::filesystem::create_directories(cached.parent_path(), ec);
-		arnis::world_utils::replace_file_atomically(cached, body);
+		arnis::world_utils::replace_file_atomically(cached, response.body);
 	}
-	return body;
+	return response.body;
 }
 std::optional<std::vector<std::uint8_t>> zstd_decode(
 		const std::vector<std::uint8_t> &input, std::string *error)
@@ -847,37 +870,59 @@ std::optional<osm_parser::RawOsmDocument> fetch_data_from_tiles(
 			manifest_bytes.clear();
 	}
 	if (manifest_bytes.empty()) {
-		CURL *curl = curl_easy_init();
-		if (!curl) {
-			if (error)
-				*error = "curl initialization failed";
-			return std::nullopt;
-		}
 		const auto manifest_url = root + "/archives.json";
-		curl_easy_setopt(curl, CURLOPT_URL, manifest_url.c_str());
-		curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, append_bytes);
-		curl_easy_setopt(curl, CURLOPT_WRITEDATA, &manifest_bytes);
-		const auto user_agent = retrieve_data::osm_user_agent();
-		curl_easy_setopt(curl, CURLOPT_USERAGENT, user_agent.c_str());
-		curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
-		curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-		curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
-		curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
+		struct ManifestResponse
+		{
+			CURLcode code = CURLE_FAILED_INIT;
+			long status = 0;
+			std::vector<std::uint8_t> body;
+		};
+		auto request = [&](const std::string &target) {
+			ManifestResponse response;
+			CURL *curl = curl_easy_init();
+			if (!curl)
+				return response;
+			curl_easy_setopt(curl, CURLOPT_URL, target.c_str());
+			curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, append_bytes);
+			curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response.body);
+			const auto user_agent = retrieve_data::osm_user_agent();
+			curl_easy_setopt(curl, CURLOPT_USERAGENT, user_agent.c_str());
+			curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
+			curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+			curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
+			curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
+			response.code = curl_easy_perform(curl);
+			curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response.status);
+			curl_easy_cleanup(curl);
+			return response;
+		};
 		[[maybe_unused]] auto permit = net::request_permit("OSM tile archive index");
-		const auto manifest_rc = curl_easy_perform(curl);
-		long manifest_status = 0;
-		curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &manifest_status);
-		curl_easy_cleanup(curl);
-		if (manifest_rc != CURLE_OK || manifest_status < 200 || manifest_status >= 300) {
+		auto target = tile_mirror::route(manifest_url);
+		auto response = request(target);
+		if (response.code != CURLE_OK || response.status < 200 ||
+				response.status >= 300) {
+			const auto why = net::failure_kind(
+					response.code, response.code == CURLE_OK ? response.status : 0);
+			const std::optional<long> status =
+					response.code == CURLE_OK ? std::optional<long>(response.status)
+											  : std::nullopt;
+			if (tile_mirror::failed(target, status, why)) {
+				target = tile_mirror::route(manifest_url);
+				response = request(target);
+			}
+		}
+		if (response.code != CURLE_OK || response.status < 200 ||
+				response.status >= 300) {
 			if (error)
 				*error = "tile archive index unreachable [" +
-						 net::failure_kind(manifest_rc,
-								 manifest_rc == CURLE_OK ? manifest_status : 0) +
+						 net::failure_kind(response.code,
+								 response.code == CURLE_OK ? response.status : 0) +
 						 "]: " +
-						 (manifest_rc == CURLE_OK ? "HTTP status failure"
-												  : curl_easy_strerror(manifest_rc));
+						 (response.code == CURLE_OK ? "HTTP status failure"
+													: curl_easy_strerror(response.code));
 			return std::nullopt;
 		}
+		manifest_bytes = std::move(response.body);
 		fetched_manifest = true;
 		if (!cache_manifest.empty()) {
 			std::error_code ec;

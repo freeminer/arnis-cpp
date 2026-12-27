@@ -2,6 +2,8 @@
 #include "../bresenham.h"
 #include "../strict_parse.h"
 #include "../unicode_text.h"
+#include "bridges.h"
+#include "connected_blocks.h"
 #include "../structures/structures.h"
 #include <algorithm>
 #include <array>
@@ -12,6 +14,154 @@ namespace arnis
 {
 namespace power
 {
+
+namespace
+{
+constexpr int POLE_ARM = 2;
+constexpr int TOWER_ARM = 5;
+constexpr int TOWER_ARM_DROP = 4;
+constexpr int POLE_CLEARANCE = 6;
+constexpr int TOWER_CLEARANCE = 8;
+constexpr int DECK_ROOM = 4;
+
+struct WireMount
+{
+	int height;
+	int spread;
+	bool tower;
+};
+
+template <typename Tags>
+int tagged_height(const Tags &tags, const char *key, int fallback, int low, int high)
+{
+	const auto it = tags.find(key);
+	return std::clamp(it == tags.end() ? fallback
+									   : strict_parse::i32(it->second).value_or(fallback),
+			low, high);
+}
+
+template <typename Tags>
+std::optional<WireMount> support_mount(const Tags &tags)
+{
+	const auto power = tags.find("power");
+	if (power == tags.end())
+		return std::nullopt;
+	if (power->second == "pole")
+		return WireMount{tagged_height(tags, "height", 10, 6, 15), POLE_ARM, false};
+	if (power->second == "tower")
+		return WireMount{tagged_height(tags, "height", 25, 15, 40) - TOWER_ARM_DROP - 2,
+				TOWER_ARM, true};
+	return std::nullopt;
+}
+
+void place_crossarm(WorldEditor &editor, int x, int top, int z, int ux, int uz)
+{
+	for (int side : {-1, 1}) {
+		for (int step = 1; step <= POLE_ARM; ++step)
+			connected_blocks::place_connected(
+					editor, OAK_FENCE, x + ux * side * step, top, z + uz * side * step);
+		const int ex = x + ux * side * POLE_ARM;
+		const int ez = z + uz * side * POLE_ARM;
+		editor.set_block_absolute(END_ROD, ex, top + 1, ez, std::nullopt, std::nullopt);
+	}
+}
+
+std::vector<int> wire_heights(
+		int start_y, int end_y, int max_sag, const std::vector<int> &need)
+{
+	const std::size_t last = std::max<std::size_t>(need.size() - 1, 1);
+	const double rise = static_cast<double>(end_y) - start_y;
+	auto hung = [&](int sag) {
+		std::vector<int> result;
+		result.reserve(need.size());
+		for (std::size_t i = 0; i < need.size(); ++i) {
+			const double t = static_cast<double>(i) / static_cast<double>(last);
+			const int line = static_cast<int>(std::llround(start_y + rise * t));
+			result.push_back(line - static_cast<int>(4.0 * sag * t * (1.0 - t)));
+		}
+		return result;
+	};
+	for (int sag = max_sag; sag >= 0; --sag) {
+		auto wire = hung(sag);
+		bool fits = true;
+		for (std::size_t i = 1; i < last && i < need.size(); ++i)
+			fits &= wire[i] >= need[i];
+		if (fits)
+			return wire;
+	}
+
+	struct Point
+	{
+		std::int64_t x;
+		std::int64_t y;
+	};
+	std::vector<Point> hull{{0, start_y}};
+	const auto straight = hung(0);
+	for (std::size_t i = 1; i <= last && i < need.size(); ++i) {
+		if (need[i] <= straight[i] && i != last)
+			continue;
+		const Point p{static_cast<std::int64_t>(i), i == last ? end_y : need[i]};
+		while (hull.size() >= 2) {
+			const auto &a = hull[hull.size() - 2];
+			const auto &b = hull.back();
+			if ((b.x - a.x) * (p.y - a.y) < (b.y - a.y) * (p.x - a.x))
+				break;
+			hull.pop_back();
+		}
+		hull.push_back(p);
+	}
+	std::vector<int> wire;
+	wire.reserve(need.size());
+	for (std::size_t i = 1; i < hull.size(); ++i) {
+		const auto [x0, y0] = hull[i - 1];
+		const auto [x1, y1] = hull[i];
+		const double slope = static_cast<double>(y1 - y0) / static_cast<double>(x1 - x0);
+		for (auto x = x0; x < x1; ++x) {
+			const double y =
+					static_cast<double>(y0) + slope * static_cast<double>(x - x0) - 1e-9;
+			wire.push_back(static_cast<int>(std::ceil(y)));
+		}
+	}
+	wire.push_back(end_y);
+	return wire;
+}
+
+std::vector<int> string_wire(int start_y, int end_y, int max_sag, std::vector<int> need,
+		const std::vector<std::vector<int>> &decks, int clearance)
+{
+	for (;;) {
+		auto wire = wire_heights(start_y, end_y, max_sag, need);
+		if (wire.size() < 3)
+			return wire;
+		std::optional<std::pair<std::size_t, int>> hit;
+		for (std::size_t i = 1; i + 1 < wire.size() && i < decks.size() && !hit; ++i)
+			for (const int deck : decks[i])
+				if (wire[i] > deck - DECK_ROOM && wire[i] < deck + clearance) {
+					hit = std::pair{i, deck};
+					break;
+				}
+		if (!hit)
+			return wire;
+		const auto [at, deck] = *hit;
+		need[at] = std::max(need[at], deck + clearance);
+		for (const int step : {-1, 1}) {
+			int i = static_cast<int>(at) + step;
+			int y = deck;
+			while (i >= 0 && static_cast<std::size_t>(i) < decks.size()) {
+				const auto it = std::find_if(decks[static_cast<std::size_t>(i)].begin(),
+						decks[static_cast<std::size_t>(i)].end(),
+						[y](int d) { return std::abs(d - y) <= 2; });
+				if (it == decks[static_cast<std::size_t>(i)].end())
+					break;
+				need[static_cast<std::size_t>(i)] =
+						std::max(need[static_cast<std::size_t>(i)], *it + clearance);
+				y = *it;
+				i += step;
+			}
+		}
+	}
+}
+} // namespace
 
 static std::optional<double> parse_rust_metre_tag(const std::string &text)
 {
@@ -55,7 +205,7 @@ static bool is_mounted_or_micro_turbine(const Tags &tags)
 
 void generate_power(WorldEditor &editor, const ProcessedElement &element,
 		const CoordinateBitmap &building_footprints,
-		const FloodFillCache &flood_fill_cache,
+		const FloodFillCache &flood_fill_cache, const bridges::BridgeSurfaceMap &bridges,
 		const std::optional<std::chrono::milliseconds> &timeout)
 {
 	// Match Rust parse::<i32>().unwrap_or(0): malformed tags default to zero.
@@ -83,7 +233,7 @@ void generate_power(WorldEditor &editor, const ProcessedElement &element,
 		const std::string &power_type = it_power->second;
 		if (power_type == "line" || power_type == "minor_line") {
 			if (element.is_way()) {
-				generate_power_line(editor, element.as_way());
+				generate_power_line(editor, element.as_way(), bridges);
 			}
 		} else if (power_type == "tower") {
 			generate_power_tower(editor, element);
@@ -140,7 +290,9 @@ void generate_power(WorldEditor &editor, const ProcessedElement &element)
 {
 	const CoordinateBitmap empty_footprints = CoordinateBitmap::new_empty();
 	const FloodFillCache empty_cache;
-	generate_power(editor, element, empty_footprints, empty_cache, std::nullopt);
+	const bridges::BridgeSurfaceMap empty_bridges;
+	generate_power(
+			editor, element, empty_footprints, empty_cache, empty_bridges, std::nullopt);
 }
 
 void generate_power_nodes(WorldEditor &editor, const ProcessedNode &node)
@@ -216,6 +368,9 @@ void generate_power_tower_impl(WorldEditor &editor, int x, int z, int height)
 	int top_width = 1;			 // Half-width at top (so 3x3)
 	int arm_height = height - 4; // Height where arms extend
 	int arm_length = 5;			 // How far arms extend horizontally
+	// Keep the full tower level on the centre column's terrain, matching Rust. Sampling
+	// ground separately under each leg makes the top and cross-arms tilt on slopes.
+	const int base = editor.get_ground_level(x, z);
 
 	// Build the four corner legs with tapering
 	for (int y = 1; y <= height; ++y) {
@@ -233,24 +388,24 @@ void generate_power_tower_impl(WorldEditor &editor, int x, int z, int height)
 		};
 
 		for (const auto &corner : corners) {
-			editor.set_block(IRON_BLOCK, corner.first, y, corner.second, std::nullopt,
-					std::nullopt);
+			editor.set_block_absolute(IRON_BLOCK, corner.first, base + y, corner.second,
+					std::nullopt, std::nullopt);
 		}
 
 		// Add horizontal cross-bracing every 5 blocks
 		if (y % 5 == 0 && y < height - 2) {
 			// Connect corners horizontally
 			for (int dx = -current_width; dx <= current_width; ++dx) {
-				editor.set_block(IRON_BLOCK, x + dx, y, z - current_width, std::nullopt,
-						std::nullopt);
-				editor.set_block(IRON_BLOCK, x + dx, y, z + current_width, std::nullopt,
-						std::nullopt);
+				editor.set_block_absolute(IRON_BLOCK, x + dx, base + y, z - current_width,
+						std::nullopt, std::nullopt);
+				editor.set_block_absolute(IRON_BLOCK, x + dx, base + y, z + current_width,
+						std::nullopt, std::nullopt);
 			}
 			for (int dz = -current_width; dz <= current_width; ++dz) {
-				editor.set_block(IRON_BLOCK, x - current_width, y, z + dz, std::nullopt,
-						std::nullopt);
-				editor.set_block(IRON_BLOCK, x + current_width, y, z + dz, std::nullopt,
-						std::nullopt);
+				editor.set_block_absolute(IRON_BLOCK, x - current_width, base + y, z + dz,
+						std::nullopt, std::nullopt);
+				editor.set_block_absolute(IRON_BLOCK, x + current_width, base + y, z + dz,
+						std::nullopt, std::nullopt);
 			}
 		}
 
@@ -262,7 +417,8 @@ void generate_power_tower_impl(WorldEditor &editor, int x, int z, int height)
 
 			// Only add center vertical support if the width changed
 			if (current_width != prev_width || y % 5 == 2) {
-				editor.set_block(IRON_BARS, x, y, z, std::nullopt, std::nullopt);
+				editor.set_block_absolute(
+						IRON_BARS, x, base + y, z, std::nullopt, std::nullopt);
 			}
 		}
 	}
@@ -273,18 +429,19 @@ void generate_power_tower_impl(WorldEditor &editor, int x, int z, int height)
 		// Main arm beam (iron blocks for strength)
 		for (int dx = 0; dx <= arm_length; ++dx) {
 			int arm_x = (arm_offset < 0) ? x - dx : x + dx;
-			editor.set_block(
-					IRON_BLOCK, arm_x, arm_height, z, std::nullopt, std::nullopt);
+			editor.set_block_absolute(
+					IRON_BLOCK, arm_x, base + arm_height, z, std::nullopt, std::nullopt);
 			// Add second arm perpendicular
-			editor.set_block(IRON_BLOCK, x, arm_height, z + ((arm_offset < 0) ? -dx : dx),
-					std::nullopt, std::nullopt);
+			editor.set_block_absolute(IRON_BLOCK, x, base + arm_height,
+					z + ((arm_offset < 0) ? -dx : dx), std::nullopt, std::nullopt);
 		}
 
 		// Insulators hanging from arm ends (end rods to simulate ceramic insulators)
 		int end_x = (arm_offset < 0) ? x - arm_length : x + arm_length;
-		editor.set_block(END_ROD, end_x, arm_height - 1, z, std::nullopt, std::nullopt);
-		editor.set_block(
-				END_ROD, x, arm_height - 1, z + arm_offset, std::nullopt, std::nullopt);
+		editor.set_block_absolute(
+				END_ROD, end_x, base + arm_height - 1, z, std::nullopt, std::nullopt);
+		editor.set_block_absolute(END_ROD, x, base + arm_height - 1, z + arm_offset,
+				std::nullopt, std::nullopt);
 	}
 
 	// Add a second, smaller arm set lower for additional circuits
@@ -294,24 +451,26 @@ void generate_power_tower_impl(WorldEditor &editor, int x, int z, int height)
 		for (int arm_offset : {-lower_arm_length, lower_arm_length}) {
 			for (int dx = 0; dx <= lower_arm_length; ++dx) {
 				int arm_x = (arm_offset < 0) ? x - dx : x + dx;
-				editor.set_block(IRON_BLOCK, arm_x, lower_arm_height, z, std::nullopt,
-						std::nullopt);
+				editor.set_block_absolute(IRON_BLOCK, arm_x, base + lower_arm_height, z,
+						std::nullopt, std::nullopt);
 			}
 			int end_x = (arm_offset < 0) ? x - lower_arm_length : x + lower_arm_length;
-			editor.set_block(
-					END_ROD, end_x, lower_arm_height - 1, z, std::nullopt, std::nullopt);
+			editor.set_block_absolute(END_ROD, end_x, base + lower_arm_height - 1, z,
+					std::nullopt, std::nullopt);
 		}
 	}
 
 	// Top finial/lightning rod
-	editor.set_block(IRON_BLOCK, x, height, z, std::nullopt, std::nullopt);
-	editor.set_block(LIGHTNING_ROD, x, height + 1, z, std::nullopt, std::nullopt);
+	editor.set_block_absolute(
+			IRON_BLOCK, x, base + height, z, std::nullopt, std::nullopt);
+	editor.set_block_absolute(
+			LIGHTNING_ROD, x, base + height + 1, z, std::nullopt, std::nullopt);
 
 	// Concrete foundation at base
 	for (int dx = -3; dx <= 3; ++dx) {
 		for (int dz = -3; dz <= 3; ++dz) {
-			editor.set_block(
-					GRAY_CONCRETE, x + dx, 0, z + dz, std::nullopt, std::nullopt);
+			editor.set_block_absolute(
+					GRAY_CONCRETE, x + dx, base, z + dz, std::nullopt, std::nullopt);
 		}
 	}
 }
@@ -386,7 +545,8 @@ void generate_power_pole_impl(
 			END_ROD, x, height + 1, z, std::nullopt, std::nullopt); // Center insulator
 }
 
-void generate_power_line(WorldEditor &editor, const ProcessedWay &way)
+void generate_power_line(WorldEditor &editor, const ProcessedWay &way,
+		const bridges::BridgeSurfaceMap &bridges)
 {
 	if (way.nodes.size() < 2) {
 		return;
@@ -410,10 +570,23 @@ void generate_power_line(WorldEditor &editor, const ProcessedWay &way)
 		}
 	}
 
-	// Process consecutive node pairs
+	const auto line_mount = [&]() {
+		for (const auto &node : way.nodes)
+			if (const auto mount = support_mount(node.tags))
+				return *mount;
+		return WireMount{base_height, 1, false};
+	}();
+	auto mount_for = [&](const ProcessedNode &node) {
+		return support_mount(node.tags).value_or(line_mount);
+	};
+
+	// Process consecutive node pairs. Support-tagged nodes determine the mount and phase
+	// spread at each endpoint; bridge decks and terrain constrain the sag along each span.
 	for (size_t i = 1; i < way.nodes.size(); ++i) {
 		const auto &start = way.nodes[i - 1];
 		const auto &end = way.nodes[i];
+		const WireMount start_mount = mount_for(start);
+		const WireMount end_mount = mount_for(end);
 
 		// Widen before subtracting so projected-coordinate deltas cannot overflow.
 		const double dx = static_cast<double>(end.x) - static_cast<double>(start.x);
@@ -429,49 +602,83 @@ void generate_power_line(WorldEditor &editor, const ProcessedWay &way)
 
 		// Absolute endpoint heights let the wire span remain level with its supports,
 		// while the interpolated sag follows the terrain clearance below.
-		const int start_y = editor.get_ground_level(start.x, start.z) + base_height;
-		const int end_y = editor.get_ground_level(end.x, end.z) + base_height;
-		const bool three_phase = base_height >= 18;
-		const std::array<std::pair<int, int>, 2> offsets =
-				(std::abs(dx) >= std::abs(dz))
-						? std::array<std::pair<int, int>, 2>{{{0, 1}, {0, -1}}}
-						: std::array<std::pair<int, int>, 2>{{{1, 0}, {-1, 0}}};
+		const int start_y =
+				editor.get_ground_level(start.x, start.z) + start_mount.height;
+		const int end_y = editor.get_ground_level(end.x, end.z) + end_mount.height;
+		const bool three_phase =
+				base_height >= 18 || start_mount.tower || end_mount.tower;
+		const std::pair<int, int> side =
+				std::abs(dx) >= std::abs(dz) ? std::pair{0, 1} : std::pair{1, 0};
+
+		if (three_phase && side == std::pair{0, 1}) {
+			for (const auto &[node, support] :
+					std::array<std::pair<const ProcessedNode *, WireMount>, 2>{
+							std::pair{&start, start_mount}, std::pair{&end, end_mount}}) {
+				const auto tagged = support_mount(node->tags);
+				if (!tagged || tagged->tower)
+					continue;
+				const int top =
+						editor.get_ground_level(node->x, node->z) + support.height;
+				if (editor.check_for_block_absolute(node->x, top, node->z,
+							std::optional<std::vector<Block>>(std::vector<Block>{
+									OAK_LOG, LIGHT_GRAY_CONCRETE, IRON_BLOCK})))
+					place_crossarm(editor, node->x, top, node->z, 0, 1);
+			}
+		}
 
 		// Generate points along the line using Bresenham.
 		std::vector<std::tuple<int, int, int>> line_points =
 				bresenham_line(start.x, 0, start.z, end.x, 0, end.z);
-
-		for (size_t idx = 0; idx < line_points.size(); ++idx) {
+		const std::size_t last = line_points.empty() ? 0 : line_points.size() - 1;
+		const double denom = static_cast<double>(std::max<std::size_t>(last, 1));
+		std::vector<std::vector<std::pair<int, int>>> cells;
+		cells.reserve(line_points.size());
+		for (std::size_t idx = 0; idx < line_points.size(); ++idx) {
 			const auto &[lx, _, lz] = line_points[idx];
-
-			// Calculate position along the span (0.0 to 1.0)
-			// Use len-1 as denominator so last point reaches t=1.0
-			double denom = (line_points.size() > 1)
-								   ? static_cast<double>(line_points.size() - 1)
-								   : 1.0;
-			double t = static_cast<double>(idx) / denom;
-
-			// Match Rust's truncating conversion of the parabolic sag and rounded
-			// interpolation between terrain-relative support heights.
-			const int sag = static_cast<int>(4.0 * max_sag * t * (1.0 - t));
-			const int line_y = static_cast<int>(
-					std::round(static_cast<double>(start_y) +
-							   static_cast<double>(end_y - start_y) * t));
-			int floor = editor.get_ground_level(lx, lz) + 3;
-			if (three_phase) {
-				for (const auto &[ox, oz] : offsets)
-					floor = std::max(
-							floor, editor.get_ground_level(lx + ox, lz + oz) + 3);
+			if (!three_phase) {
+				cells.push_back({{lx, lz}});
+				continue;
 			}
-			const int wire_y = std::max(line_y - sag, floor);
-			editor.set_block_absolute(
-					chain_block, lx, wire_y, lz, std::nullopt, std::nullopt);
-			if (three_phase) {
-				for (const auto &[ox, oz] : offsets)
-					editor.set_block_absolute(chain_block, lx + ox, wire_y, lz + oz,
-							std::nullopt, std::nullopt);
-			}
+			const double t = static_cast<double>(idx) / denom;
+			const int spread = static_cast<int>(std::llround(
+					start_mount.spread + (end_mount.spread - start_mount.spread) * t));
+			const int ox = side.first * spread;
+			const int oz = side.second * spread;
+			cells.push_back({{lx, lz}, {lx + ox, lz + oz}, {lx - ox, lz - oz}});
 		}
+		const int clearance = std::min(three_phase ? TOWER_CLEARANCE : POLE_CLEARANCE,
+				std::min(start_mount.height, end_mount.height) - 1);
+		std::vector<int> need;
+		std::vector<std::vector<int>> decks;
+		need.reserve(cells.size());
+		decks.reserve(cells.size());
+		for (const auto &bundle : cells) {
+			int highest = start_y;
+			std::vector<int> deck_heights;
+			for (const auto &[x, z] : bundle) {
+				highest = std::max(highest, editor.terrain_level(x, z).value_or(
+													editor.get_ground_level(x, z)));
+				if (const auto span = bridges.lane_span_at(x, z)) {
+					deck_heights.push_back(span->first);
+					deck_heights.push_back(span->second);
+				}
+				if (const auto deck = bridges.deck_y_at(x, z))
+					deck_heights.push_back(*deck);
+				if (const auto deck = bridges.rail_deck_at(x, z))
+					deck_heights.push_back(*deck);
+			}
+			need.push_back(highest + clearance);
+			std::sort(deck_heights.begin(), deck_heights.end());
+			deck_heights.erase(std::unique(deck_heights.begin(), deck_heights.end()),
+					deck_heights.end());
+			decks.push_back(std::move(deck_heights));
+		}
+		const auto wire =
+				string_wire(start_y, end_y, max_sag, std::move(need), decks, clearance);
+		for (std::size_t idx = 0; idx < cells.size() && idx < wire.size(); ++idx)
+			for (const auto &[x, z] : cells[idx])
+				editor.set_block_absolute(
+						chain_block, x, wire[idx], z, std::nullopt, std::nullopt);
 	}
 }
 

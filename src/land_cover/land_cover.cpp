@@ -33,6 +33,7 @@
 #include <thread>
 #include <iostream>
 #include <mutex>
+#include <tuple>
 
 namespace arnis::land_cover
 {
@@ -640,6 +641,165 @@ std::vector<std::vector<float>> compute_water_blend_smooth(
 	return out;
 }
 
+namespace
+{
+std::tuple<std::size_t, std::size_t, double> blend_between_cells(
+		std::size_t i, std::size_t world, std::size_t cells)
+{
+	if (cells <= 1)
+		return {0, 0, 0.0};
+	const double f = std::clamp(double(i) / double(std::max<std::size_t>(
+													world > 0 ? world - 1 : 0, 1)),
+							 0.0, 1.0) *
+					 double(cells - 1);
+	const auto a =
+			std::min<std::size_t>(static_cast<std::size_t>(std::floor(f)), cells - 1);
+	return {a, std::min(a + 1, cells - 1), f - std::floor(f)};
+}
+
+std::vector<double> blur_water_row(const std::vector<std::uint8_t> &row,
+		std::size_t width, const std::vector<double> &kernel, int radius)
+{
+	std::vector<std::uint32_t> ones(width + 1, 0), zeros(width + 1, 0);
+	for (std::size_t x = 0; x < width; ++x) {
+		const bool water = row[x] == LC_WATER;
+		ones[x + 1] = ones[x] + water;
+		zeros[x + 1] = zeros[x] + !water;
+	}
+	std::vector<double> out(width, 0.0);
+	for (std::size_t x = 0; x < width; ++x) {
+		const auto lo = x > static_cast<std::size_t>(radius)
+								? x - static_cast<std::size_t>(radius)
+								: 0;
+		const auto hi = std::min(width, x + static_cast<std::size_t>(radius) + 1);
+		if (ones[hi] - ones[lo] == hi - lo) {
+			out[x] = 1.0;
+			continue;
+		}
+		if (zeros[hi] - zeros[lo] == hi - lo)
+			continue;
+		double sum = 0.0, weight = 0.0;
+		for (int k = -radius; k <= radius; ++k) {
+			const auto sx = static_cast<std::int64_t>(x) + k;
+			if (sx < 0 || sx >= static_cast<std::int64_t>(width))
+				continue;
+			const double w = kernel[static_cast<std::size_t>(k + radius)];
+			if (row[static_cast<std::size_t>(sx)] == LC_WATER)
+				sum += w;
+			weight += w;
+		}
+		out[x] = weight > 0.0 ? sum / weight : 0.0;
+	}
+	return out;
+}
+
+std::vector<std::vector<float>> smooth_water_rows(
+		const std::vector<std::vector<std::uint8_t>> &grid, std::size_t width,
+		std::size_t height, const std::vector<double> &kernel, int radius,
+		std::size_t first, std::size_t end)
+{
+	const auto lo = first > static_cast<std::size_t>(radius)
+							? first - static_cast<std::size_t>(radius)
+							: 0;
+	const auto hi = std::min(height, end + static_cast<std::size_t>(radius));
+	std::vector<std::vector<double>> horizontal;
+	horizontal.reserve(hi - lo);
+	for (std::size_t z = lo; z < hi; ++z)
+		horizontal.push_back(blur_water_row(grid[z], width, kernel, radius));
+
+	std::vector<std::vector<float>> out(end - first, std::vector<float>(width, 0.0f));
+	std::vector<std::uint32_t> ones(hi - lo + 1, 0), zeros(hi - lo + 1, 0);
+	for (std::size_t x = 0; x < width; ++x) {
+		std::fill(ones.begin(), ones.end(), 0);
+		std::fill(zeros.begin(), zeros.end(), 0);
+		for (std::size_t row = 0; row < horizontal.size(); ++row) {
+			const double value = horizontal[row][x];
+			ones[row + 1] = ones[row] + (value == 1.0);
+			zeros[row + 1] = zeros[row] + (value == 0.0);
+		}
+		for (std::size_t z = first; z < end; ++z) {
+			const auto zlo = z > static_cast<std::size_t>(radius)
+									 ? z - static_cast<std::size_t>(radius)
+									 : 0;
+			const auto zhi = std::min(height, z + static_cast<std::size_t>(radius) + 1);
+			const auto local_lo = zlo - lo;
+			const auto local_hi = zhi - lo;
+			if (ones[local_hi] - ones[local_lo] == zhi - zlo) {
+				out[z - first][x] = 1.0f;
+				continue;
+			}
+			if (zeros[local_hi] - zeros[local_lo] == zhi - zlo)
+				continue;
+			double sum = 0.0, weight = 0.0;
+			for (int k = -radius; k <= radius; ++k) {
+				const auto sz = static_cast<std::int64_t>(z) + k;
+				if (sz < 0 || sz >= static_cast<std::int64_t>(height))
+					continue;
+				const double w = kernel[static_cast<std::size_t>(k + radius)];
+				sum += horizontal[static_cast<std::size_t>(sz) - lo][x] * w;
+				weight += w;
+			}
+			out[z - first][x] = static_cast<float>(weight > 0.0 ? sum / weight : 0.0);
+		}
+	}
+	return out;
+}
+
+WaterBlendMask build_water_blend_mask_banded(
+		const std::vector<std::vector<std::uint8_t>> &grid, std::size_t lc_width,
+		std::size_t lc_height, std::size_t world_width, std::size_t world_height,
+		double cells_per_meter_value)
+{
+	WaterBlendMask mask;
+	mask.width = world_width;
+	mask.height = world_height;
+	mask.words_per_row = world_width / 64 + (world_width % 64 != 0);
+	if (!world_width || !world_height ||
+			mask.words_per_row > std::numeric_limits<std::size_t>::max() / world_height)
+		return mask;
+	mask.bits.assign(mask.words_per_row * world_height, 0);
+	if (!lc_width || !lc_height || grid.size() < lc_height)
+		return mask;
+	for (std::size_t z = 0; z < lc_height; ++z)
+		if (grid[z].size() < lc_width)
+			return mask;
+
+	const auto kernel = gaussian_kernel(std::max(3.0, 3.0 * cells_per_meter_value));
+	const int radius = static_cast<int>(kernel.size() / 2);
+	std::vector<std::tuple<std::size_t, std::size_t, double>> columns;
+	columns.reserve(world_width);
+	for (std::size_t x = 0; x < world_width; ++x)
+		columns.push_back(blend_between_cells(x, world_width, lc_width));
+
+	constexpr std::size_t BAND_ROWS = 256;
+	for (std::size_t start = 0; start < world_height; start += BAND_ROWS) {
+		const auto end = std::min(world_height, start + BAND_ROWS);
+		const auto first =
+				std::get<0>(blend_between_cells(start, world_height, lc_height));
+		const auto last =
+				std::get<1>(blend_between_cells(end - 1, world_height, lc_height));
+		const auto smooth = smooth_water_rows(
+				grid, lc_width, lc_height, kernel, radius, first, last + 1);
+		parallel_rows(start, end, [&](std::size_t z) {
+			const auto [z0, z1, tz] = blend_between_cells(z, world_height, lc_height);
+			const auto &upper = smooth[z0 - first];
+			const auto &lower = smooth[z1 - first];
+			auto *row = mask.bits.data() + z * mask.words_per_row;
+			for (std::size_t x = 0; x < world_width; ++x) {
+				const auto [x0, x1, tx] = columns[x];
+				const double top =
+						double(upper[x0]) * (1.0 - tx) + double(upper[x1]) * tx;
+				const double bottom =
+						double(lower[x0]) * (1.0 - tx) + double(lower[x1]) * tx;
+				if (top * (1.0 - tz) + bottom * tz > 0.5)
+					row[x >> 6] |= std::uint64_t{1} << (x & 63);
+			}
+		});
+	}
+	return mask;
+}
+} // namespace
+
 std::vector<std::vector<uint8_t>> compute_water_distance(
 		const std::vector<std::vector<uint8_t>> &grid, std::size_t width,
 		std::size_t height)
@@ -775,39 +935,8 @@ const WaterBlendMask &LandCoverData::water_blend_mask(
 		mask.width = world_width;
 		mask.height = world_height;
 		mask.words_per_row = world_width / 64 + (world_width % 64 != 0);
-		if (mask.height && mask.words_per_row <=
-								   std::numeric_limits<std::size_t>::max() / mask.height)
-			mask.bits.assign(mask.words_per_row * mask.height, 0);
-		if (width && height && mask.bits.size() && grid.size() >= height) {
-			const auto smooth =
-					compute_water_blend_smooth(grid, width, height, cells_per_meter);
-			parallel_rows(0, world_height, [&](std::size_t z) {
-				const double fz = std::clamp(double(z) / double(std::max<std::size_t>(
-																 1, world_height - 1)),
-										  0.0, 1.0) *
-								  double(height - 1);
-				const auto z0 = std::min<std::size_t>(std::floor(fz), height - 1);
-				const auto z1 = std::min(z0 + 1, height - 1);
-				const double tz = fz - std::floor(fz);
-				if (smooth[z0].size() < width || smooth[z1].size() < width)
-					return;
-				for (std::size_t x = 0; x < world_width; ++x) {
-					const double fx = std::clamp(double(x) / double(std::max<std::size_t>(
-																	 1, world_width - 1)),
-											  0.0, 1.0) *
-									  double(width - 1);
-					const auto x0 = std::min<std::size_t>(std::floor(fx), width - 1);
-					const auto x1 = std::min(x0 + 1, width - 1);
-					const double tx = fx - std::floor(fx);
-					const double top = smooth[z0][x0] * (1.0 - tx) + smooth[z0][x1] * tx;
-					const double bottom =
-							smooth[z1][x0] * (1.0 - tx) + smooth[z1][x1] * tx;
-					if (top * (1.0 - tz) + bottom * tz > .5)
-						mask.bits[z * mask.words_per_row + (x >> 6)] |= std::uint64_t(1)
-																		<< (x & 63);
-				}
-			});
-		}
+		mask = build_water_blend_mask_banded(
+				grid, width, height, world_width, world_height, cells_per_meter);
 		cache->mask = std::move(mask);
 		cache->mask_width = world_width;
 		cache->mask_height = world_height;

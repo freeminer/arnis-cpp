@@ -30,6 +30,9 @@ struct InteriorRequest
 	double scale;
 	Block floor_block;
 	std::uint64_t seed;
+	std::optional<bool> flats;
+	bool single_house{false};
+	bool ground_level{true};
 };
 
 void generate_building_interior(WorldEditor &editor, const InteriorRequest &request);

@@ -768,8 +768,9 @@ void decorate_region(WorldEditor &editor, const Args &args, const ::XZBBox &bbox
 			snow_y == std::numeric_limits<int>::max() ||
 							snow_y == std::numeric_limits<int>::min()
 					? snow_y
-					: snow_y - rust_numeric::round_i32(ALPINE_BAND_METRES *
-													   editor.ground->blocks_per_meter());
+					: snow_y - rust_numeric::round_i32(
+									   editor.ground->alpine_band_meters() *
+									   editor.ground->blocks_per_meter());
 	for (int chunk_x = chunk_min_x; chunk_x <= chunk_max_x; ++chunk_x) {
 		for (int chunk_z = chunk_min_z; chunk_z <= chunk_max_z; ++chunk_z) {
 			for (std::uint64_t origin = 0; origin < 4; ++origin) {

@@ -77,6 +77,8 @@ InsetPlan plan_attached_steps(const std::vector<ProcessedElement> &elements,
 // Shared underground predicate used by building generation and blueprint
 // outlines, matching Rust's is_underground_building helper.
 bool is_underground_building(const tags_t &tags);
+void mark_levels_around(
+		std::vector<ProcessedElement> &elements, double scale, bool pieces);
 
 enum class BuildingCondition
 {

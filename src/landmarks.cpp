@@ -16,12 +16,17 @@
 #include "structures/reichstag.h"
 #include "structures/september_11_memorial.h"
 #include "element_processing/connected_blocks.h"
+#include "element_processing/buildings.h"
 #include "element_processing/way_segments.h"
 #include "ground_decoration.h"
 #include "unicode_text.h"
 #include "world_editor/floor_state.h"
 #include "projection/projection_spec.h"
 #include "clipping.h"
+#include "bresenham.h"
+#include "../../fm_model_footprint.h"
+#include "models_3d/wikidata/wikidata_index.h"
+#include "models_3d/catalogue/client.h"
 
 #include <algorithm>
 #include <array>
@@ -103,6 +108,137 @@ std::vector<std::pair<int, int>> points(const ProcessedElement &element)
 				result.push_back({node.x, node.z});
 		}
 	return result;
+}
+
+bool stands_on_a_roof(const tags_t &tags)
+{
+	if (tags.contains("building") || tags.contains("building:part"))
+		return false;
+	const auto kind = tags.get("man_made");
+	if (kind == "mast" || kind == "antenna" || kind == "chimney")
+		return true;
+	if (!tags.contains("barrier"))
+		return false;
+	auto height = trim(tags.get("min_height"));
+	if (height.empty())
+		return false;
+	if (height.back() == 'm')
+		height.pop_back();
+	height = trim(std::move(height));
+	try {
+		std::size_t parsed = 0;
+		return std::stod(height, &parsed) > 0.0 && parsed == height.size();
+	} catch (...) {
+		return false;
+	}
+}
+
+std::vector<std::pair<int, int>> whole_line(const ProcessedElement &element)
+{
+	const auto found = element.tags().find("arnis:whole_line");
+	if (found != element.tags().end()) {
+		std::vector<std::pair<int, int>> result;
+		std::string_view text = found->second;
+		bool valid = true;
+		while (!text.empty()) {
+			while (!text.empty() && text.front() == ' ')
+				text.remove_prefix(1);
+			if (text.empty())
+				break;
+			const auto end = text.find(' ');
+			const auto token = text.substr(0, end);
+			const auto comma = token.find(',');
+			int x = 0, z = 0;
+			if (comma == std::string_view::npos) {
+				valid = false;
+				break;
+			}
+			const auto [xp, xe] = std::from_chars(token.data(), token.data() + comma, x);
+			const auto [zp, ze] = std::from_chars(
+					token.data() + comma + 1, token.data() + token.size(), z);
+			if (xe != std::errc{} || ze != std::errc{} || xp != token.data() + comma ||
+					zp != token.data() + token.size()) {
+				valid = false;
+				break;
+			}
+			result.emplace_back(x, z);
+			if (end == std::string_view::npos)
+				break;
+			text.remove_prefix(end + 1);
+		}
+		if (valid && !result.empty()) {
+			if (result.size() > 1 && result.front() == result.back())
+				result.pop_back();
+			return result;
+		}
+	}
+	auto result = points(element);
+	if (result.size() > 1 && result.front() == result.back())
+		result.pop_back();
+	return result;
+}
+
+struct EntryGround
+{
+	std::optional<model_footprint::Area> area;
+	std::set<std::pair<int, int>> walls;
+
+	bool holds(const std::pair<int, int> &at) const
+	{
+		return walls.contains(at) || (area && area->holds(at.first + 0.5, at.second));
+	}
+};
+
+std::vector<EntryGround> entry_grounds(const std::vector<const ProcessedElement *> &own)
+{
+	std::vector<EntryGround> result;
+	for (const auto *element : own) {
+		if (!element)
+			continue;
+		const auto rings = model_footprint::element_rings(*element);
+		if (!rings)
+			continue;
+		const auto area = model_footprint::Area::of(*rings);
+		if (!area)
+			continue;
+		EntryGround ground;
+		ground.area = *area;
+		for (const auto *ring : [&]() {
+				 std::vector<const model_footprint::Ring *> all;
+				 for (const auto &r : rings->outer)
+					 all.push_back(&r);
+				 for (const auto &r : rings->inner)
+					 all.push_back(&r);
+				 return all;
+			 }()) {
+			if (ring->size() < 2)
+				continue;
+			for (std::size_t i = 0; i < ring->size(); ++i) {
+				const auto &a = (*ring)[i];
+				const auto &b = (*ring)[(i + 1) % ring->size()];
+				for (const auto &[x, unused_y, z] : bresenham::bresenham_line(
+							 static_cast<int>(a.first), 0, static_cast<int>(a.second),
+							 static_cast<int>(b.first), 0, static_cast<int>(b.second))) {
+					(void)unused_y;
+					ground.walls.emplace(x, z);
+				}
+			}
+		}
+		result.push_back(std::move(ground));
+	}
+	return result;
+}
+
+bool entry_element_modelled(const ProcessedElement &element)
+{
+	if (element.tags().contains("3dmr"))
+		return true;
+	const auto qid = trim(tag(element, "wikidata"));
+	if (!qid.empty() && models_3d::lookup_wikidata(qid) != nullptr)
+		return true;
+	static const auto catalogue_index = models_3d::catalogue::load_seed_index();
+	return catalogue_index &&
+		   !catalogue_index->models_for(element.kind(), element.id()).empty();
 }
 
 bool entry_relation_keeps_members_whole(const tags_t &tags)
@@ -768,6 +904,3036 @@ std::pair<double, double> rotate(double x, double z, double degrees)
 	const double cosine = std::cos(radians);
 	const double sine = std::sin(radians);
 	return {x * cosine - z * sine, x * sine + z * cosine};
+}
+
+struct TurnedEntrySchematic
+{
+	std::shared_ptr<const structures::PalettizedSchematic> schematic;
+	int anchor_x = 0;
+	int anchor_z = 0;
+	std::shared_ptr<const struct EntryPlannedImage> planned_columns;
+};
+
+struct EntryClaimedCells
+{
+	int min_x = 0;
+	int min_y = 0;
+	int min_z = 0;
+	std::size_t width = 0;
+	std::size_t height = 0;
+	std::size_t length = 0;
+	std::vector<std::uint64_t> bits;
+
+	bool claim(int x, int y, int z)
+	{
+		const auto local_x = static_cast<std::int64_t>(x) - min_x;
+		const auto local_y = static_cast<std::int64_t>(y) - min_y;
+		const auto local_z = static_cast<std::int64_t>(z) - min_z;
+		if (local_x < 0 || local_y < 0 || local_z < 0 ||
+				local_x >= static_cast<std::int64_t>(width) ||
+				local_y >= static_cast<std::int64_t>(height) ||
+				local_z >= static_cast<std::int64_t>(length))
+			return true;
+		const auto index = static_cast<std::size_t>(local_x) +
+						   (static_cast<std::size_t>(local_z) +
+								   static_cast<std::size_t>(local_y) * length) *
+								   width;
+		const auto mask = std::uint64_t{1} << (index % 64);
+		auto &word = bits[index / 64];
+		if (word & mask)
+			return false;
+		word |= mask;
+		return true;
+	}
+};
+
+struct EntryPlannedImage
+{
+	int min_x = 0;
+	int min_z = 0;
+	int width = 0;
+	int length = 0;
+	std::vector<std::pair<int, int>> cells;
+
+	std::optional<std::pair<int, int>> get(int x, int z) const
+	{
+		const int local_x = x - min_x, local_z = z - min_z;
+		if (local_x < 0 || local_z < 0 || local_x >= width || local_z >= length)
+			return std::nullopt;
+		return cells[static_cast<std::size_t>(local_x) +
+					 static_cast<std::size_t>(local_z) * width];
+	}
+};
+
+bool sturdy_impl(const WorldEditor &editor, Block block);
+
+struct EntryTurnFrame
+{
+	int world_x = 0;
+	int world_z = 0;
+	int source_origin_x = 0;
+	int source_origin_z = 0;
+	int source_shift_x = 0;
+	int source_shift_z = 0;
+	std::size_t group_key = 0;
+	std::size_t group_rank = 0;
+	std::shared_ptr<EntryClaimedCells> claimed_cells;
+};
+
+struct EntryColumnTurn
+{
+	int quarter = 0;
+	double sine = 0.0;
+	double slant = 0.0;
+	int sign_steps = 0;
+	const EntryPlannedImage *planned_columns = nullptr;
+
+	std::pair<int, int> apply(int x, int z, int origin_x, int origin_z) const
+	{
+		if (planned_columns) {
+			if (const auto found = planned_columns->get(x, z))
+				return *found;
+		}
+		int a = x - origin_x;
+		int b = z - origin_z;
+		switch (quarter) {
+		case 1: {
+			const int old_a = a;
+			a = -b;
+			b = old_a;
+			break;
+		}
+		case 2:
+			a = -a;
+			b = -b;
+			break;
+		case 3: {
+			const int old_a = a;
+			a = b;
+			b = -old_a;
+			break;
+		}
+		default:
+			break;
+		}
+		const auto rounded_shift = [](double value) {
+			return static_cast<int>(std::floor(value + 0.5 + 1e-9));
+		};
+		a += rounded_shift(slant * b);
+		b += rounded_shift(sine * a);
+		a += rounded_shift(slant * b);
+		return {a, b};
+	}
+};
+
+using EntryCell = std::tuple<int, int, int>;
+
+bool entry_shape_block(std::string_view name)
+{
+	if (const auto colon = name.find(':'); colon != std::string_view::npos)
+		name.remove_prefix(colon + 1);
+	constexpr std::string_view suffixes[]{"_stairs", "_slab", "_pane", "_wall", "_fence",
+			"_trapdoor", "_fence_gate", "_bars"};
+	return name == "water" ||
+		   std::any_of(std::begin(suffixes), std::end(suffixes),
+				   [&](std::string_view suffix) { return name.ends_with(suffix); });
+}
+
+using EntryStairQuarters = std::array<bool, 4>;
+
+std::optional<int> entry_facing_index(const BlockWithProperties::Properties &props)
+{
+	const auto facing = props.find("facing");
+	if (facing == props.end())
+		return std::nullopt;
+	constexpr std::array<std::string_view, 4> sides{"north", "east", "south", "west"};
+	for (int i = 0; i < 4; ++i)
+		if (facing->second == sides[i])
+			return i;
+	return std::nullopt;
+}
+
+std::optional<EntryStairQuarters> entry_stair_quarters(
+		const BlockWithProperties::Properties &props)
+{
+	const auto facing = entry_facing_index(props);
+	if (!facing)
+		return std::nullopt;
+	const int f = *facing;
+	const int left = (f + 3) % 4, right = f;
+	const int back_left = (f + 2) % 4, back_right = (f + 1) % 4;
+	const auto shape = props.find("shape");
+	const std::string_view value = shape == props.end() ? "straight" : shape->second;
+	EntryStairQuarters full{};
+	if (value == "outer_left")
+		full[left] = true;
+	else if (value == "outer_right")
+		full[right] = true;
+	else if (value == "inner_left")
+		full[left] = full[right] = full[back_left] = true;
+	else if (value == "inner_right")
+		full[left] = full[right] = full[back_right] = true;
+	else
+		full[left] = full[right] = true;
+	return full;
+}
+
+std::optional<std::pair<int, std::string_view>> entry_faced_stair(
+		const EntryStairQuarters &full)
+{
+	const int count = static_cast<int>(std::count(full.begin(), full.end(), true));
+	if (count == 1) {
+		for (int q = 0; q < 4; ++q)
+			if (full[q])
+				return std::pair{(q + 1) % 4, std::string_view("outer_left")};
+	} else if (count == 2) {
+		for (int f = 0; f < 4; ++f)
+			if (full[f] && full[(f + 3) % 4])
+				return std::pair{f, std::string_view("straight")};
+	} else if (count == 3) {
+		for (int q = 0; q < 4; ++q)
+			if (!full[q])
+				return std::pair{(q + 3) % 4, std::string_view("inner_left")};
+	}
+	return std::nullopt;
+}
+
+std::pair<double, double> entry_way_up(const EntryStairQuarters &full)
+{
+	constexpr std::array<std::pair<double, double>, 4> ways{
+			{{1.0, -1.0}, {1.0, 1.0}, {-1.0, 1.0}, {-1.0, -1.0}}};
+	std::pair<double, double> out{0.0, 0.0};
+	for (std::size_t i = 0; i < full.size(); ++i)
+		if (full[i]) {
+			out.first += ways[i].first;
+			out.second += ways[i].second;
+		}
+	return out;
+}
+
+double entry_agree(std::pair<double, double> a, std::pair<double, double> b)
+{
+	const double length = std::hypot(a.first, a.second) * std::hypot(b.first, b.second);
+	return length > 0.0 ? (a.first * b.first + a.second * b.second) / length : -1.0;
+}
+
+int entry_rank(const WorldEditor &editor, Block block, std::string_view name)
+{
+	if (name.ends_with("_door"))
+		return 1;
+	if (name == "water" || entry_shape_block(name))
+		return 2;
+	if (name == "glass" || name.ends_with("_stained_glass"))
+		return 3;
+	if (sturdy_impl(editor, block) || name == "pumpkin" || name == "carved_pumpkin" ||
+			name == "jack_o_lantern" || name == "melon" || name.ends_with("shulker_box"))
+		return 4;
+	return 0;
+}
+
+struct EntryWish
+{
+	double walls = 0.0;
+	double shift = 0.0;
+	void add(double weight, double wanted)
+	{
+		walls += weight;
+		shift += weight * wanted;
+	}
+};
+
+int entry_round(double value)
+{
+	return static_cast<int>(std::floor(value + 0.5 + 1e-9));
+}
+
+std::pair<std::vector<int>, double> entry_plan_shifts(
+		const std::vector<EntryWish> &wishes, const std::vector<double> &cut,
+		const std::function<double(std::size_t)> &line)
+{
+	if (wishes.empty())
+		return {};
+	const auto mean = [&](std::size_t i) {
+		return wishes[i].walls > 0.0 ? wishes[i].shift / wishes[i].walls : line(i);
+	};
+	const bool falls = wishes.size() > 1 && line(wishes.size() - 1) < line(0);
+	std::vector<int> base(wishes.size());
+	for (std::size_t i = 0; i < base.size(); ++i)
+		base[i] = entry_round(mean(i));
+	std::vector<std::array<std::size_t, 3>> came(base.size());
+	std::array<double, 3> costs{};
+	for (std::size_t i = 0; i < base.size(); ++i) {
+		std::array<double, 3> next;
+		next.fill(std::numeric_limits<double>::infinity());
+		std::array<std::size_t, 3> from{};
+		for (std::size_t k = 0; k < 3; ++k) {
+			const int shift = base[i] + static_cast<int>(k) - 1;
+			const double off = shift - mean(i);
+			const double own = 0.6 * (wishes[i].walls + 1.0) * off * off;
+			for (std::size_t j = 0; j < costs.size(); ++j) {
+				const int step =
+						i == 0 ? 0 : shift - base[i - 1] - static_cast<int>(j) + 1;
+				const double through = step ? cut[i - 1] : 0.0;
+				const bool back = step != 0 && ((step < 0) != falls);
+				const int jump = std::max(std::abs(step) - 1, 0) + (back ? 1 : 0);
+				const double total = costs[j] + own + through + 1e4 * jump;
+				if (total < next[k] - 1e-9) {
+					next[k] = total;
+					from[k] = j;
+				}
+			}
+		}
+		costs = next;
+		came[i] = from;
+	}
+	std::size_t k = 1;
+	for (std::size_t i = 0; i < costs.size(); ++i)
+		if (costs[i] < costs[k] - 1e-9)
+			k = i;
+	const double cost = costs[k];
+	std::vector<int> shifts(base.size());
+	for (std::size_t i = base.size(); i-- > 0;) {
+		shifts[i] = base[i] + static_cast<int>(k) - 1;
+		k = came[i][k];
+	}
+	return {std::move(shifts), cost};
+}
+
+std::pair<std::vector<int>, double> entry_plan_rhythm(
+		std::size_t count, double slope, int low, const std::vector<double> &cut)
+{
+	if (count == 0)
+		return {};
+	const double half = static_cast<double>(count) / 2.0;
+	std::vector<double> slopes{slope};
+	for (int treads = 1; treads <= 9; ++treads) {
+		const double rise = slope * treads;
+		const double snapped =
+				std::copysign(static_cast<double>(entry_round(std::abs(rise))), rise) /
+				treads;
+		if (std::abs(snapped - slope) * half <= 1.0) {
+			slopes.insert(slopes.begin(), snapped);
+			break;
+		}
+	}
+	const double middle = static_cast<double>(low) + half;
+	std::optional<std::tuple<double, std::vector<int>, double>> best;
+	for (std::size_t even = 0; even < slopes.size(); ++even) {
+		for (const double phase : {0.0, -0.125, 0.125, -0.25, 0.25, -0.375, 0.375}) {
+			std::vector<int> shifts(count);
+			for (std::size_t i = 0; i < count; ++i) {
+				const double value =
+						slope * middle +
+						slopes[even] * (static_cast<double>(i) + low - middle) + phase;
+				shifts[i] = entry_round(value);
+			}
+			double through = 0.0;
+			for (std::size_t i = 0; i + 1 < count; ++i)
+				if (shifts[i] != shifts[i + 1] && i < cut.size())
+					through += cut[i];
+			const double cost = (through + 1.0) * (1.0 + 0.3 * even);
+			if (!best || cost < std::get<0>(*best) - 1e-9)
+				best.emplace(cost, std::move(shifts), through);
+		}
+	}
+	return best ? std::pair{std::move(std::get<1>(*best)), std::get<2>(*best)}
+				: std::pair<std::vector<int>, double>{};
+}
+
+struct EntryTurnPlan
+{
+	EntryPlannedImage planned;
+	int min_x = 0;
+	int min_z = 0;
+	int max_x = 0;
+	int max_z = 0;
+};
+
+// Small, vertically continuous round shafts and drums keep their own plan in
+// Rust's free-turn pipeline instead of being sheared one column at a time.
+// Preserve exact quarter-turn-symmetric slices and carry them by the planned
+// centre; this is deliberately conservative so ordinary building footprints
+// continue to use the three-shear planner unchanged.
+std::vector<std::pair<EntryCell, std::uint8_t>> preserve_entry_round_parts(
+		const structures::PalettizedSchematic &source, EntryPlannedImage &planned,
+		unsigned quarter, const WorldEditor &editor)
+{
+	if (source.width <= 0 || source.length <= 0 || quarter > 3)
+		return {};
+	using Column = std::pair<int, int>;
+	using Centre = std::pair<int, int>; // doubled coordinates, so half-block centres work
+	struct Slice
+	{
+		int y = 0;
+		std::vector<Column> columns;
+	};
+	std::map<int, std::set<Column>> layers;
+	std::map<EntryCell, std::uint8_t> slots;
+	std::vector<int> ranks;
+	ranks.reserve(source.palette.size());
+	for (const auto &state : source.palette) {
+		auto name = editor.block_name(state.block).value_or(std::string{});
+		if (const auto colon = name.find(':'); colon != std::string::npos)
+			name.erase(0, colon + 1);
+		ranks.push_back(entry_rank(editor, state.block, name));
+	}
+	for (const auto &voxel : source.voxels) {
+		if (voxel.palette_slot >= source.palette.size() ||
+				source.palette[voxel.palette_slot].block == block_definitions::AIR ||
+				voxel.x < 0 || voxel.x >= source.width || voxel.z < 0 ||
+				voxel.z >= source.length)
+			continue;
+		layers[voxel.y].emplace(voxel.x, voxel.z);
+		slots.insert_or_assign(EntryCell{voxel.x, voxel.y, voxel.z}, voxel.palette_slot);
+	}
+	std::map<Centre, std::vector<Slice>> runs;
+	for (const auto &[y, occupied] : layers) {
+		std::set<Column> unseen = occupied;
+		while (!unseen.empty()) {
+			std::vector<Column> todo{*unseen.begin()}, cells;
+			unseen.erase(todo.back());
+			while (!todo.empty()) {
+				const auto [x, z] = todo.back();
+				todo.pop_back();
+				cells.emplace_back(x, z);
+				for (int dz = -1; dz <= 1; ++dz)
+					for (int dx = -1; dx <= 1; ++dx) {
+						const Column near{x + dx, z + dz};
+						if (const auto found = unseen.find(near); found != unseen.end()) {
+							todo.push_back(near);
+							unseen.erase(found);
+						}
+					}
+			}
+			if (cells.size() < 3)
+				continue;
+			int low_x = cells.front().first, high_x = low_x;
+			int low_z = cells.front().second, high_z = low_z;
+			for (const auto &[x, z] : cells) {
+				low_x = std::min(low_x, x);
+				high_x = std::max(high_x, x);
+				low_z = std::min(low_z, z);
+				high_z = std::max(high_z, z);
+			}
+			const int width = high_x - low_x + 1, length = high_z - low_z + 1;
+			if (width != length || width > 64)
+				continue;
+			const Centre centre{low_x + high_x, low_z + high_z};
+			std::set<Column> slice(cells.begin(), cells.end());
+			const auto stays = [&](double sine, double cosine) {
+				std::size_t both = 0, either = 0;
+				const double middle = static_cast<double>(width - 1) / 2.0;
+				for (int z = -1; z <= length; ++z)
+					for (int x = -1; x <= width; ++x) {
+						const double a = x - middle, b = z - middle;
+						const Column to{
+								entry_round(a * cosine - b * sine + middle) + low_x,
+								entry_round(a * sine + b * cosine + middle) + low_z};
+						const bool here = slice.contains({x + low_x, z + low_z});
+						const bool there = slice.contains(to);
+						both += here && there;
+						either += here || there;
+					}
+				return static_cast<double>(both) / std::max<std::size_t>(either, 1);
+			};
+			const double quarter_stays = stays(1.0, 0.0);
+			const double even_floor = width < 12 ? 0.9 : 0.8;
+			const double diagonal = std::sqrt(0.5);
+			const bool round = width <= 7 || stays(diagonal, diagonal) >= 0.84;
+			if (quarter_stays >= even_floor && round)
+				runs[centre].push_back({y, std::move(cells)});
+		}
+	}
+	std::vector<std::pair<EntryCell, std::uint8_t>> supports;
+	for (auto &[centre, slices] : runs) {
+		std::sort(slices.begin(), slices.end(),
+				[](const Slice &a, const Slice &b) { return a.y < b.y; });
+		for (std::size_t begin = 0; begin < slices.size();) {
+			std::size_t end = begin + 1;
+			while (end < slices.size() && slices[end].y == slices[end - 1].y + 1)
+				++end;
+			if (end - begin >= 3) {
+				const auto &bottom = slices[begin];
+				if (bottom.y > 0) {
+					for (const auto &[x, z] : bottom.columns) {
+						const auto base = slots.find({x, bottom.y, z});
+						const auto under = slots.find({x, bottom.y - 1, z});
+						if (base != slots.end() && under != slots.end() &&
+								base->second < ranks.size() &&
+								under->second < ranks.size() &&
+								ranks[base->second] >= 2 && ranks[under->second] >= 2)
+							supports.emplace_back(
+									EntryCell{x, bottom.y - 1, z}, under->second);
+					}
+				}
+				for (std::size_t i = begin; i < end; ++i) {
+					const auto &slice = slices[i];
+					long long sum_x = 0, sum_z = 0;
+					for (const auto &[x, z] : slice.columns) {
+						const auto at = static_cast<std::size_t>(x) +
+										static_cast<std::size_t>(z) * source.width;
+						if (at < planned.cells.size()) {
+							sum_x += planned.cells[at].first;
+							sum_z += planned.cells[at].second;
+						}
+					}
+					const long long count = static_cast<long long>(slice.columns.size());
+					const int target_x = static_cast<int>(
+							std::floor(static_cast<double>(sum_x) / count + 0.5));
+					const int target_z = static_cast<int>(
+							std::floor(static_cast<double>(sum_z) / count + 0.5));
+					for (const auto &[x, z] : slice.columns) {
+						const int rx2 = 2 * x - centre.first;
+						const int rz2 = 2 * z - centre.second;
+						int dx2 = rx2, dz2 = rz2;
+						for (unsigned q = 0; q < quarter; ++q) {
+							const int old = dx2;
+							dx2 = -dz2;
+							dz2 = old;
+						}
+						const auto at = static_cast<std::size_t>(x) +
+										static_cast<std::size_t>(z) * source.width;
+						if (at < planned.cells.size())
+							planned.cells[at] = {target_x + entry_round(dx2 / 2.0),
+									target_z + entry_round(dz2 / 2.0)};
+					}
+				}
+			}
+			begin = end;
+		}
+	}
+	return supports;
+}
+
+EntryTurnPlan plan_entry_columns(const structures::PalettizedSchematic &source,
+		int source_height, int ground_y, int origin_x, int origin_z, int shift_x,
+		int shift_z, const EntryColumnTurn &turn, const WorldEditor &editor)
+{
+	const auto quarter = [&](int x, int z) {
+		int a = x + shift_x - origin_x;
+		int b = z + shift_z - origin_z;
+		switch (turn.quarter) {
+		case 1: {
+			const int old = a;
+			a = -b;
+			b = old;
+			break;
+		}
+		case 2:
+			a = -a;
+			b = -b;
+			break;
+		case 3: {
+			const int old = a;
+			a = b;
+			b = -old;
+			break;
+		}
+		default:
+			break;
+		}
+		return std::pair{a, b};
+	};
+	std::array<std::pair<int, int>, 4> corners{quarter(0, 0),
+			quarter(source.width - 1, 0), quarter(0, source.length - 1),
+			quarter(source.width - 1, source.length - 1)};
+	int q_min_x = corners[0].first, q_max_x = corners[0].first;
+	int q_min_z = corners[0].second, q_max_z = corners[0].second;
+	for (const auto &[x, z] : corners) {
+		q_min_x = std::min(q_min_x, x);
+		q_max_x = std::max(q_max_x, x);
+		q_min_z = std::min(q_min_z, z);
+		q_max_z = std::max(q_max_z, z);
+	}
+	const int width = q_max_x - q_min_x + 1;
+	const int length = q_max_z - q_min_z + 1;
+	if (width <= 0 || length <= 0 ||
+			static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(length) >
+					16'000'000)
+		throw std::runtime_error("drawing is too large to plan its turn");
+	const auto index = [width](int x, int z) {
+		return static_cast<std::size_t>(x) + static_cast<std::size_t>(z) * width;
+	};
+	std::vector<std::string> names;
+	names.reserve(source.palette.size());
+	for (const auto &state : source.palette) {
+		auto name = editor.block_name(state.block).value_or(std::string{});
+		if (const auto colon = name.find(':'); colon != std::string::npos)
+			name.erase(0, colon + 1);
+		names.push_back(std::move(name));
+	}
+	const auto rank = [&](std::optional<std::uint8_t> slot) {
+		return slot && *slot < source.palette.size()
+					   ? entry_rank(editor, source.palette[*slot].block, names[*slot])
+					   : 0;
+	};
+	std::map<EntryCell, std::uint8_t> cells;
+	std::vector<std::uint8_t> drawn(static_cast<std::size_t>(width) * length, 0);
+	for (const auto &voxel : source.voxels) {
+		if (voxel.palette_slot >= source.palette.size() || voxel.x < 0 ||
+				voxel.x >= source.width || voxel.z < 0 || voxel.z >= source.length ||
+				voxel.y < 0 || voxel.y >= source_height ||
+				source.palette[voxel.palette_slot].block == block_definitions::AIR)
+			continue;
+		const auto [a, b] = quarter(voxel.x, voxel.z);
+		const int x = a - q_min_x, z = b - q_min_z;
+		cells.insert_or_assign(EntryCell{x, voxel.y, z}, voxel.palette_slot);
+		drawn[index(x, z)] = 1;
+	}
+	const auto get = [&](int x, int y, int z) -> std::optional<std::uint8_t> {
+		if (x < 0 || z < 0 || x >= width || z >= length || y < 0 || y >= source_height)
+			return std::nullopt;
+		const auto found = cells.find({x, y, z});
+		return found == cells.end() ? std::nullopt
+									: std::optional<std::uint8_t>(found->second);
+	};
+	const int first_layer = std::clamp(ground_y, 0, std::max(0, source_height));
+	std::array<std::vector<double>, 2> walls, cuts;
+	for (auto &values : walls)
+		values.assign(drawn.size(), 0.0);
+	for (auto &values : cuts)
+		values.assign(drawn.size(), 0.0);
+	std::vector<std::uint8_t> open(drawn.size());
+	std::vector<std::pair<int, int>> queue;
+	const auto open_at = [&](int x, int z) {
+		if (x < 0 || z < 0 || x >= width || z >= length)
+			return true;
+		return open[index(x, z)] != 0;
+	};
+	for (int y = first_layer; y < source_height; ++y) {
+		std::fill(open.begin(), open.end(), 0);
+		queue.clear();
+		for (int x = 0; x < width; ++x) {
+			queue.emplace_back(x, 0);
+			queue.emplace_back(x, length - 1);
+		}
+		for (int z = 0; z < length; ++z) {
+			queue.emplace_back(0, z);
+			queue.emplace_back(width - 1, z);
+		}
+		while (!queue.empty()) {
+			const auto [x, z] = queue.back();
+			queue.pop_back();
+			if (x < 0 || z < 0 || x >= width || z >= length || open[index(x, z)] ||
+					get(x, y, z))
+				continue;
+			open[index(x, z)] = 1;
+			queue.emplace_back(x + 1, z);
+			queue.emplace_back(x - 1, z);
+			queue.emplace_back(x, z + 1);
+			queue.emplace_back(x, z - 1);
+		}
+		const auto arch = [&](int x, int z) {
+			if (!open_at(x, z))
+				return false;
+			for (int above = y + 1; above <= y + 6; ++above)
+				if (rank(get(x, above, z)) >= 1)
+					return true;
+			return false;
+		};
+		for (int z = 0; z < length; ++z) {
+			for (int x = 0; x < width; ++x) {
+				if (!drawn[index(x, z)])
+					continue;
+				const auto id = get(x, y, z);
+				const int id_rank = rank(id);
+				for (int axis = 0; axis < 2; ++axis) {
+					const int dx = axis == 0 ? 1 : 0;
+					const int dz = axis == 0 ? 0 : 1;
+					const int nx = x + dx, nz = z + dz;
+					const auto other = get(nx, y, nz);
+					if (!id) {
+						if (!other && arch(x, z) && arch(nx, nz))
+							cuts[axis][index(x, z)] += 1.0;
+						continue;
+					}
+					const bool faces = axis == 0 ? open_at(x, z + 1) || open_at(x, z - 1)
+												 : open_at(x + 1, z) || open_at(x - 1, z);
+					const int other_rank = rank(other);
+					if (id_rank < 1 || !other || !faces)
+						continue;
+					walls[axis][index(x, z)] += 1.0;
+					const bool sees = id_rank == 1 || id_rank == 3;
+					const bool other_sees = other_rank == 1 || other_rank == 3;
+					if (sees && other_sees)
+						cuts[axis][index(x, z)] += 3.0;
+					else if (id != other || id_rank < 4)
+						cuts[axis][index(x, z)] += 0.1;
+				}
+			}
+		}
+	}
+	const auto phases = std::array{0.0, -0.125, 0.125, -0.25, 0.25, -0.375, 0.375};
+	const auto best = [&](const std::vector<EntryWish> &wishes,
+							  const std::vector<double> &cut, const auto &line) {
+		std::vector<int> planned;
+		double cost = std::numeric_limits<double>::infinity();
+		for (const double phase : phases) {
+			auto moved = wishes;
+			for (auto &wish : moved)
+				wish.shift += phase * wish.walls;
+			auto candidate = entry_plan_shifts(
+					moved, cut, [&](std::size_t i) { return line(i) + phase; });
+			if (candidate.second < cost - 1e-9) {
+				cost = candidate.second;
+				planned = std::move(candidate.first);
+			}
+		}
+		return planned;
+	};
+	const auto through = [&](const std::vector<int> &shifts,
+								 const std::vector<double> &cut) {
+		double total = 0.0;
+		for (std::size_t i = 0; i + 1 < shifts.size() && i < cut.size(); ++i)
+			if (shifts[i] != shifts[i + 1])
+				total += cut[i];
+		return total;
+	};
+	const auto choose = [&](std::pair<std::vector<int>, double> even,
+								std::vector<int> planned,
+								const std::vector<double> &cut) {
+		return even.second <= 1.15 * through(planned, cut) + 1e-9 ? std::move(even.first)
+																  : std::move(planned);
+	};
+	const int origin_q_x = -q_min_x, origin_q_z = -q_min_z;
+	const auto first_line = [&](int z) { return turn.slant * (z - origin_q_z); };
+	std::vector<EntryWish> wishes_first(length);
+	std::vector<double> cuts_first(length);
+	for (int z = 0; z < length; ++z)
+		for (int x = 0; x < width; ++x) {
+			const auto at_index = index(x, z);
+			wishes_first[z].add(walls[1][at_index], first_line(z));
+			cuts_first[z] += cuts[1][at_index];
+		}
+	const auto first_planned = best(wishes_first, cuts_first,
+			[&](std::size_t z) { return first_line(static_cast<int>(z)); });
+	const auto first =
+			choose(entry_plan_rhythm(length, turn.slant, -origin_q_z, cuts_first),
+					first_planned, cuts_first);
+	const auto a1 = [&](int x, int z) { return x - origin_q_x + first[z]; };
+	const auto ends = [&](const auto &f) {
+		std::pair<int, int> out{
+				std::numeric_limits<int>::max(), std::numeric_limits<int>::min()};
+		for (int z = 0; z < length; ++z)
+			for (int x = 0; x < width; ++x) {
+				const int value = f(x, z);
+				out.first = std::min(out.first, value);
+				out.second = std::max(out.second, value);
+			}
+		return out;
+	};
+	const auto [low_a, high_a] = ends(a1);
+	std::vector<EntryWish> wishes_second(static_cast<std::size_t>(high_a - low_a + 1));
+	std::vector<double> cuts_second(wishes_second.size());
+	const double cosine = std::sqrt(std::max(0.0, 1.0 - turn.sine * turn.sine));
+	for (int z = 0; z < length; ++z)
+		for (int x = 0; x < width; ++x) {
+			const auto at_index = index(x, z);
+			const auto i = static_cast<std::size_t>(a1(x, z) - low_a);
+			const double exact_b =
+					(x - origin_q_x) * turn.sine + (z - origin_q_z) * cosine;
+			wishes_second[i].add(walls[0][at_index], exact_b - (z - origin_q_z));
+			cuts_second[i] += cuts[0][at_index];
+		}
+	const auto second_planned = best(wishes_second, cuts_second,
+			[&](std::size_t i) { return turn.sine * (static_cast<int>(i) + low_a); });
+	const auto second =
+			choose(entry_plan_rhythm(wishes_second.size(), turn.sine, low_a, cuts_second),
+					second_planned, cuts_second);
+	const auto b2 = [&](int x, int z) {
+		return z - origin_q_z + second[static_cast<std::size_t>(a1(x, z) - low_a)];
+	};
+	const auto [low_b, high_b] = ends(b2);
+	std::vector<EntryWish> wishes_third(static_cast<std::size_t>(high_b - low_b + 1));
+	std::vector<double> cuts_third(wishes_third.size());
+	for (int z = 0; z < length; ++z)
+		for (int x = 0; x < width; ++x) {
+			const auto at_index = index(x, z);
+			const auto i = static_cast<std::size_t>(b2(x, z) - low_b);
+			const double exact_a =
+					(x - origin_q_x) * cosine - (z - origin_q_z) * turn.sine;
+			wishes_third[i].add(walls[1][at_index], exact_a - a1(x, z));
+			if (z + 1 < length && first[z] == first[z + 1])
+				cuts_third[i] += cuts[1][at_index];
+		}
+	const auto third_planned = best(wishes_third, cuts_third,
+			[&](std::size_t i) { return turn.slant * (static_cast<int>(i) + low_b); });
+	const auto third =
+			choose(entry_plan_rhythm(wishes_third.size(), turn.slant, low_b, cuts_third),
+					third_planned, cuts_third);
+	std::vector<std::pair<int, int>> image(drawn.size());
+	EntryTurnPlan result;
+	result.min_x = result.min_z = std::numeric_limits<int>::max();
+	result.max_x = result.max_z = std::numeric_limits<int>::min();
+	for (int z = 0; z < length; ++z)
+		for (int x = 0; x < width; ++x) {
+			const int b = b2(x, z);
+			const std::pair<int, int> to{
+					a1(x, z) + third[static_cast<std::size_t>(b - low_b)], b};
+			image[index(x, z)] = to;
+			result.min_x = std::min(result.min_x, to.first);
+			result.max_x = std::max(result.max_x, to.first);
+			result.min_z = std::min(result.min_z, to.second);
+			result.max_z = std::max(result.max_z, to.second);
+		}
+	result.planned.min_x = shift_x;
+	result.planned.min_z = shift_z;
+	result.planned.width = source.width;
+	result.planned.length = source.length;
+	result.planned.cells.resize(static_cast<std::size_t>(source.width) * source.length);
+	for (int z = 0; z < source.length; ++z)
+		for (int x = 0; x < source.width; ++x) {
+			const auto [a, b] = quarter(x, z);
+			result.planned.cells[static_cast<std::size_t>(x) +
+								 static_cast<std::size_t>(z) * source.width] =
+					image[index(a - q_min_x, b - q_min_z)];
+		}
+	return result;
+}
+
+std::pair<int, int> entry_quarter_cell(
+		int x, int z, int origin_x, int origin_z, int shift_x, int shift_z, int quarter)
+{
+	int a = x + shift_x - origin_x;
+	int b = z + shift_z - origin_z;
+	switch (quarter) {
+	case 1: {
+		const int old_a = a;
+		a = -b;
+		b = old_a;
+		break;
+	}
+	case 2:
+		a = -a;
+		b = -b;
+		break;
+	case 3: {
+		const int old_a = a;
+		a = b;
+		b = -old_a;
+		break;
+	}
+	default:
+		break;
+	}
+	return {a, b};
+}
+
+std::optional<EntryStairQuarters> entry_wanted_stair(const EntryCell &cell,
+		const std::map<EntryCell, std::uint8_t> &cells,
+		const std::vector<BlockWithProperties> &palette,
+		const std::vector<std::string> &names, const WorldEditor &editor)
+{
+	const auto own = cells.find(cell);
+	if (own == cells.end() || own->second >= palette.size())
+		return std::nullopt;
+	const auto own_properties = palette[own->second].properties
+										? *palette[own->second].properties
+										: BlockWithProperties::Properties{};
+	const auto own_half = own_properties.find("half");
+	const bool top = own_half != own_properties.end() && own_half->second == "top";
+	const auto [x, y, z] = cell;
+	constexpr std::array<std::pair<int, int>, 4> sides{
+			{{0, -1}, {1, 0}, {0, 1}, {-1, 0}}};
+	std::array<int, 4> strength{};
+	for (std::size_t side = 0; side < sides.size(); ++side) {
+		const auto [dx, dz] = sides[side];
+		const auto neighbor = cells.find({x + dx, y, z + dz});
+		if (neighbor == cells.end() || neighbor->second >= palette.size()) {
+			strength[side] = -1;
+			continue;
+		}
+		const auto slot = neighbor->second;
+		const auto &name = names[slot];
+		const auto props = palette[slot].properties ? *palette[slot].properties
+													: BlockWithProperties::Properties{};
+		if (name.ends_with("_stairs")) {
+			const auto half = props.find("half");
+			strength[side] =
+					(half != props.end() && (half->second == "top") != top) ? 1 : 0;
+		} else if (name.ends_with("_slab")) {
+			const auto type = props.find("type");
+			strength[side] =
+					type != props.end() && (type->second == "double" ||
+												   (type->second == "top" && !top) ||
+												   (type->second == "bottom" && top))
+							? 1
+							: -1;
+		} else {
+			strength[side] = entry_rank(editor, palette[slot].block, name) >= 3 ? 1 : -1;
+		}
+	}
+	const int total = std::accumulate(strength.begin(), strength.end(), 0);
+	EntryStairQuarters full{};
+	for (std::size_t q = 0; q < full.size(); ++q) {
+		const int near = strength[q] + strength[(q + 1) % 4];
+		const int far = strength[(q + 2) % 4] + strength[(q + 3) % 4];
+		full[q] = near > far || (near == far && total > 0);
+	}
+	return entry_faced_stair(full) ? std::optional<EntryStairQuarters>(full)
+								   : std::nullopt;
+}
+
+std::set<EntryCell> mark_entry_following_stairs(
+		const structures::PalettizedSchematic &source,
+		const structures::PalettizedSchematic &turned, int origin_x, int origin_z,
+		int shift_x, int shift_z, const EntryColumnTurn &turn, const WorldEditor &editor)
+{
+	std::vector<std::string> names;
+	names.reserve(turned.palette.size());
+	for (const auto &state : turned.palette) {
+		auto name = editor.block_name(state.block).value_or(std::string{});
+		if (const auto colon = name.find(':'); colon != std::string::npos)
+			name.erase(0, colon + 1);
+		names.push_back(std::move(name));
+	}
+	std::map<EntryCell, std::uint8_t> cells;
+	for (const auto &voxel : source.voxels) {
+		if (voxel.palette_slot >= turned.palette.size() ||
+				turned.palette[voxel.palette_slot].block == block_definitions::AIR)
+			continue;
+		const auto [x, z] = entry_quarter_cell(
+				voxel.x, voxel.z, origin_x, origin_z, shift_x, shift_z, turn.quarter);
+		cells.insert_or_assign(EntryCell{x, voxel.y, z}, voxel.palette_slot);
+	}
+	std::set<EntryCell> follows;
+	for (const auto &[cell, slot] : cells) {
+		if (!names[slot].ends_with("_stairs"))
+			continue;
+		const auto state = turned.palette[slot].properties
+								   ? *turned.palette[slot].properties
+								   : BlockWithProperties::Properties{};
+		const auto drawn = entry_stair_quarters(state);
+		const auto slope = entry_wanted_stair(cell, cells, turned.palette, names, editor);
+		if (!drawn || !slope ||
+				entry_agree(entry_way_up(*drawn), entry_way_up(*slope)) <= 0.7)
+			continue;
+		follows.insert(cell);
+	}
+	return follows;
+}
+
+std::pair<double, double> entry_exact_turn(
+		double x, double z, int origin_x, int origin_z, const EntryColumnTurn &turn)
+{
+	double a = x - origin_x;
+	double b = z - origin_z;
+	switch (turn.quarter) {
+	case 1: {
+		const double old_a = a;
+		a = -b;
+		b = old_a;
+		break;
+	}
+	case 2:
+		a = -a;
+		b = -b;
+		break;
+	case 3: {
+		const double old_a = a;
+		a = b;
+		b = -old_a;
+		break;
+	}
+	default:
+		break;
+	}
+	const double cosine = std::sqrt(std::max(0.0, 1.0 - turn.sine * turn.sine));
+	return {a * cosine - b * turn.sine, a * turn.sine + b * cosine};
+}
+
+std::vector<std::pair<int, int>> entry_seam_between(int x1, int z1, int x2, int z2,
+		std::pair<double, double> true_start, std::pair<double, double> true_end)
+{
+	const int dx = x2 - x1, dz = z2 - z1;
+	if (std::abs(dx) == 1 && std::abs(dz) == 1) {
+		const std::pair<int, int> first{x1, z2}, second{x2, z1};
+		const std::pair midpoint{(true_start.first + true_end.first) * 0.5,
+				(true_start.second + true_end.second) * 0.5};
+		const auto distance = [&](const auto &point) {
+			const double x = point.first - midpoint.first;
+			const double z = point.second - midpoint.second;
+			return x * x + z * z;
+		};
+		return {distance(second) < distance(first) ? second : first};
+	}
+	const double ax = true_start.first, az = true_start.second;
+	const double bx = true_end.first, bz = true_end.second;
+	const double vx = bx - ax, vz = bz - az;
+	const double length_sq = std::max(1e-9, vx * vx + vz * vz);
+	const auto distance = [&](std::pair<int, int> point) {
+		const double px = point.first - ax, pz = point.second - az;
+		const double t = std::clamp((px * vx + pz * vz) / length_sq, 0.0, 1.0);
+		const double ex = px - t * vx, ez = pz - t * vz;
+		return ex * ex + ez * ez;
+	};
+	std::vector<std::pair<int, int>> path;
+	int x = x1, z = z1;
+	while (x != x2 || z != z2) {
+		const std::pair<int, int> across{
+				x + (x2 - x == 0 ? 0 : (x2 - x) / std::abs(x2 - x)), z};
+		const std::pair<int, int> down{
+				x, z + (z2 - z == 0 ? 0 : (z2 - z) / std::abs(z2 - z))};
+		if (across == std::pair{x, z})
+			std::tie(x, z) = down;
+		else if (down == std::pair{x, z})
+			std::tie(x, z) = across;
+		else if (distance(down) < distance(across) - 1e-9)
+			std::tie(x, z) = down;
+		else
+			std::tie(x, z) = across;
+		if (x != x2 || z != z2)
+			path.emplace_back(x, z);
+	}
+	return path;
+}
+
+void seal_entry_schematics(const structures::PalettizedSchematic &source,
+		structures::PalettizedSchematic &turned, int source_height, int origin_x,
+		int origin_z, int shift_x, int shift_z, const EntryColumnTurn &turn, int min_x,
+		int min_z, const WorldEditor &editor)
+{
+	std::vector<std::string> names;
+	names.reserve(source.palette.size());
+	for (const auto &state : source.palette) {
+		auto name = editor.block_name(state.block).value_or(std::string{});
+		if (const auto colon = name.find(':'); colon != std::string::npos)
+			name.erase(0, colon + 1);
+		names.push_back(std::move(name));
+	}
+	const auto rank = [&](std::uint8_t slot) {
+		return slot < source.palette.size()
+					   ? entry_rank(editor, source.palette[slot].block, names[slot])
+					   : 0;
+	};
+	std::map<EntryCell, std::uint8_t> original, cells;
+	std::set<std::pair<int, int>> columns;
+	std::map<EntryCell, EntryCell> image;
+	for (const auto &voxel : source.voxels) {
+		if (voxel.palette_slot >= source.palette.size() ||
+				source.palette[voxel.palette_slot].block == block_definitions::AIR)
+			continue;
+		const EntryCell from{voxel.x, voxel.y, voxel.z};
+		original.insert_or_assign(from, voxel.palette_slot);
+		columns.emplace(voxel.x, voxel.z);
+		const auto [x, z] =
+				turn.apply(voxel.x + shift_x, voxel.z + shift_z, origin_x, origin_z);
+		image.insert_or_assign(from, EntryCell{x - min_x, voxel.y, z - min_z});
+	}
+	for (const auto &voxel : turned.voxels)
+		if (voxel.palette_slot < turned.palette.size() &&
+				turned.palette[voxel.palette_slot].block != block_definitions::AIR)
+			cells.insert_or_assign(
+					EntryCell{voxel.x, voxel.y, voxel.z}, voxel.palette_slot);
+	const auto at = [&](int x, int y, int z) -> std::optional<std::uint8_t> {
+		const auto found = original.find({x, y, z});
+		return found == original.end() ? std::nullopt
+									   : std::optional<std::uint8_t>(found->second);
+	};
+	const auto rank_at = [&](int x, int y, int z) {
+		const auto slot = at(x, y, z);
+		return slot ? rank(*slot) : 0;
+	};
+	const auto output_rank = [&](const EntryCell &cell) {
+		const auto found = cells.find(cell);
+		if (found == cells.end() || found->second >= turned.palette.size())
+			return 0;
+		const auto slot = found->second;
+		return entry_rank(editor, turned.palette[slot].block, names[slot]);
+	};
+	std::set<EntryCell> door_ways;
+	for (const auto &[cell, slot] : original) {
+		if (!names[slot].ends_with("_door"))
+			continue;
+		const auto props = turned.palette[slot].properties
+								   ? *turned.palette[slot].properties
+								   : BlockWithProperties::Properties{};
+		const auto half = props.find("half");
+		if (half != props.end() && half->second != "lower")
+			continue;
+		const auto facing = props.find("facing");
+		const std::string_view direction =
+				facing == props.end() ? "north" : std::string_view(facing->second);
+		std::pair<int, int> side = direction == "east"	  ? std::pair{1, 0}
+								   : direction == "south" ? std::pair{0, 1}
+								   : direction == "west"  ? std::pair{-1, 0}
+														  : std::pair{0, -1};
+		const EntryCell source_door{
+				std::get<0>(cell), std::get<1>(cell), std::get<2>(cell)};
+		const auto mapped = image.find(source_door);
+		if (mapped == image.end())
+			continue;
+		const auto [x, y, z] = mapped->second;
+		door_ways.insert({x + side.first, y, z + side.second});
+		door_ways.insert({x + side.first, y + 1, z + side.second});
+	}
+	const int height = std::max(0, source_height);
+	const auto fill_pair = [&](std::pair<int, int> one, std::pair<int, int> two, int y,
+								   int up, bool edge) {
+		const auto first = at(one.first, y, one.second);
+		const auto second = at(two.first, y + up, two.second);
+		if (!first || !second)
+			return;
+		const auto low = rank(*first), high = rank(*second);
+		if (!edge) {
+			if (std::min(low, high) < 1 || std::max(low, high) <= 1)
+				return;
+		} else {
+			if (std::min(low, high) < 2)
+				return;
+			const bool joined = up == 1 ? std::max(rank_at(one.first, y + 1, one.second),
+												  rank_at(two.first, y, two.second)) >= 1
+										: std::max(rank_at(one.first, y, two.second),
+												  rank_at(two.first, y, one.second)) >= 1;
+			if (joined)
+				return;
+		}
+		const auto from = image.find({one.first, y, one.second});
+		const auto to = image.find({two.first, y + up, two.second});
+		if (from == image.end() || to == image.end())
+			return;
+		const auto [fx, fy, fz] = from->second;
+		const auto [tx, ty, tz] = to->second;
+		(void)ty;
+		const int da = std::abs(tx - fx), db = std::abs(tz - fz);
+		if (!edge && da == 1 && db == 1 &&
+				(output_rank({fx, fy, tz}) >= 1 || output_rank({tx, fy, fz}) >= 1))
+			return;
+		const bool plain = up == 1 && std::min(low, high) >= 3;
+		if (edge ? (std::max(da, db) < 2 && !(plain && da + db == 2)) : da + db < 2)
+			return;
+		const auto chosen = low >= high || up == 1 ? *first : *second;
+		const auto true_start = entry_exact_turn(
+				one.first + shift_x, one.second + shift_z, origin_x, origin_z, turn);
+		const auto true_end = entry_exact_turn(
+				two.first + shift_x, two.second + shift_z, origin_x, origin_z, turn);
+		for (const auto &[x, z] : entry_seam_between(fx, fz, tx, tz,
+					 {true_start.first - min_x, true_start.second - min_z},
+					 {true_end.first - min_x, true_end.second - min_z})) {
+			const EntryCell here{x, fy, z};
+			if (edge) {
+				const EntryCell above{x, fy + up, z};
+				const auto occupied_above = cells.find(above);
+				if (occupied_above != cells.end() &&
+						entry_rank(editor, turned.palette[occupied_above->second].block,
+								names[occupied_above->second]) >= 1)
+					continue;
+			}
+			if (!edge && door_ways.contains(here))
+				continue;
+			const auto occupied = cells.find(here);
+			if (occupied == cells.end() ||
+					turned.palette[occupied->second].block == block_definitions::LIGHT ||
+					names[occupied->second] == "light")
+				cells.insert_or_assign(here, chosen);
+		}
+	};
+	for (const auto &[x, z] : columns) {
+		for (const auto [dx, dz] : {std::pair{1, 0}, std::pair{0, 1}}) {
+			if (!columns.contains({x + dx, z + dz}))
+				continue;
+			const std::pair<int, int> one{x, z}, two{x + dx, z + dz};
+			for (int y = 0; y < height; ++y)
+				fill_pair(one, two, y, 0, false);
+		}
+		for (const auto [dx, dz, up] : {std::tuple{1, 1, 0}, std::tuple{1, -1, 0},
+					 std::tuple{1, 0, 1}, std::tuple{-1, 0, 1}, std::tuple{0, 1, 1},
+					 std::tuple{0, -1, 1}}) {
+			if (!columns.contains({x + dx, z + dz}))
+				continue;
+			const std::pair<int, int> one{x, z}, two{x + dx, z + dz};
+			for (int y = 0; y < height - up; ++y)
+				fill_pair(one, two, y, up, true);
+		}
+	}
+	turned.voxels.clear();
+	turned.voxels.reserve(cells.size());
+	for (const auto &[cell, slot] : cells) {
+		const auto [x, y, z] = cell;
+		turned.voxels.push_back({static_cast<std::int16_t>(x),
+				static_cast<std::int16_t>(y), static_cast<std::int16_t>(z), slot});
+	}
+}
+
+void step_entry_doors_out(
+		structures::PalettizedSchematic &schematic, const WorldEditor &editor)
+{
+	if (schematic.palette.empty() || schematic.voxels.empty())
+		return;
+	std::vector<std::string> names;
+	names.reserve(schematic.palette.size());
+	for (const auto &state : schematic.palette) {
+		auto name = editor.block_name(state.block).value_or(std::string{});
+		if (const auto colon = name.find(':'); colon != std::string::npos)
+			name.erase(0, colon + 1);
+		names.push_back(std::move(name));
+	}
+	const auto properties =
+			[&](std::uint8_t slot) -> const BlockWithProperties::Properties & {
+		static const BlockWithProperties::Properties empty;
+		const auto &state = schematic.palette[slot];
+		return state.properties ? *state.properties : empty;
+	};
+	std::map<EntryCell, std::uint8_t> cells;
+	for (const auto &voxel : schematic.voxels) {
+		if (voxel.palette_slot >= schematic.palette.size() ||
+				schematic.palette[voxel.palette_slot].block == block_definitions::AIR)
+			continue;
+		cells.insert_or_assign(EntryCell{voxel.x, voxel.y, voxel.z}, voxel.palette_slot);
+	}
+	const auto cell_name = [&](const EntryCell &cell) -> std::string_view {
+		const auto found = cells.find(cell);
+		return found == cells.end() ? std::string_view{} : names[found->second];
+	};
+	const auto is_door = [&](const EntryCell &cell) {
+		if (cell_name(cell).ends_with("_door"))
+			return true;
+		const auto found = cells.find(cell);
+		if (found == cells.end())
+			return false;
+		return properties(found->second).contains("hinge");
+	};
+	const auto rank = [&](const EntryCell &cell) -> int {
+		const auto found = cells.find(cell);
+		if (found == cells.end())
+			return 0;
+		const auto slot = found->second;
+		if (is_door(cell))
+			return 1;
+		if (names[slot] == "glass" || names[slot].ends_with("_stained_glass"))
+			return 3;
+		const auto &state_properties = properties(slot);
+		const auto type = state_properties.find("type");
+		const bool slab = type != state_properties.end() &&
+						  (type->second == "bottom" || type->second == "top" ||
+								  type->second == "double");
+		const bool stair = state_properties.contains("shape") &&
+						   state_properties.contains("facing") &&
+						   state_properties.contains("half");
+		const bool connected_shape =
+				state_properties.contains("north") || state_properties.contains("east") ||
+				state_properties.contains("south") || state_properties.contains("west");
+		if (entry_shape_block(names[slot]) ||
+				schematic.palette[slot].block == block_definitions::WATER || slab ||
+				stair || connected_shape)
+			return 2;
+		return sturdy_impl(editor, schematic.palette[slot].block) ? 4 : 0;
+	};
+	const auto is_free = [&](const EntryCell &cell) {
+		const auto found = cells.find(cell);
+		return found == cells.end() ||
+			   schematic.palette[found->second].block == block_definitions::LIGHT ||
+			   names[found->second] == "light";
+	};
+	const auto lower_door = [&](const EntryCell &cell) {
+		if (!is_door(cell))
+			return false;
+		const auto &props = properties(cells.at(cell));
+		const auto half = props.find("half");
+		return half == props.end() || half->second == "lower";
+	};
+	const auto facing = [&](const EntryCell &cell) {
+		const auto &props = properties(cells.at(cell));
+		const auto it = props.find("facing");
+		const auto value = it == props.end() ? std::string_view("north")
+											 : std::string_view(it->second);
+		if (value == "east")
+			return std::pair{1, 0};
+		if (value == "south")
+			return std::pair{0, 1};
+		if (value == "west")
+			return std::pair{-1, 0};
+		return std::pair{0, -1};
+	};
+	std::vector<EntryCell> doors;
+	for (const auto &[cell, slot] : cells) {
+		(void)slot;
+		if (lower_door(cell))
+			doors.push_back(cell);
+	}
+	std::set<EntryCell> done;
+	for (const auto &door : doors) {
+		if (done.contains(door))
+			continue;
+		const auto [x, y, z] = door;
+		const auto [dx, dz] = facing(door);
+		const EntryCell front{x + dx, y, z + dz};
+		const EntryCell front_top{x + dx, y + 1, z + dz};
+		if (rank(front) < 2 && rank(front_top) < 2)
+			continue;
+		const std::pair<int, int> side = dx == 0 ? std::pair{1, 0} : std::pair{0, 1};
+		std::vector<EntryCell> leaves{door};
+		for (const int direction : {-1, 1}) {
+			const EntryCell beside{
+					x + direction * side.first, y, z + direction * side.second};
+			if (lower_door(beside) && facing(beside) == std::pair{dx, dz})
+				leaves.push_back(beside);
+		}
+		const auto can_step_out = [&](const EntryCell &leaf) {
+			const auto [lx, ly, lz] = leaf;
+			for (const int half : {0, 1}) {
+				const EntryCell here{lx, ly + half, lz};
+				if (!is_door(here))
+					continue;
+				if (rank({lx + dx, ly + half, lz + dz}) < 2 ||
+						rank({lx + 2 * dx, ly + half, lz + 2 * dz}) >= 2)
+					return false;
+			}
+			return true;
+		};
+		if (!std::all_of(leaves.begin(), leaves.end(), can_step_out))
+			continue;
+		for (const auto &leaf : leaves) {
+			const auto [lx, ly, lz] = leaf;
+			for (const int half : {0, 1}) {
+				const EntryCell here{lx, ly + half, lz};
+				const auto door_block = cells.find(here);
+				if (door_block == cells.end() || !is_door(here))
+					continue;
+				const EntryCell before{lx + dx, ly + half, lz + dz};
+				const auto step = cells.find(before);
+				if (step == cells.end())
+					continue;
+				const auto door_slot = door_block->second;
+				const auto step_slot = step->second;
+				cells.insert_or_assign(here, step_slot);
+				cells.insert_or_assign(before, door_slot);
+			}
+			done.insert(leaf);
+		}
+	}
+	int max_y = 0;
+	for (const auto &[cell, slot] : cells) {
+		(void)slot;
+		max_y = std::max(max_y, std::get<1>(cell));
+	}
+	const auto still_joined = [&](const EntryCell &step) {
+		const auto [x, y, z] = step;
+		constexpr std::array<std::pair<int, int>, 4> sides{
+				{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}};
+		std::vector<EntryCell> adjacent;
+		for (const auto &[dx, dz] : sides) {
+			const EntryCell next{x + dx, y, z + dz};
+			if (rank(next) >= 1)
+				adjacent.push_back(next);
+		}
+		if (adjacent.size() < 2)
+			return true;
+		std::set<EntryCell> seen{adjacent.front()};
+		std::vector<EntryCell> todo{adjacent.front()};
+		while (!todo.empty()) {
+			const auto [cx, cy, cz] = todo.back();
+			todo.pop_back();
+			for (const auto &[dx, dz] : sides) {
+				const EntryCell next{cx + dx, cy, cz + dz};
+				if (std::abs(std::get<0>(next) - x) > 2 ||
+						std::abs(std::get<2>(next) - z) > 2 || rank(next) < 1 ||
+						!seen.insert(next).second)
+					continue;
+				todo.push_back(next);
+			}
+		}
+		return std::all_of(adjacent.begin(), adjacent.end(),
+				[&](const auto &cell) { return seen.contains(cell); });
+	};
+	std::vector<EntryCell> current_doors;
+	for (const auto &[cell, slot] : cells) {
+		(void)slot;
+		if (lower_door(cell))
+			current_doors.push_back(cell);
+	}
+	for (const auto &door : current_doors) {
+		const auto [x, y, z] = door;
+		const auto [dx, dz] = facing(door);
+		std::vector<EntryCell> steps;
+		for (const int half : {0, 1}) {
+			if (y + half > max_y)
+				continue;
+			const EntryCell step{x + dx, y + half, z + dz};
+			if (rank(step) >= 2)
+				steps.push_back(step);
+		}
+		if (steps.empty())
+			continue;
+		const std::array<std::pair<int, int>, 2> sides =
+				dx == 0 ? std::array<std::pair<int, int>, 2>{{{1, 0}, {-1, 0}}}
+						: std::array<std::pair<int, int>, 2>{{{0, 1}, {0, -1}}};
+		std::map<EntryCell, std::optional<std::uint8_t>> plan;
+		for (const auto &step : steps) {
+			const auto [sx, sy, sz] = step;
+			for (const auto &[side_x, side_z] : sides) {
+				const EntryCell beyond{sx + side_x, sy, sz + side_z};
+				const EntryCell neighbor{x + side_x, sy, z + side_z};
+				if (rank(beyond) >= 1 && rank(neighbor) < 1) {
+					const auto block = cells.find(step);
+					if (block != cells.end())
+						plan.insert_or_assign(neighbor, block->second);
+				}
+			}
+			plan.insert_or_assign(step, std::nullopt);
+		}
+		const bool has_blocked_destination = std::any_of(plan.begin(), plan.end(),
+				[&](const auto &move) { return move.second && !is_free(move.first); });
+		if (has_blocked_destination)
+			continue;
+		std::map<EntryCell, std::optional<std::uint8_t>> before;
+		for (const auto &[cell, block] : plan) {
+			(void)block;
+			const auto old = cells.find(cell);
+			before.emplace(cell, old == cells.end()
+										 ? std::nullopt
+										 : std::optional<std::uint8_t>(old->second));
+		}
+		for (const auto &[cell, block] : plan) {
+			if (block)
+				cells.insert_or_assign(cell, *block);
+			else
+				cells.erase(cell);
+		}
+		if (!std::all_of(steps.begin(), steps.end(), still_joined)) {
+			for (const auto &[cell, block] : before) {
+				if (block)
+					cells.insert_or_assign(cell, *block);
+				else
+					cells.erase(cell);
+			}
+		}
+	}
+	// Rust's open_doors(true): clear any remaining shaped block immediately
+	// in front of a door and put it beside the opening when that cell is free.
+	// Use a snapshot because moving a block can change the set of occupied cells.
+	std::vector<EntryCell> doors_to_open;
+	for (const auto &[cell, slot] : cells) {
+		(void)slot;
+		if (lower_door(cell))
+			doors_to_open.push_back(cell);
+	}
+	for (const auto &door : doors_to_open) {
+		if (!cells.contains(door))
+			continue;
+		const auto [x, y, z] = door;
+		const auto [dx, dz] = facing(door);
+		for (const int way : {1, -1}) {
+			for (const int half : {0, 1}) {
+				const EntryCell step{x + way * dx, y + half, z + way * dz};
+				if (rank(step) < 2)
+					continue;
+				const auto found = cells.find(step);
+				if (found == cells.end())
+					continue;
+				const auto slot = found->second;
+				cells.erase(found);
+				for (const int side : {1, -1}) {
+					const EntryCell beside{x + side * dz, y + half, z + side * dx};
+					if (is_free(beside)) {
+						cells.insert_or_assign(beside, slot);
+						break;
+					}
+				}
+			}
+		}
+	}
+	schematic.voxels.clear();
+	schematic.voxels.reserve(cells.size());
+	for (const auto &[cell, slot] : cells) {
+		const auto [x, y, z] = cell;
+		schematic.voxels.push_back({static_cast<std::int16_t>(x),
+				static_cast<std::int16_t>(y), static_cast<std::int16_t>(z), slot});
+	}
+}
+
+void pair_entry_doors(const structures::PalettizedSchematic &source,
+		structures::PalettizedSchematic &turned, int origin_x, int origin_z, int shift_x,
+		int shift_z, const EntryColumnTurn &turn, int min_x, int min_z,
+		const WorldEditor &editor)
+{
+	if (source.voxels.empty() || turned.palette.empty())
+		return;
+	std::vector<std::string> names;
+	names.reserve(turned.palette.size());
+	for (const auto &state : turned.palette) {
+		auto name = editor.block_name(state.block).value_or(std::string{});
+		if (const auto colon = name.find(':'); colon != std::string::npos)
+			name.erase(0, colon + 1);
+		names.push_back(std::move(name));
+	}
+	std::map<EntryCell, std::uint8_t> original, cells;
+	std::map<EntryCell, EntryCell> image;
+	for (const auto &voxel : source.voxels) {
+		if (voxel.palette_slot >= turned.palette.size() ||
+				turned.palette[voxel.palette_slot].block == block_definitions::AIR)
+			continue;
+		const EntryCell from{voxel.x, voxel.y, voxel.z};
+		original.insert_or_assign(from, voxel.palette_slot);
+		const auto [x, z] =
+				turn.apply(voxel.x + shift_x, voxel.z + shift_z, origin_x, origin_z);
+		image.insert_or_assign(from, EntryCell{x - min_x, voxel.y, z - min_z});
+	}
+	for (const auto &voxel : turned.voxels) {
+		if (voxel.palette_slot < turned.palette.size() &&
+				turned.palette[voxel.palette_slot].block != block_definitions::AIR)
+			cells.insert_or_assign(
+					EntryCell{voxel.x, voxel.y, voxel.z}, voxel.palette_slot);
+	}
+	const auto properties = [&](std::uint8_t slot) {
+		return source.palette[slot].properties ? *source.palette[slot].properties
+											   : BlockWithProperties::Properties{};
+	};
+	const auto is_door = [&](const EntryCell &cell, const auto &grid) {
+		const auto found = grid.find(cell);
+		return found != grid.end() && names[found->second].ends_with("_door");
+	};
+	const auto facing = [&](std::uint8_t slot) {
+		const auto props = properties(slot);
+		const auto found = props.find("facing");
+		if (found == props.end())
+			return std::pair{0, 0};
+		if (found->second == "east")
+			return std::pair{1, 0};
+		if (found->second == "south")
+			return std::pair{0, 1};
+		if (found->second == "west")
+			return std::pair{-1, 0};
+		return std::pair{0, -1};
+	};
+	std::set<EntryCell> paired;
+	std::vector<std::pair<EntryCell, std::optional<std::uint8_t>>> moves;
+	constexpr std::array<std::pair<int, int>, 4> beside{
+			{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}};
+	for (const auto &[leaf, slot] : original) {
+		if (!is_door(leaf, original))
+			continue;
+		const auto leaf_props = properties(slot);
+		const auto half = leaf_props.find("half");
+		if (half != leaf_props.end() && half->second != "lower")
+			continue;
+		const auto [x, y, z] = leaf;
+		const auto [dx, dz] = facing(slot);
+		std::pair<int, int> side = dx == 0 ? std::pair{1, 0} : std::pair{0, 1};
+		std::pair<int, int> turned_side = side;
+		switch (turn.quarter) {
+		case 1:
+			turned_side = {-side.second, side.first};
+			break;
+		case 2:
+			turned_side = {-side.first, -side.second};
+			break;
+		case 3:
+			turned_side = {side.second, -side.first};
+			break;
+		default:
+			break;
+		}
+		// Rust scans the positive side in the quarter-turned grid. Choose the
+		// equivalent source-side neighbour so a rotated pair is visited once.
+		if (turned_side.first < 0 || (turned_side.first == 0 && turned_side.second < 0)) {
+			side = {-side.first, -side.second};
+			turned_side = {-turned_side.first, -turned_side.second};
+		}
+		const EntryCell other{x + side.first, y, z + side.second};
+		if (paired.contains(leaf) || !is_door(other, original))
+			continue;
+		paired.insert(other);
+		const auto first = image.find(leaf), second = image.find(other);
+		if (first == image.end() || second == image.end())
+			continue;
+		const auto [one_x, one_y, one_z] = first->second;
+		const auto [two_x, two_y, two_z] = second->second;
+		const EntryCell wanted{
+				one_x + turned_side.first, one_y, one_z + turned_side.second};
+		if (second->second == wanted)
+			continue;
+		bool already_door = false;
+		for (const auto &[cell, id] : original) {
+			(void)id;
+			if (std::get<0>(cell) != std::get<0>(other) ||
+					std::get<2>(cell) != std::get<2>(other) || !is_door(cell, original))
+				continue;
+			const auto layer = std::get<1>(cell);
+			already_door = already_door || is_door(EntryCell{std::get<0>(wanted), layer,
+														   std::get<2>(wanted)},
+												   cells);
+		}
+		if (already_door)
+			continue;
+		std::vector<EntryCell> layers;
+		for (const auto &[cell, id] : original) {
+			(void)id;
+			if (std::get<0>(cell) == std::get<0>(other) &&
+					std::get<2>(cell) == std::get<2>(other) && is_door(cell, original))
+				layers.push_back(cell);
+		}
+		for (const auto &source_cell : layers) {
+			const auto target = image.find(source_cell);
+			if (target == image.end())
+				continue;
+			const auto [old_x, old_y, old_z] = target->second;
+			std::vector<std::pair<std::uint8_t, int>> counts;
+			for (const auto &[side_x, side_z] : beside) {
+				const auto found = cells.find({old_x + side_x, old_y, old_z + side_z});
+				if (found == cells.end() ||
+						entry_rank(editor, turned.palette[found->second].block,
+								names[found->second]) < 3)
+					continue;
+				auto count = std::find_if(counts.begin(), counts.end(),
+						[&](const auto &entry) { return entry.first == found->second; });
+				if (count == counts.end())
+					counts.emplace_back(found->second, 1);
+				else
+					++count->second;
+			}
+			const auto wall = std::max_element(counts.begin(), counts.end(),
+					[](const auto &a, const auto &b) { return a.second < b.second; });
+			moves.emplace_back(target->second,
+					wall == counts.end() ? std::nullopt
+										 : std::optional<std::uint8_t>(wall->first));
+			const auto original_slot = original.find(source_cell);
+			if (original_slot != original.end())
+				moves.emplace_back(EntryCell{std::get<0>(wanted),
+										   std::get<1>(source_cell), std::get<2>(wanted)},
+						original_slot->second);
+		}
+	}
+	for (const auto &[cell, slot] : moves) {
+		if (slot)
+			cells.insert_or_assign(cell, *slot);
+		else
+			cells.erase(cell);
+	}
+	turned.voxels.clear();
+	turned.voxels.reserve(cells.size());
+	for (const auto &[cell, slot] : cells) {
+		const auto [x, y, z] = cell;
+		turned.voxels.push_back({static_cast<std::int16_t>(x),
+				static_cast<std::int16_t>(y), static_cast<std::int16_t>(z), slot});
+	}
+}
+
+void clear_entry_door_ways(
+		structures::PalettizedSchematic &schematic, const WorldEditor &editor)
+{
+	std::vector<std::string> names;
+	for (const auto &state : schematic.palette) {
+		auto name = editor.block_name(state.block).value_or(std::string{});
+		if (const auto colon = name.find(':'); colon != std::string::npos)
+			name.erase(0, colon + 1);
+		names.push_back(std::move(name));
+	}
+	std::map<EntryCell, std::uint8_t> cells;
+	for (const auto &voxel : schematic.voxels)
+		if (voxel.palette_slot < schematic.palette.size() &&
+				schematic.palette[voxel.palette_slot].block != block_definitions::AIR)
+			cells.insert_or_assign(
+					EntryCell{voxel.x, voxel.y, voxel.z}, voxel.palette_slot);
+	std::vector<EntryCell> doors;
+	for (const auto &[cell, slot] : cells) {
+		const auto props = schematic.palette[slot].properties
+								   ? *schematic.palette[slot].properties
+								   : BlockWithProperties::Properties{};
+		const auto half = props.find("half");
+		if (names[slot].ends_with("_door") &&
+				(half == props.end() || half->second == "lower"))
+			doors.push_back(cell);
+	}
+	for (const auto &door : doors) {
+		const auto found = cells.find(door);
+		if (found == cells.end())
+			continue;
+		const auto props = schematic.palette[found->second].properties
+								   ? *schematic.palette[found->second].properties
+								   : BlockWithProperties::Properties{};
+		const auto face = props.find("facing");
+		const std::string_view direction = face == props.end() ? "north" : face->second;
+		const std::pair<int, int> step = direction == "east"	? std::pair{1, 0}
+										 : direction == "south" ? std::pair{0, 1}
+										 : direction == "west"	? std::pair{-1, 0}
+																: std::pair{0, -1};
+		const auto [x, y, z] = door;
+		for (const int way : {1, -1})
+			for (const int half : {0, 1}) {
+				const EntryCell cell{
+						x + way * step.first, y + half, z + way * step.second};
+				const auto obstacle = cells.find(cell);
+				if (obstacle == cells.end() ||
+						entry_rank(editor, schematic.palette[obstacle->second].block,
+								names[obstacle->second]) < 2)
+					continue;
+				cells.erase(obstacle);
+			}
+	}
+	schematic.voxels.clear();
+	schematic.voxels.reserve(cells.size());
+	for (const auto &[cell, slot] : cells) {
+		const auto [x, y, z] = cell;
+		schematic.voxels.push_back({static_cast<std::int16_t>(x),
+				static_cast<std::int16_t>(y), static_cast<std::int16_t>(z), slot});
+	}
+}
+
+void join_entry_blocks(
+		structures::PalettizedSchematic &schematic, const WorldEditor &editor)
+{
+	using JoinKey = std::tuple<std::uint8_t, bool, bool, bool, bool>;
+	std::vector<std::string> names;
+	names.reserve(schematic.palette.size());
+	for (const auto &state : schematic.palette) {
+		auto name = editor.block_name(state.block).value_or(std::string{});
+		if (const auto colon = name.find(':'); colon != std::string::npos)
+			name.erase(0, colon + 1);
+		names.push_back(std::move(name));
+	}
+	const auto properties = [&](std::uint8_t slot) {
+		return schematic.palette[slot].properties ? *schematic.palette[slot].properties
+												  : BlockWithProperties::Properties{};
+	};
+	const auto family = [&](std::uint8_t slot) {
+		const auto &name = names[slot];
+		if (name.ends_with("_pane") || name.ends_with("_bars") || name.ends_with("_wall"))
+			return 1;
+		if (name.ends_with("_fence"))
+			return 2;
+		return 0;
+	};
+	std::map<EntryCell, std::uint8_t> cells;
+	std::map<EntryCell, std::size_t> voxel_indices;
+	for (const auto &voxel : schematic.voxels) {
+		if (voxel.palette_slot < schematic.palette.size() &&
+				schematic.palette[voxel.palette_slot].block != block_definitions::AIR)
+			cells.insert_or_assign(
+					EntryCell{voxel.x, voxel.y, voxel.z}, voxel.palette_slot);
+	}
+	for (std::size_t i = 0; i < schematic.voxels.size(); ++i) {
+		const auto &voxel = schematic.voxels[i];
+		voxel_indices.insert_or_assign(EntryCell{voxel.x, voxel.y, voxel.z}, i);
+	}
+	const auto add_state = [&](BlockWithProperties state) -> std::optional<std::uint8_t> {
+		for (std::size_t i = 0; i < schematic.palette.size(); ++i) {
+			const auto &known = schematic.palette[i];
+			const bool same_properties = (!known.properties && !state.properties) ||
+										 (known.properties && state.properties &&
+												 *known.properties == *state.properties);
+			if (known.block == state.block && same_properties)
+				return static_cast<std::uint8_t>(i);
+		}
+		if (schematic.palette.size() >=
+				static_cast<std::size_t>(std::numeric_limits<std::uint8_t>::max()) + 1)
+			return std::nullopt;
+		schematic.palette.push_back(std::move(state));
+		const auto &added = schematic.palette.back();
+		auto name = editor.block_name(added.block).value_or(std::string{});
+		if (const auto colon = name.find(':'); colon != std::string::npos)
+			name.erase(0, colon + 1);
+		names.push_back(std::move(name));
+		return static_cast<std::uint8_t>(schematic.palette.size() - 1);
+	};
+	std::map<JoinKey, std::uint8_t> joined;
+	const std::array<std::pair<int, int>, 4> offsets{{{0, -1}, {1, 0}, {0, 1}, {-1, 0}}};
+	std::vector<std::pair<EntryCell, std::uint8_t>> changes;
+	for (const auto &[cell, slot] : cells) {
+		const int own_family = family(slot);
+		if (own_family == 0)
+			continue;
+		const auto [x, y, z] = cell;
+		const bool thin = own_family == 1 && !names[slot].ends_with("_wall");
+		std::array<bool, 4> sides{};
+		for (std::size_t side = 0; side < offsets.size(); ++side) {
+			const auto [dx, dz] = offsets[side];
+			const auto neighbor = cells.find({x + dx, y, z + dz});
+			if (neighbor == cells.end())
+				continue;
+			const auto other = neighbor->second;
+			const bool gate = names[other].ends_with("_fence_gate");
+			sides[side] = family(other) == own_family || (!thin && gate) ||
+						  sturdy_impl(editor, schematic.palette[other].block);
+		}
+		const JoinKey key{slot, sides[0], sides[1], sides[2], sides[3]};
+		if (const auto found = joined.find(key); found != joined.end()) {
+			changes.emplace_back(cell, found->second);
+			continue;
+		}
+		BlockWithProperties state = schematic.palette[slot];
+		if (own_family == 1 && names[slot].ends_with("_pane") &&
+				!std::any_of(
+						sides.begin(), sides.end(), [](bool side) { return side; })) {
+			const std::string glass_name = names[slot].substr(0, names[slot].size() - 5);
+			const auto existing = std::find(names.begin(), names.end(), glass_name);
+			if (existing != names.end()) {
+				const auto glass_slot =
+						static_cast<std::size_t>(existing - names.begin());
+				state = BlockWithProperties{schematic.palette[glass_slot].block,
+						BlockWithProperties::Properties{}};
+			} else {
+				const Block glass = structures::resolve_schem_block(glass_name);
+				if (glass != block_definitions::AIR)
+					state = BlockWithProperties{glass, BlockWithProperties::Properties{}};
+			}
+		} else {
+			auto props = properties(slot);
+			constexpr std::array<std::string_view, 4> side_names{
+					"north", "east", "south", "west"};
+			if (names[slot].ends_with("_wall")) {
+				for (std::size_t side = 0; side < side_names.size(); ++side) {
+					const auto old = props.find(std::string(side_names[side]));
+					props.insert_or_assign(std::string(side_names[side]),
+							sides[side] ? (old != props.end() && old->second == "tall"
+														  ? "tall"
+														  : "low")
+										: "none");
+				}
+				const bool straight = sides[0] == sides[2] && sides[1] == sides[3] &&
+									  sides[0] != sides[1];
+				const auto old_up = props.find("up");
+				props.insert_or_assign("up",
+						!straight || (old_up != props.end() && old_up->second == "true")
+								? "true"
+								: "false");
+			} else {
+				for (std::size_t side = 0; side < side_names.size(); ++side)
+					props.insert_or_assign(std::string(side_names[side]),
+							sides[side] ? "true" : "false");
+			}
+			props.insert_or_assign("waterlogged", "false");
+			state = BlockWithProperties{state.block, std::move(props)};
+		}
+		if (const auto id = add_state(std::move(state))) {
+			joined.emplace(key, *id);
+			changes.emplace_back(cell, *id);
+		}
+	}
+	for (const auto &[cell, slot] : changes) {
+		const auto found = voxel_indices.find(cell);
+		if (found != voxel_indices.end())
+			schematic.voxels[found->second].palette_slot = slot;
+	}
+}
+
+void hold_entry_blocks(const structures::PalettizedSchematic &source,
+		structures::PalettizedSchematic &turned, int origin_x, int origin_z, int shift_x,
+		int shift_z, const EntryColumnTurn &turn, int min_x, int min_z,
+		const WorldEditor &editor)
+{
+	std::vector<std::string> source_names, names;
+	const auto fill_names = [&](const auto &palette, auto &out) {
+		out.reserve(palette.size());
+		for (const auto &state : palette) {
+			auto name = editor.block_name(state.block).value_or(std::string{});
+			if (const auto colon = name.find(':'); colon != std::string::npos)
+				name.erase(0, colon + 1);
+			out.push_back(std::move(name));
+		}
+	};
+	fill_names(source.palette, source_names);
+	fill_names(turned.palette, names);
+	const auto props = [](const auto &palette, std::uint8_t slot) {
+		return palette[slot].properties ? *palette[slot].properties
+										: BlockWithProperties::Properties{};
+	};
+	std::map<EntryCell, std::uint8_t> source_cells, cells;
+	std::map<EntryCell, EntryCell> source_of;
+	for (const auto &voxel : source.voxels) {
+		if (voxel.palette_slot < source.palette.size() &&
+				source.palette[voxel.palette_slot].block != block_definitions::AIR)
+			source_cells.insert_or_assign(
+					EntryCell{voxel.x, voxel.y, voxel.z}, voxel.palette_slot);
+	}
+	for (const auto &voxel : turned.voxels) {
+		if (voxel.palette_slot < turned.palette.size() &&
+				turned.palette[voxel.palette_slot].block != block_definitions::AIR)
+			cells.insert_or_assign(
+					EntryCell{voxel.x, voxel.y, voxel.z}, voxel.palette_slot);
+	}
+	for (const auto &voxel : source.voxels) {
+		if (voxel.palette_slot >= source.palette.size() ||
+				source.palette[voxel.palette_slot].block == block_definitions::AIR ||
+				voxel.x < 0 || voxel.x >= source.width || voxel.z < 0 ||
+				voxel.z >= source.length)
+			continue;
+		const auto [x, z] =
+				turn.apply(voxel.x + shift_x, voxel.z + shift_z, origin_x, origin_z);
+		source_of.insert_or_assign(EntryCell{x - min_x, voxel.y, z - min_z},
+				EntryCell{voxel.x, voxel.y, voxel.z});
+	}
+	const auto is_door = [&](const EntryCell &cell) {
+		const auto it = cells.find(cell);
+		if (it == cells.end())
+			return false;
+		const auto state = props(turned.palette, it->second);
+		return names[it->second].ends_with("_door") || state.contains("hinge");
+	};
+	const auto facing = [&](const EntryCell &cell) -> std::optional<int> {
+		const auto it = cells.find(cell);
+		if (it == cells.end())
+			return std::nullopt;
+		const auto state = props(turned.palette, it->second);
+		const auto face = state.find("facing");
+		if (face == state.end())
+			return std::nullopt;
+		if (face->second == "north")
+			return 0;
+		if (face->second == "east")
+			return 1;
+		if (face->second == "south")
+			return 2;
+		if (face->second == "west")
+			return 3;
+		return std::nullopt;
+	};
+	constexpr std::array<std::pair<int, int>, 4> directions{
+			{{0, -1}, {1, 0}, {0, 1}, {-1, 0}}};
+	std::set<EntryCell> door_ways;
+	for (const auto &[cell, slot] : cells) {
+		(void)slot;
+		if (!is_door(cell))
+			continue;
+		const auto door_facing = facing(cell);
+		if (!door_facing)
+			continue;
+		const auto &state = props(turned.palette, cells.at(cell));
+		const auto half = state.find("half");
+		if (half != state.end() && half->second != "lower")
+			continue;
+		const auto [x, y, z] = cell;
+		const auto [dx, dz] = directions[*door_facing];
+		door_ways.insert({x + dx, y, z + dz});
+		door_ways.insert({x + dx, y + 1, z + dz});
+	}
+	const auto add_state = [&](BlockWithProperties state) -> std::optional<std::uint8_t> {
+		for (std::size_t i = 0; i < turned.palette.size(); ++i) {
+			const auto &known = turned.palette[i];
+			const bool same_properties = (!known.properties && !state.properties) ||
+										 (known.properties && state.properties &&
+												 *known.properties == *state.properties);
+			if (known.block == state.block && same_properties)
+				return static_cast<std::uint8_t>(i);
+		}
+		if (turned.palette.size() >=
+				static_cast<std::size_t>(std::numeric_limits<std::uint8_t>::max()) + 1)
+			return std::nullopt;
+		turned.palette.push_back(std::move(state));
+		const auto &added = turned.palette.back();
+		auto name = editor.block_name(added.block).value_or(std::string{});
+		if (const auto colon = name.find(':'); colon != std::string::npos)
+			name.erase(0, colon + 1);
+		names.push_back(std::move(name));
+		return static_cast<std::uint8_t>(turned.palette.size() - 1);
+	};
+	struct Update
+	{
+		EntryCell cell;
+		std::optional<std::uint8_t> slot;
+	};
+	std::vector<Update> updates;
+	for (const auto &[cell, slot] : cells) {
+		const auto &name = names[slot];
+		const auto state = props(turned.palette, slot);
+		const auto face_property = state.find("face");
+		const bool hanging =
+				name == "ladder" || name.ends_with("wall_torch") ||
+				name.ends_with("_wall_sign") || name.ends_with("_wall_banner") ||
+				(face_property != state.end() && face_property->second == "wall");
+		if (!hanging)
+			continue;
+		const auto side = facing(cell);
+		if (!side)
+			continue;
+		const auto original = source_of.find(cell);
+		if (original == source_of.end())
+			continue;
+		const auto [ox, oy, oz] = original->second;
+		const auto [back_x, back_z] = directions[(*side + 2) % 4];
+		const auto support = source_cells.find({ox + back_x, oy, oz + back_z});
+		if (support == source_cells.end())
+			continue;
+		const auto support_slot = support->second;
+		const auto support_name = source_names[support_slot];
+		const auto [x, y, z] = cell;
+		const auto beside = [&](int direction) {
+			const auto [dx, dz] = directions[(static_cast<std::size_t>(direction) % 4)];
+			return EntryCell{x + dx, y, z + dz};
+		};
+		const auto holds = [&](int direction) {
+			const auto found = cells.find(beside(direction));
+			return found != cells.end() &&
+				   (sturdy_impl(editor, turned.palette[found->second].block) ||
+						   names[found->second] == support_name);
+		};
+		if (holds(*side + 2))
+			continue;
+		std::optional<int> turn_side;
+		for (const int offset : {1, 3, 2}) {
+			if (holds(*side + offset + 2)) {
+				turn_side = offset;
+				break;
+			}
+		}
+		if (turn_side) {
+			auto repaired = state;
+			repaired.insert_or_assign(
+					"facing", std::string(std::array<std::string_view, 4>{"north", "east",
+									  "south", "west"}[(*side + *turn_side) % 4]));
+			if (const auto repaired_slot = add_state(BlockWithProperties{
+						turned.palette[slot].block, std::move(repaired)}))
+				updates.push_back({cell, *repaired_slot});
+			continue;
+		}
+		const auto face = state.find("face");
+		const bool worth_moving = face == state.end() || face->second != "wall";
+		std::optional<int> move_side;
+		if (worth_moving) {
+			const auto [wall_x, wall_z] = turn.apply(
+					ox + back_x + shift_x, oz + back_z + shift_z, origin_x, origin_z);
+			const std::array<int, 4> preference{0, 1, 3, 2};
+			int best_distance = std::numeric_limits<int>::max();
+			for (const int offset : preference) {
+				const int direction = (*side + offset + 2) % 4;
+				const auto destination = beside(direction);
+				const auto occupied = cells.find(destination);
+				const bool free = occupied == cells.end() ||
+								  turned.palette[occupied->second].block ==
+										  block_definitions::LIGHT ||
+								  names[occupied->second] == "light";
+				if (!free || door_ways.contains(destination))
+					continue;
+				const auto [dx, dz] = directions[direction];
+				const auto distance =
+						(wall_x - min_x - (x + dx)) * (wall_x - min_x - (x + dx)) +
+						(wall_z - min_z - (z + dz)) * (wall_z - min_z - (z + dz));
+				if (distance < best_distance) {
+					best_distance = distance;
+					move_side = direction;
+				}
+			}
+		}
+		if (!move_side) {
+			updates.push_back({cell, std::nullopt});
+			continue;
+		}
+		const auto destination = beside(*move_side);
+		const int offset = (*move_side - *side - 2 + 8) % 4;
+		auto repaired = state;
+		repaired.insert_or_assign(
+				"facing", std::string(std::array<std::string_view, 4>{"north", "east",
+								  "south", "west"}[(*side + offset) % 4]));
+		if (const auto repaired_slot = add_state(BlockWithProperties{
+					turned.palette[slot].block, std::move(repaired)})) {
+			updates.push_back({destination, support_slot});
+			updates.push_back({cell, *repaired_slot});
+		}
+	}
+	for (const auto &update : updates) {
+		if (update.slot)
+			cells.insert_or_assign(update.cell, *update.slot);
+		else
+			cells.erase(update.cell);
+	}
+	turned.voxels.clear();
+	turned.voxels.reserve(cells.size());
+	for (const auto &[cell, slot] : cells) {
+		const auto [x, y, z] = cell;
+		turned.voxels.push_back({static_cast<std::int16_t>(x),
+				static_cast<std::int16_t>(y), static_cast<std::int16_t>(z), slot});
+	}
+}
+
+void lay_entry_roof_slopes(const structures::PalettizedSchematic &source,
+		structures::PalettizedSchematic &turned, int source_height, int origin_x,
+		int origin_z, int shift_x, int shift_z, const EntryColumnTurn &turn, int min_x,
+		int min_z, const std::set<EntryCell> &follows,
+		std::set<EntryCell> &turned_follows, const WorldEditor &editor)
+{
+	using Column = std::pair<int, int>;
+	struct RoofTop
+	{
+		int twice = 0;
+		std::array<int, 2> made{-1, -1};
+		bool stair = false;
+	};
+	std::vector<std::string> names;
+	names.reserve(source.palette.size());
+	for (const auto &state : source.palette) {
+		auto name = editor.block_name(state.block).value_or(std::string{});
+		if (const auto colon = name.find(':'); colon != std::string::npos)
+			name.erase(0, colon + 1);
+		names.push_back(std::move(name));
+	}
+	const auto properties = [&](std::uint8_t slot) {
+		return source.palette[slot].properties ? *source.palette[slot].properties
+											   : BlockWithProperties::Properties{};
+	};
+	const auto find_state = [&](std::string_view name, bool bottom_slab) {
+		for (std::size_t i = 0; i < source.palette.size(); ++i) {
+			if (names[i] != name)
+				continue;
+			if (bottom_slab) {
+				const auto props = properties(static_cast<std::uint8_t>(i));
+				const auto type = props.find("type");
+				if (type == props.end() || type->second != "bottom")
+					continue;
+			}
+			return static_cast<int>(i);
+		}
+		return -1;
+	};
+	std::map<Column, std::map<int, std::uint8_t>> old_columns;
+	std::map<Column, Column> image;
+	for (const auto &voxel : source.voxels) {
+		if (voxel.palette_slot >= source.palette.size() ||
+				source.palette[voxel.palette_slot].block == block_definitions::AIR ||
+				voxel.x < 0 || voxel.x >= source.width || voxel.z < 0 ||
+				voxel.z >= source.length)
+			continue;
+		int a = voxel.x + shift_x - origin_x;
+		int b = voxel.z + shift_z - origin_z;
+		switch (turn.quarter) {
+		case 1: {
+			const int old_a = a;
+			a = -b;
+			b = old_a;
+			break;
+		}
+		case 2:
+			a = -a;
+			b = -b;
+			break;
+		case 3: {
+			const int old_a = a;
+			a = b;
+			b = -old_a;
+			break;
+		}
+		default:
+			break;
+		}
+		const Column from{a, b};
+		const auto [turned_x, turned_z] =
+				turn.apply(voxel.x + shift_x, voxel.z + shift_z, origin_x, origin_z);
+		old_columns[from].insert_or_assign(voxel.y, voxel.palette_slot);
+		image.insert_or_assign(from, Column{turned_x - min_x, turned_z - min_z});
+	}
+	for (const auto &[x, y, z] : follows) {
+		const auto destination = image.find({x, z});
+		if (destination != image.end())
+			turned_follows.insert(
+					{destination->second.first, y, destination->second.second});
+	}
+	std::map<Column, RoofTop> tops;
+	for (const auto &[column, layers] : old_columns) {
+		if (layers.empty())
+			continue;
+		const auto [y, slot] = *layers.rbegin();
+		const auto &name = names[slot];
+		const auto state_props = properties(slot);
+		const auto half = state_props.find("half");
+		if (follows.contains({column.first, y, column.second}) &&
+				name.ends_with("_stairs") &&
+				(half == state_props.end() || half->second == "bottom")) {
+			tops.emplace(column, RoofTop{2 * y + 2, {static_cast<int>(slot), -1}, true});
+		} else if (name.ends_with("_slab")) {
+			const auto props = properties(slot);
+			const auto type = props.find("type");
+			if (type == props.end() || type->second != "bottom")
+				continue;
+			const auto base = name.substr(0, name.size() - 5);
+			tops.emplace(column,
+					RoofTop{2 * y + 1, {find_state(base, false), static_cast<int>(slot)},
+							false});
+		} else if (sturdy_impl(editor, source.palette[slot].block)) {
+			const auto slab_name = name + "_slab";
+			tops.emplace(
+					column, RoofTop{2 * y + 2,
+									{static_cast<int>(slot), find_state(slab_name, true)},
+									false});
+		}
+	}
+	const auto roof_slope =
+			[&](const RoofTop &at, Column from,
+					Column axis) -> std::optional<std::pair<double, double>> {
+		for (const int reach : {2, 1}) {
+			std::vector<int> heights;
+			bool complete = true;
+			for (int i = -reach; i <= reach; ++i) {
+				const Column near{
+						from.first + i * axis.first, from.second + i * axis.second};
+				const auto found = tops.find(near);
+				if (found == tops.end() || found->second.made != at.made ||
+						found->second.stair != at.stair) {
+					complete = false;
+					break;
+				}
+				heights.push_back(found->second.twice);
+			}
+			if (!complete)
+				continue;
+			int nonzero = 0;
+			bool rising = true, falling = true;
+			for (std::size_t i = 1; i < heights.size(); ++i) {
+				const int step = heights[i] - heights[i - 1];
+				rising &= step >= 0 && step <= 5;
+				falling &= step <= 0 && step >= -5;
+				nonzero += step != 0;
+			}
+			if ((!rising && !falling) || nonzero < 2)
+				continue;
+			const double mean =
+					std::accumulate(heights.begin(), heights.end(), 0.0) / heights.size();
+			const double rise =
+					static_cast<double>(heights.back() - heights.front()) / (2.0 * reach);
+			return std::pair{rise, mean - at.twice};
+		}
+		return std::nullopt;
+	};
+	std::map<EntryCell, std::uint8_t> cells;
+	for (const auto &voxel : turned.voxels) {
+		if (voxel.palette_slot < turned.palette.size() &&
+				turned.palette[voxel.palette_slot].block != block_definitions::AIR)
+			cells.insert_or_assign(
+					EntryCell{voxel.x, voxel.y, voxel.z}, voxel.palette_slot);
+	}
+	std::set<Column> door_columns;
+	for (const auto &[cell, slot] : cells) {
+		const auto &state = turned.palette[slot];
+		if (names[slot].ends_with("_door") ||
+				(state.properties && state.properties->contains("hinge")))
+			door_columns.emplace(std::get<0>(cell), std::get<2>(cell));
+	}
+	const int height = std::max(source_height, 1);
+	const double cosine = std::sqrt(std::max(0.0, 1.0 - turn.sine * turn.sine));
+	struct LaidRoof
+	{
+		Column from;
+		int y = 0;
+		RoofTop top;
+		int twice = 0;
+	};
+	std::vector<LaidRoof> laid;
+	for (const auto &[from, at] : tops) {
+		const auto image_it = image.find(from);
+		if (image_it == image.end())
+			continue;
+		const auto along_x = roof_slope(at, from, {1, 0});
+		const auto along_z = roof_slope(at, from, {0, 1});
+		const int sloped = int(along_x.has_value()) + int(along_z.has_value());
+		if (sloped == 0)
+			continue;
+		const auto [to_x, to_z] = image_it->second;
+		if (door_columns.contains({to_x, to_z}))
+			continue;
+		const auto layers = old_columns.find(from);
+		if (layers == old_columns.end() || layers->second.empty())
+			continue;
+		const int y = layers->second.rbegin()->first;
+		const double a = to_x + min_x;
+		const double b = to_z + min_z;
+		const double truly_x = a * cosine + b * turn.sine - from.first;
+		const double truly_z = b * cosine - a * turn.sine - from.second;
+		double lift = 0.0;
+		if (along_x)
+			lift += along_x->first * truly_x + along_x->second / sloped;
+		if (along_z)
+			lift += along_z->first * truly_z + along_z->second / sloped;
+		int twice = static_cast<int>(std::floor(at.twice + lift + 0.5 + 1e-9));
+		if (at.stair || at.made[0] < 0 || at.made[1] < 0)
+			twice = at.twice + 2 * static_cast<int>(std::floor(lift / 2.0 + 0.5 + 1e-9));
+		twice = std::clamp(twice, at.twice - 6, at.twice + 6);
+		laid.push_back({from, y, at, twice});
+	}
+	for (const auto &roof : laid) {
+		const auto image_it = image.find(roof.from);
+		const auto layers_it = old_columns.find(roof.from);
+		if (image_it == image.end() || layers_it == old_columns.end())
+			continue;
+		const auto [to_x, to_z] = image_it->second;
+		const auto &layers = layers_it->second;
+		int thick = 0;
+		for (int y = roof.y; y >= 0; --y) {
+			if (!layers.contains(y))
+				break;
+			++thick;
+		}
+		if (thick == 0)
+			continue;
+		const auto [block, slab] = roof.top.made;
+		int top;
+		int head;
+		if (roof.top.stair) {
+			top = roof.y + (roof.twice - roof.top.twice) / 2;
+			head = block;
+		} else if (roof.twice % 2 == 0) {
+			top = roof.twice / 2 - 1;
+			head = block >= 0 ? block : slab;
+		} else {
+			top = roof.twice / 2;
+			head = slab >= 0 ? slab : block;
+		}
+		if (head < 0)
+			continue;
+		const int lift = top - roof.y;
+		std::vector<int> body;
+		body.reserve(static_cast<std::size_t>(std::max(0, thick - 1)));
+		for (int y = roof.y - thick + 1; y < roof.y; ++y) {
+			const auto it = layers.find(y);
+			body.push_back(it == layers.end() ? -1 : it->second);
+		}
+		const int low = roof.y + 1 - thick;
+		const bool shell = thick <= 6;
+		const int least = shell ? thick - 1 : low + 1;
+		if (top < least || top + 1 >= height)
+			continue;
+		const auto inner = [&](int y) -> int {
+			const int index = shell ? y - lift - low : y - low;
+			if (index >= 0 && static_cast<std::size_t>(index) < body.size())
+				return body[static_cast<std::size_t>(index)];
+			return index >= 0 ? block : -1;
+		};
+		const int foot = shell ? low + std::min(lift, 0) : low;
+		for (int y = foot; y <= std::min(std::max(roof.y, top) + 8, height - 1); ++y) {
+			const EntryCell cell{to_x, y, to_z};
+			const auto current = cells.find(cell);
+			const int current_slot = current == cells.end() ? -1 : current->second;
+			if (y > top && current_slot != block && current_slot != slab)
+				continue;
+			int next = -1;
+			if (y < top)
+				next = inner(y);
+			else if (y == top)
+				next = head;
+			if (next < 0)
+				cells.erase(cell);
+			else
+				cells.insert_or_assign(cell, static_cast<std::uint8_t>(next));
+		}
+		if (roof.top.stair) {
+			turned_follows.erase({to_x, roof.y, to_z});
+			turned_follows.insert({to_x, top, to_z});
+		}
+	}
+	turned.voxels.clear();
+	turned.voxels.reserve(cells.size());
+	for (const auto &[cell, slot] : cells) {
+		const auto [x, y, z] = cell;
+		turned.voxels.push_back({static_cast<std::int16_t>(x),
+				static_cast<std::int16_t>(y), static_cast<std::int16_t>(z), slot});
+	}
+}
+
+void dress_entry_steps(const structures::PalettizedSchematic &source,
+		structures::PalettizedSchematic &turned, int source_height, int origin_x,
+		int origin_z, int shift_x, int shift_z, const EntryColumnTurn &turn, int min_x,
+		int min_z, const WorldEditor &editor)
+{
+	using Column = std::pair<int, int>;
+	constexpr std::array<std::pair<int, int>, 4> cardinal{
+			{{0, -1}, {1, 0}, {0, 1}, {-1, 0}}};
+	std::vector<std::string> names;
+	names.reserve(source.palette.size());
+	for (const auto &state : source.palette) {
+		auto name = editor.block_name(state.block).value_or(std::string{});
+		if (const auto colon = name.find(':'); colon != std::string::npos)
+			name.erase(0, colon + 1);
+		names.push_back(std::move(name));
+	}
+	const auto properties = [&](const auto &palette, std::uint8_t slot) {
+		return palette[slot].properties ? *palette[slot].properties
+										: BlockWithProperties::Properties{};
+	};
+	std::map<EntryCell, std::uint8_t> old_cells, cells;
+	std::map<Column, Column> image, came;
+	int source_min_x = std::numeric_limits<int>::max();
+	int source_min_z = source_min_x;
+	int source_max_x = std::numeric_limits<int>::min();
+	int source_max_z = source_max_x;
+	for (int x = 0; x < source.width; ++x) {
+		for (int z = 0; z < source.length; ++z) {
+			int a = x + shift_x - origin_x;
+			int b = z + shift_z - origin_z;
+			switch (turn.quarter) {
+			case 1: {
+				const int old_a = a;
+				a = -b;
+				b = old_a;
+				break;
+			}
+			case 2:
+				a = -a;
+				b = -b;
+				break;
+			case 3: {
+				const int old_a = a;
+				a = b;
+				b = -old_a;
+				break;
+			}
+			default:
+				break;
+			}
+			const Column from{a, b};
+			const auto [target_x, target_z] =
+					turn.apply(x + shift_x, z + shift_z, origin_x, origin_z);
+
+			const Column to{target_x - min_x, target_z - min_z};
+			image.insert_or_assign(from, to);
+			came.insert_or_assign(to, from);
+			source_min_x = std::min(source_min_x, a);
+			source_min_z = std::min(source_min_z, b);
+			source_max_x = std::max(source_max_x, a);
+			source_max_z = std::max(source_max_z, b);
+		}
+	}
+	for (const auto &voxel : source.voxels) {
+		if (voxel.palette_slot < source.palette.size() &&
+				source.palette[voxel.palette_slot].block != block_definitions::AIR) {
+			int a = voxel.x + shift_x - origin_x;
+			int b = voxel.z + shift_z - origin_z;
+			switch (turn.quarter) {
+			case 1: {
+				const int old_a = a;
+				a = -b;
+				b = old_a;
+				break;
+			}
+			case 2:
+				a = -a;
+				b = -b;
+				break;
+			case 3: {
+				const int old_a = a;
+				a = b;
+				b = -old_a;
+				break;
+			}
+			default:
+				break;
+			}
+			old_cells.insert_or_assign(EntryCell{a, voxel.y, b}, voxel.palette_slot);
+		}
+	}
+	for (const auto &voxel : turned.voxels) {
+		if (voxel.palette_slot < turned.palette.size() &&
+				turned.palette[voxel.palette_slot].block != block_definitions::AIR)
+			cells.insert_or_assign(
+					EntryCell{voxel.x, voxel.y, voxel.z}, voxel.palette_slot);
+	}
+	const auto get_old = [&](int x, int y, int z) -> std::optional<std::uint8_t> {
+		const auto found = old_cells.find({x, y, z});
+		return found == old_cells.end() ? std::nullopt
+										: std::optional<std::uint8_t>(found->second);
+	};
+	const auto get_new = [&](int x, int y, int z) -> std::optional<std::uint8_t> {
+		const auto found = cells.find({x, y, z});
+		return found == cells.end() ? std::nullopt
+									: std::optional<std::uint8_t>(found->second);
+	};
+	const auto open_cells = [&](int y, bool target) {
+		std::set<Column> open;
+		std::vector<Column> todo;
+		const int low_x = target ? -1 : source_min_x;
+		const int low_z = target ? -1 : source_min_z;
+		const int high_x = target ? turned.width : source_max_x;
+		const int high_z = target ? turned.length : source_max_z;
+		for (int x = low_x; x <= high_x; ++x) {
+			todo.emplace_back(x, low_z);
+			todo.emplace_back(x, high_z);
+		}
+		for (int z = low_z; z <= high_z; ++z) {
+			todo.emplace_back(low_x, z);
+			todo.emplace_back(high_x, z);
+		}
+		while (!todo.empty()) {
+			const auto [x, z] = todo.back();
+			todo.pop_back();
+			if (x < low_x || x > high_x || z < low_z || z > high_z ||
+					open.contains({x, z}) ||
+					(target ? get_new(x, y, z).has_value()
+							: get_old(x, y, z).has_value()))
+				continue;
+			open.emplace(x, z);
+			for (const auto &[dx, dz] : cardinal)
+				todo.emplace_back(x + dx, z + dz);
+		}
+		return open;
+	};
+	const auto beside_open = [&](const std::set<Column> &open, int x, int z) {
+		return std::any_of(cardinal.begin(), cardinal.end(), [&](const auto &offset) {
+			return open.contains({x + offset.first, z + offset.second});
+		});
+	};
+	const auto is_glassy = [&](std::uint8_t slot) {
+		const auto &name = names[slot];
+		return name == "glass" || name == "iron_bars" ||
+			   name.ends_with("_stained_glass") || name.ends_with("_pane");
+	};
+	const auto add_state = [&](BlockWithProperties state) -> std::optional<std::uint8_t> {
+		for (std::size_t i = 0; i < turned.palette.size(); ++i) {
+			const auto &known = turned.palette[i];
+			const bool same_properties = (!known.properties && !state.properties) ||
+										 (known.properties && state.properties &&
+												 *known.properties == *state.properties);
+			if (known.block == state.block && same_properties)
+				return static_cast<std::uint8_t>(i);
+		}
+		if (turned.palette.size() >=
+				static_cast<std::size_t>(std::numeric_limits<std::uint8_t>::max()) + 1)
+			return std::nullopt;
+		turned.palette.push_back(std::move(state));
+		auto name =
+				editor.block_name(turned.palette.back().block).value_or(std::string{});
+		if (const auto colon = name.find(':'); colon != std::string::npos)
+			name.erase(0, colon + 1);
+		names.push_back(std::move(name));
+		return static_cast<std::uint8_t>(turned.palette.size() - 1);
+	};
+	const int height = std::max(1, source_height);
+	for (int y = 0; y < height; ++y) {
+		const auto was_open = open_cells(y, false);
+		const auto now_open = open_cells(y, true);
+		const auto lines = [&](Column column) {
+			const auto [x, z] = column;
+			const auto here = get_old(x, y, z);
+			return x > source_min_x && x < source_max_x && z > source_min_z &&
+				   z < source_max_z && here &&
+				   sturdy_impl(editor, source.palette[*here].block) &&
+				   get_old(x, y + 1, z).has_value();
+		};
+		const auto behind = [&](Column column) {
+			const auto [x, z] = column;
+			const auto here = get_old(x, y, z);
+			if (!here || is_glassy(*here) || beside_open(was_open, x, z))
+				return false;
+			const bool beside_glass = std::any_of(
+					cardinal.begin(), cardinal.end(), [&](const auto &offset) {
+						const auto neighbor =
+								get_old(x + offset.first, y, z + offset.second);
+						return neighbor && is_glassy(*neighbor);
+					});
+			return beside_glass || lines(column);
+		};
+		const auto came_from_behind = [&](Column column) {
+			const auto from = came.find(column);
+			return from != came.end() && behind(from->second);
+		};
+		std::vector<std::pair<EntryCell, std::uint8_t>> changed;
+		for (const auto &[from, to] : image) {
+			const auto [x, z] = to;
+			const auto moved = get_new(x, y, z);
+			if (!moved || !beside_open(now_open, x, z) || !behind(from))
+				continue;
+			const auto original = get_old(from.first, y, from.second);
+			if (!original || *moved != *original)
+				continue;
+			std::vector<std::uint8_t> neighbors;
+			for (int dx = -1; dx <= 1; ++dx) {
+				for (int dz = -1; dz <= 1; ++dz) {
+					if (dx == 0 && dz == 0)
+						continue;
+					const int nx = x + dx, nz = z + dz;
+					const auto neighbor = get_new(nx, y, nz);
+					if (neighbor &&
+							sturdy_impl(editor, turned.palette[*neighbor].block) &&
+							beside_open(now_open, nx, nz) && !came_from_behind({nx, nz}))
+						neighbors.push_back(*neighbor);
+				}
+			}
+			if (neighbors.empty())
+				continue;
+			std::vector<std::pair<std::uint8_t, int>> counts;
+			for (const auto neighbor : neighbors) {
+				const auto found = std::find_if(counts.begin(), counts.end(),
+						[&](const auto &count) { return count.first == neighbor; });
+				if (found == counts.end())
+					counts.emplace_back(neighbor, 1);
+				else
+					++found->second;
+			}
+			const auto wall = std::max_element(counts.begin(), counts.end(),
+					[](const auto &a, const auto &b) { return a.second < b.second; });
+			changed.emplace_back(EntryCell{x, y, z}, wall->first);
+		}
+		for (const auto &[cell, slot] : changed)
+			cells.insert_or_assign(cell, slot);
+
+		std::vector<std::pair<EntryCell, std::uint8_t>> stair_ends;
+		for (const auto &[cell, slot] : cells) {
+			const auto &name = names[slot];
+			if (!name.ends_with("_stairs"))
+				continue;
+			const auto state = properties(turned.palette, slot);
+			const auto shape = state.find("shape");
+			if (shape != state.end() && shape->second != "straight")
+				continue;
+			const auto face = state.find("facing");
+			if (face == state.end())
+				continue;
+			int faces = -1;
+			for (int side = 0; side < 4; ++side) {
+				constexpr std::array<std::string_view, 4> side_names{
+						"north", "east", "south", "west"};
+				if (face->second == side_names[side])
+					faces = side;
+			}
+			if (faces < 0)
+				continue;
+			const auto [x, cy, z] = cell;
+			if (cy != y)
+				continue;
+			if (!beside_open(now_open, x, z))
+				continue;
+			const auto from = came.find({x, z});
+			if (from == came.end())
+				continue;
+			const auto old_stair = get_old(from->second.first, y, from->second.second);
+			if (!old_stair)
+				continue;
+			const auto bared = [&](int side) {
+				const auto [dx, dz] = cardinal[static_cast<std::size_t>(side % 4)];
+				const int ox = from->second.first + dx;
+				const int oz = from->second.second + dz;
+				const auto old_neighbor = get_old(ox, y, oz);
+				if (ox < source_min_x || ox > source_max_x || oz < source_min_z ||
+						oz > source_max_z || !old_neighbor || *old_neighbor != *old_stair)
+					return false;
+				return now_open.contains({x + dx, z + dz});
+			};
+			const bool left = bared(faces + 1);
+			const bool right = bared(faces + 3);
+			if (left == right)
+				continue;
+			auto adjusted = state;
+			adjusted.insert_or_assign("shape", left ? "outer_left" : "outer_right");
+			if (const auto adjusted_slot = add_state(BlockWithProperties{
+						turned.palette[slot].block, std::move(adjusted)}))
+				stair_ends.emplace_back(cell, *adjusted_slot);
+		}
+		for (const auto &[cell, slot] : stair_ends)
+			cells.insert_or_assign(cell, slot);
+	}
+	turned.voxels.clear();
+	turned.voxels.reserve(cells.size());
+	for (const auto &[cell, slot] : cells) {
+		const auto [x, y, z] = cell;
+		turned.voxels.push_back({static_cast<std::int16_t>(x),
+				static_cast<std::int16_t>(y), static_cast<std::int16_t>(z), slot});
+	}
+}
+
+void face_entry_slopes(structures::PalettizedSchematic &turned,
+		const std::set<EntryCell> &follows, const EntryColumnTurn &turn,
+		const WorldEditor &editor)
+{
+	std::vector<std::string> names;
+	names.reserve(turned.palette.size());
+	for (const auto &state : turned.palette) {
+		auto name = editor.block_name(state.block).value_or(std::string{});
+		if (const auto colon = name.find(':'); colon != std::string::npos)
+			name.erase(0, colon + 1);
+		names.push_back(std::move(name));
+	}
+	const auto properties = [&](std::uint8_t slot) {
+		return turned.palette[slot].properties ? *turned.palette[slot].properties
+											   : BlockWithProperties::Properties{};
+	};
+	std::map<EntryCell, std::uint8_t> cells;
+	for (const auto &voxel : turned.voxels) {
+		if (voxel.palette_slot < turned.palette.size() &&
+				turned.palette[voxel.palette_slot].block != block_definitions::AIR)
+			cells.insert_or_assign(
+					EntryCell{voxel.x, voxel.y, voxel.z}, voxel.palette_slot);
+	}
+	const auto add_state = [&](BlockWithProperties state) -> std::optional<std::uint8_t> {
+		for (std::size_t i = 0; i < turned.palette.size(); ++i) {
+			const auto &known = turned.palette[i];
+			const bool same_properties = (!known.properties && !state.properties) ||
+										 (known.properties && state.properties &&
+												 *known.properties == *state.properties);
+			if (known.block == state.block && same_properties)
+				return static_cast<std::uint8_t>(i);
+		}
+		if (turned.palette.size() >=
+				static_cast<std::size_t>(std::numeric_limits<std::uint8_t>::max()) + 1)
+			return std::nullopt;
+		turned.palette.push_back(std::move(state));
+		auto name =
+				editor.block_name(turned.palette.back().block).value_or(std::string{});
+		if (const auto colon = name.find(':'); colon != std::string::npos)
+			name.erase(0, colon + 1);
+		names.push_back(std::move(name));
+		return static_cast<std::uint8_t>(turned.palette.size() - 1);
+	};
+	const double cosine = std::sqrt(std::max(0.0, 1.0 - turn.sine * turn.sine));
+	std::vector<std::pair<EntryCell, std::uint8_t>> changed;
+	for (const auto &cell : follows) {
+		const auto found = cells.find(cell);
+		if (found == cells.end() || !names[found->second].ends_with("_stairs"))
+			continue;
+		const auto state = properties(found->second);
+		const auto drawn = entry_stair_quarters(state);
+		const auto slope = entry_wanted_stair(cell, cells, turned.palette, names, editor);
+		if (!drawn || !slope)
+			continue;
+		const auto up = entry_way_up(*drawn);
+		const auto truly = std::pair{up.first * cosine - up.second * turn.sine,
+				up.first * turn.sine + up.second * cosine};
+		if (entry_agree(truly, entry_way_up(*slope)) < 0.35)
+			continue;
+		const auto faced = entry_faced_stair(*slope);
+		if (!faced)
+			continue;
+		const auto [facing, shape] = *faced;
+		const auto old_shape = state.find("shape");
+		const bool ends =
+				old_shape != state.end() && old_shape->second.starts_with("outer");
+		const auto old_facing = entry_facing_index(state);
+		if (ends && shape == "straight" && old_facing && *old_facing == facing)
+			continue;
+		auto adjusted = state;
+		constexpr std::array<std::string_view, 4> side_names{
+				"north", "east", "south", "west"};
+		adjusted.insert_or_assign("facing", std::string(side_names[facing]));
+		adjusted.insert_or_assign("shape", std::string(shape));
+		if (const auto slot = add_state(BlockWithProperties{
+					turned.palette[found->second].block, std::move(adjusted)}))
+			changed.emplace_back(cell, *slot);
+	}
+	for (const auto &[cell, slot] : changed)
+		cells.insert_or_assign(cell, slot);
+	turned.voxels.clear();
+	turned.voxels.reserve(cells.size());
+	for (const auto &[cell, slot] : cells) {
+		const auto [x, y, z] = cell;
+		turned.voxels.push_back({static_cast<std::int16_t>(x),
+				static_cast<std::int16_t>(y), static_cast<std::int16_t>(z), slot});
+	}
+}
+
+void drop_entry_hanging(const structures::PalettizedSchematic &source,
+		structures::PalettizedSchematic &turned, int ground_y)
+{
+	const auto hanging = [&](const structures::PalettizedSchematic &schematic) {
+		std::map<EntryCell, std::uint8_t> cells;
+		for (const auto &voxel : schematic.voxels) {
+			if (voxel.palette_slot < schematic.palette.size() &&
+					schematic.palette[voxel.palette_slot].block != block_definitions::AIR)
+				cells.insert_or_assign(
+						EntryCell{voxel.x, voxel.y, voxel.z}, voxel.palette_slot);
+		}
+		std::set<EntryCell> held;
+		std::vector<EntryCell> todo;
+		for (const auto &[cell, slot] : cells) {
+			(void)slot;
+			if (std::get<1>(cell) <= ground_y && held.insert(cell).second)
+				todo.push_back(cell);
+		}
+		while (!todo.empty()) {
+			const auto [x, y, z] = todo.back();
+			todo.pop_back();
+			for (int dy = -1; dy <= 1; ++dy) {
+				for (int dz = -1; dz <= 1; ++dz) {
+					for (int dx = -1; dx <= 1; ++dx) {
+						const EntryCell next{x + dx, y + dy, z + dz};
+						if (cells.contains(next) && held.insert(next).second)
+							todo.push_back(next);
+					}
+				}
+			}
+		}
+		return std::pair{std::move(cells), std::move(held)};
+	};
+
+	const auto [source_cells, source_held] = hanging(source);
+	if (source_held.size() != source_cells.size())
+		return;
+	auto [turned_cells, turned_held] = hanging(turned);
+	(void)turned_cells;
+	turned.voxels.erase(std::remove_if(turned.voxels.begin(), turned.voxels.end(),
+								[&](const structures::ColumnVoxel &voxel) {
+									if (voxel.palette_slot >= turned.palette.size() ||
+											turned.palette[voxel.palette_slot].block ==
+													block_definitions::AIR)
+										return false;
+									return !turned_held.contains(
+											EntryCell{voxel.x, voxel.y, voxel.z});
+								}),
+			turned.voxels.end());
+}
+
+EntryColumnTurn entry_column_turn(double degrees)
+{
+	const double normalized = std::remainder(degrees, 360.0);
+	const double nearest_quarters = std::nearbyint(normalized / 90.0);
+	const double rest = normalized - nearest_quarters * 90.0;
+	const double radians = rest * 3.14159265358979323846 / 180.0;
+	const int quarter = (static_cast<int>(nearest_quarters) % 4 + 4) % 4;
+	const int sign_steps = static_cast<int>(std::floor(rest / 22.5 + 0.5 + 1e-9));
+	return {quarter, std::sin(radians), -std::tan(radians * 0.5), sign_steps};
+}
+
+TurnedEntrySchematic turn_entry_schematic(const structures::PalettizedSchematic &source,
+		int origin_x, int origin_z, int shift_x, int shift_z, int ground_y,
+		int source_height, const EntryColumnTurn &turn, const WorldEditor &editor)
+{
+	if (source.width <= 0 || source.length <= 0 ||
+			static_cast<std::uint64_t>(source.width) *
+							static_cast<std::uint64_t>(source.length) >
+					16'000'000)
+		throw std::runtime_error("drawing is too large to turn");
+	auto plan = plan_entry_columns(source, source_height, ground_y, origin_x, origin_z,
+			shift_x, shift_z, turn, editor);
+	const auto part_supports = preserve_entry_round_parts(
+			source, plan.planned, static_cast<unsigned>(turn.quarter), editor);
+	plan.min_x = plan.min_z = std::numeric_limits<int>::max();
+	plan.max_x = plan.max_z = std::numeric_limits<int>::min();
+	for (const auto &[x, z] : plan.planned.cells) {
+		plan.min_x = std::min(plan.min_x, x);
+		plan.min_z = std::min(plan.min_z, z);
+		plan.max_x = std::max(plan.max_x, x);
+		plan.max_z = std::max(plan.max_z, z);
+	}
+	EntryColumnTurn planned_turn = turn;
+	planned_turn.planned_columns = &plan.planned;
+	const int min_x = plan.min_x, min_z = plan.min_z;
+	const int max_x = plan.max_x, max_z = plan.max_z;
+	auto result = std::make_shared<structures::PalettizedSchematic>();
+	result->width = max_x - min_x + 1;
+	result->length = max_z - min_z + 1;
+	if (result->width > std::numeric_limits<std::int16_t>::max() ||
+			result->length > std::numeric_limits<std::int16_t>::max())
+		throw std::runtime_error("turned drawing exceeds the block-coordinate range");
+	result->palette = source.palette;
+	if (turn.quarter) {
+		for (auto &entry : result->palette) {
+			if (entry.properties)
+				entry.properties = BlockWithProperties::intern_properties(
+						structures::rotate_drawing_schem_properties(
+								*entry.properties, static_cast<unsigned>(turn.quarter)));
+		}
+	}
+	if (turn.sign_steps) {
+		for (auto &entry : result->palette) {
+			if (!entry.properties)
+				continue;
+			auto properties = *entry.properties;
+			auto rotation = properties.find("rotation");
+			if (rotation == properties.end())
+				continue;
+			unsigned value = 0;
+			const auto [end, error] = std::from_chars(rotation->second.data(),
+					rotation->second.data() + rotation->second.size(), value);
+			if (error != std::errc{} ||
+					end != rotation->second.data() + rotation->second.size() ||
+					value >= 16)
+				continue;
+			const int turned = (static_cast<int>(value) + turn.sign_steps % 16 + 32) % 16;
+			rotation->second = std::to_string(turned);
+			entry.properties =
+					BlockWithProperties::intern_properties(std::move(properties));
+		}
+	}
+	result->voxels.reserve(source.voxels.size());
+	for (const auto &voxel : source.voxels) {
+		if (voxel.x < 0 || voxel.x >= source.width || voxel.z < 0 ||
+				voxel.z >= source.length)
+			continue;
+		const auto [x, z] = planned_turn.apply(
+				voxel.x + shift_x, voxel.z + shift_z, origin_x, origin_z);
+		result->voxels.push_back({static_cast<std::int16_t>(x - min_x), voxel.y,
+				static_cast<std::int16_t>(z - min_z), voxel.palette_slot});
+	}
+	if (!part_supports.empty()) {
+		std::set<EntryCell> occupied;
+		for (const auto &voxel : result->voxels)
+			occupied.emplace(voxel.x, voxel.y, voxel.z);
+		for (const auto &[source_cell, slot] : part_supports) {
+			const auto [x, y, z] = source_cell;
+			if (slot >= source.palette.size() ||
+					y < std::numeric_limits<std::int16_t>::min() ||
+					y > std::numeric_limits<std::int16_t>::max())
+				continue;
+			const auto mapped = plan.planned.get(x + shift_x, z + shift_z);
+			if (!mapped)
+				continue;
+			const auto [to_x, to_z] = *mapped;
+			const EntryCell cell{to_x - min_x, y, to_z - min_z};
+			if (std::get<0>(cell) < 0 || std::get<0>(cell) >= result->width ||
+					std::get<2>(cell) < 0 || std::get<2>(cell) >= result->length ||
+					occupied.contains(cell))
+				continue;
+			occupied.insert(cell);
+			result->voxels.push_back({static_cast<std::int16_t>(std::get<0>(cell)),
+					static_cast<std::int16_t>(std::get<1>(cell)),
+					static_cast<std::int16_t>(std::get<2>(cell)), slot});
+		}
+	}
+	const auto follows = mark_entry_following_stairs(
+			source, *result, origin_x, origin_z, shift_x, shift_z, planned_turn, editor);
+	std::set<EntryCell> turned_follows;
+	seal_entry_schematics(source, *result, source_height, origin_x, origin_z, shift_x,
+			shift_z, planned_turn, min_x, min_z, editor);
+	pair_entry_doors(source, *result, origin_x, origin_z, shift_x, shift_z, planned_turn,
+			min_x, min_z, editor);
+	step_entry_doors_out(*result, editor);
+	lay_entry_roof_slopes(source, *result, source_height, origin_x, origin_z, shift_x,
+			shift_z, planned_turn, min_x, min_z, follows, turned_follows, editor);
+	dress_entry_steps(source, *result, source_height, origin_x, origin_z, shift_x,
+			shift_z, planned_turn, min_x, min_z, editor);
+	face_entry_slopes(*result, turned_follows, planned_turn, editor);
+	clear_entry_door_ways(*result, editor);
+	hold_entry_blocks(source, *result, origin_x, origin_z, shift_x, shift_z, planned_turn,
+			min_x, min_z, editor);
+	join_entry_blocks(*result, editor);
+	drop_entry_hanging(source, *result, ground_y);
+	auto planned_columns =
+			std::make_shared<const EntryPlannedImage>(std::move(plan.planned));
+	return {std::move(result), -min_x, -min_z, std::move(planned_columns)};
+}
+
+std::vector<EntryTurnFrame> entry_turn_frames(
+		const std::vector<building_values::EntryDrawing> &drawings, WorldEditor &editor,
+		const Args &args)
+{
+	std::vector<EntryTurnFrame> frames(drawings.size());
+	if (!editor.mg)
+		return frames;
+	std::vector<std::pair<int, int>> anchors;
+	anchors.reserve(drawings.size());
+	for (std::size_t i = 0; i < drawings.size(); ++i) {
+		const auto &drawing = drawings[i];
+		const auto pos = editor.mg->ll_to_pos({drawing.lat, drawing.lon});
+		anchors.emplace_back(static_cast<int>(pos.X), static_cast<int>(pos.Y));
+		frames[i].world_x = anchors.back().first;
+		frames[i].world_z = anchors.back().second;
+		frames[i].source_origin_x = drawing.origin[0];
+		frames[i].source_origin_z = drawing.origin[2];
+		frames[i].group_key = i;
+	}
+	const auto free_and_unaligned = [&](std::size_t i) {
+		const auto &drawing = drawings[i];
+		const double relative = args.rotation - drawing.turn;
+		const double quarter = std::round(relative / 90.0);
+		return drawing.turns_freely && std::abs(relative - quarter * 90.0) > 3.0;
+	};
+	std::map<std::pair<int, int>, std::vector<std::size_t>> buckets;
+	for (std::size_t i = 0; i < drawings.size(); ++i) {
+		if (free_and_unaligned(i))
+			buckets[{static_cast<int>(std::floor(drawings[i].lat / .02)),
+							static_cast<int>(std::floor(drawings[i].lon / .05))}]
+					.push_back(i);
+	}
+	std::vector<std::vector<std::size_t>> adjacent(drawings.size());
+	for (std::size_t i = 0; i < drawings.size(); ++i) {
+		if (!free_and_unaligned(i))
+			continue;
+		const auto &a = drawings[i];
+		const auto lat_cell = static_cast<int>(std::floor(a.lat / .02));
+		const auto lon_cell = static_cast<int>(std::floor(a.lon / .05));
+		const double relative = args.rotation - a.turn;
+		for (int dy = -1; dy <= 1; ++dy) {
+			for (int dx = -1; dx <= 1; ++dx) {
+				auto it = buckets.find({lat_cell + dy, lon_cell + dx});
+				if (it == buckets.end())
+					continue;
+				for (const auto j : it->second) {
+					if (j <= i)
+						continue;
+					const auto &b = drawings[j];
+					if (a.turn != b.turn || std::abs(a.lat - b.lat) >= .02 ||
+							std::abs(a.lon - b.lon) >= .05)
+						continue;
+					const double dx_world = anchors[j].first - anchors[i].first;
+					const double dz_world = anchors[j].second - anchors[i].second;
+					const auto [dx_source, dz_source] =
+							rotate(dx_world, dz_world, -relative);
+					const double ax0 = -a.origin[0], ax1 = ax0 + a.size[0];
+					const double az0 = -a.origin[2], az1 = az0 + a.size[2];
+					const double bx0 = dx_source - b.origin[0];
+					const double bx1 = bx0 + b.size[0];
+					const double bz0 = dz_source - b.origin[2];
+					const double bz1 = bz0 + b.size[2];
+					const double gap_x = std::max(ax0 - bx1, bx0 - ax1);
+					const double gap_z = std::max(az0 - bz1, bz0 - az1);
+					if (gap_x <= 2.0 && gap_z <= 2.0) {
+						adjacent[i].push_back(j);
+						adjacent[j].push_back(i);
+					}
+				}
+			}
+		}
+	}
+	std::vector<bool> seen(drawings.size(), false);
+	for (std::size_t root = 0; root < drawings.size(); ++root) {
+		if (seen[root] || adjacent[root].empty())
+			continue;
+		std::vector<std::size_t> group{root};
+		seen[root] = true;
+		for (std::size_t cursor = 0; cursor < group.size(); ++cursor) {
+			for (const auto next : adjacent[group[cursor]]) {
+				if (!seen[next]) {
+					seen[next] = true;
+					group.push_back(next);
+				}
+			}
+		}
+		if (group.size() < 2 || group.size() > 6)
+			continue;
+		const auto block_volume = [&](std::size_t i) {
+			const auto &size = drawings[i].size;
+			return static_cast<std::int64_t>(size[0]) * size[1] * size[2];
+		};
+		std::sort(group.begin(), group.end(), [&](std::size_t a, std::size_t b) {
+			const auto va = block_volume(a), vb = block_volume(b);
+			return va != vb ? va > vb : drawings[a].id < drawings[b].id;
+		});
+		const auto primary = group.front();
+		const auto &first = drawings[primary];
+		const double relative = args.rotation - first.turn;
+		std::map<std::size_t, std::pair<int, int>> source_at;
+		int min_x = std::numeric_limits<int>::max();
+		int min_z = min_x;
+		int max_x = std::numeric_limits<int>::min();
+		int max_z = max_x;
+		int above = 0, below = 0;
+		for (const auto i : group) {
+			const auto [dx, dz] = rotate(anchors[i].first - anchors[primary].first,
+					anchors[i].second - anchors[primary].second, -relative);
+			source_at[i] = {
+					static_cast<int>(std::lround(dx)), static_cast<int>(std::lround(dz))};
+			const auto &member = drawings[i];
+			const auto [member_x, member_z] = source_at[i];
+			min_x = std::min(min_x, member_x - member.origin[0]);
+			min_z = std::min(min_z, member_z - member.origin[2]);
+			max_x = std::max(max_x, member_x - member.origin[0] + member.size[0]);
+			max_z = std::max(max_z, member_z - member.origin[2] + member.size[2]);
+			above = std::max(above, member.size[1] - member.origin[1]);
+			below = std::max(below, member.origin[1]);
+		}
+		const auto span_x = static_cast<std::int64_t>(max_x) - min_x;
+		const auto span_z = static_cast<std::int64_t>(max_z) - min_z;
+		const auto volume = span_x * span_z * std::max(0, above + below);
+		if (std::max(span_x, span_z) > 512 || volume > (32LL << 20))
+			continue;
+		auto claimed_cells = std::make_shared<EntryClaimedCells>();
+		claimed_cells->min_x = min_x;
+		claimed_cells->min_y = -below;
+		claimed_cells->min_z = min_z;
+		claimed_cells->width = static_cast<std::size_t>(span_x);
+		claimed_cells->height = static_cast<std::size_t>(std::max(0, above + below));
+		claimed_cells->length = static_cast<std::size_t>(span_z);
+		const auto bit_count =
+				claimed_cells->width * claimed_cells->height * claimed_cells->length;
+		claimed_cells->bits.resize((bit_count + 63) / 64);
+		for (std::size_t rank = 0; rank < group.size(); ++rank) {
+			const auto i = group[rank];
+			const auto [member_x, member_z] = source_at[i];
+			frames[i].world_x = anchors[primary].first;
+			frames[i].world_z = anchors[primary].second;
+			frames[i].source_origin_x = first.origin[0];
+			frames[i].source_origin_z = first.origin[2];
+			frames[i].source_shift_x = first.origin[0] + member_x - drawings[i].origin[0];
+			frames[i].source_shift_z = first.origin[2] + member_z - drawings[i].origin[2];
+			frames[i].group_key = primary;
+			frames[i].group_rank = rank;
+			frames[i].claimed_cells = claimed_cells;
+		}
+	}
+	return frames;
 }
 
 std::filesystem::path asset_path(const Landmark &landmark)
@@ -1491,6 +4657,131 @@ std::vector<std::pair<int, int>> drawn_columns(
 	return {cells.begin(), cells.end()};
 }
 
+NeighbourColumns neighbours_kept(const PrescanResult &plan,
+		const std::vector<ProcessedElement> &elements, double scale,
+		double rotation_degrees, const std::function<bool(const Key &)> &standing)
+{
+	NeighbourColumns result(plan.placements.size());
+	if (scale <= 0.0 || !std::isfinite(scale) || !std::isfinite(rotation_degrees))
+		return result;
+	for (std::size_t placement_index = 0; placement_index < plan.placements.size();
+			++placement_index) {
+		const auto &placement = plan.placements[placement_index];
+		// Rust's Source::Drawing is represented by a prepared dynamic landmark in
+		// C++; authored catalogue schematics do not preserve neighbouring walls.
+		if (!placement.landmark || !placement.dynamic_owner ||
+				!placement.landmark->prepared_schematic)
+			continue;
+		const auto &landmark = *placement.landmark;
+		const double model_rotation_degrees = landmark.drawing_rotation
+													  ? *landmark.drawing_rotation
+											  : landmark.turn ? 0.0
+															  : rotation_degrees;
+		std::set<std::pair<int, int>> drawn;
+		auto add_drawing = [&](const structures::PalettizedSchematic &schematic) {
+			for (const auto &voxel : schematic.voxels) {
+				const auto [dx, dz] = rotate(
+						(static_cast<double>(voxel.x) + 0.5 - landmark.anchor_x) * scale,
+						(static_cast<double>(voxel.z) + 0.5 - landmark.anchor_z) * scale,
+						model_rotation_degrees);
+				drawn.emplace(static_cast<int>(std::floor(placement.world_x + dx)),
+						static_cast<int>(std::floor(placement.world_z + dz)));
+			}
+		};
+		add_drawing(*landmark.prepared_schematic);
+		if (landmark.shared_schematic_path) {
+			try {
+				if (const auto shared = structures::load_palettized_cached(
+							assets::path(landmark.shared_schematic_path)))
+					add_drawing(*shared);
+			} catch (...) {
+				// The placement path reports shared-schematic load errors.
+			}
+		}
+		if (drawn.empty())
+			continue;
+		int min_x = std::numeric_limits<int>::max();
+		int min_z = min_x;
+		int max_x = std::numeric_limits<int>::min();
+		int max_z = max_x;
+		for (const auto &[x, z] : drawn) {
+			min_x = std::min(min_x, x);
+			min_z = std::min(min_z, z);
+			max_x = std::max(max_x, x);
+			max_z = std::max(max_z, z);
+		}
+		for (const auto &element : elements) {
+			const auto &tags = element.tags();
+			if ((!tags.contains("building") && !tags.contains("building:part")) ||
+					buildings::is_underground_building(tags))
+				continue;
+			const Key key{std::string(element.kind()), element.id()};
+			if (!standing(key))
+				continue;
+			const auto bounds = model_footprint::element_bounds(element);
+			if (!bounds || bounds->min_x > max_x || bounds->max_x < min_x ||
+					bounds->min_z > max_z || bounds->max_z < min_z)
+				continue;
+			const auto rings = model_footprint::element_rings(element);
+			if (!rings)
+				continue;
+			const auto area = model_footprint::Area::of(*rings);
+			if (!area)
+				continue;
+			std::set<std::pair<int, int>> walls;
+			auto add_walls = [&](const std::vector<model_footprint::Ring> &ring_set) {
+				for (const auto &ring : ring_set) {
+					if (ring.size() < 2)
+						continue;
+					for (std::size_t i = 0; i < ring.size(); ++i) {
+						const auto &a = ring[i];
+						const auto &b = ring[(i + 1) % ring.size()];
+						for (const auto &[x, unused_y, z] :
+								bresenham::bresenham_line(static_cast<int>(a.first), 0,
+										static_cast<int>(a.second),
+										static_cast<int>(b.first), 0,
+										static_cast<int>(b.second))) {
+							(void)unused_y;
+							walls.emplace(x, z);
+						}
+					}
+				}
+			};
+			add_walls(rings->outer);
+			add_walls(rings->inner);
+			auto holds = [&](const std::pair<int, int> &at) {
+				return walls.contains(at) || area->holds(at.first + 0.5, at.second);
+			};
+			std::vector<std::pair<int, int>> hit;
+			for (const auto &at : drawn)
+				if (holds(at))
+					hit.push_back(at);
+			const double columns = area->size + walls.size() / 2.0 + 1.0;
+			if (2.0 * hit.size() >= columns)
+				continue;
+			auto &kept = result[placement_index];
+			for (const auto &[x, z] : hit) {
+				bool shut = false;
+				for (const auto &[dx, dz] : {std::pair{1, 0}, std::pair{-1, 0},
+							 std::pair{0, 1}, std::pair{0, -1}}) {
+					const std::pair<int, int> before{x - dx, z - dz};
+					const std::pair<int, int> behind{x + dx, z + dz};
+					if (walls.contains(before) && drawn.contains(before) &&
+							!drawn.contains(behind) && !walls.contains(behind) &&
+							holds(behind)) {
+						shut = true;
+						break;
+					}
+				}
+				if (walls.contains({x, z}) || shut)
+					kept.emplace_back(x, z);
+			}
+		}
+		std::sort(result[placement_index].begin(), result[placement_index].end());
+	}
+	return result;
+}
+
 bool sturdy(const WorldEditor &editor, Block block)
 {
 	return sturdy_impl(editor, block);
@@ -2066,6 +5357,14 @@ void add_entry_drawings(PrescanResult &plan,
 	const auto drawings =
 			building_values::entry_drawings_in(drawing_elements, entries_seed,
 					args.rotation, &area, pin ? &*pin : nullptr, pin_unknown_squares);
+	const auto turn_frames = entry_turn_frames(drawings, editor, args);
+	std::vector<std::size_t> drawing_order(drawings.size());
+	std::iota(drawing_order.begin(), drawing_order.end(), 0);
+	std::stable_sort(drawing_order.begin(), drawing_order.end(),
+			[&](std::size_t a, std::size_t b) {
+				return std::tie(turn_frames[a].group_key, turn_frames[a].group_rank, a) <
+					   std::tie(turn_frames[b].group_key, turn_frames[b].group_rank, b);
+			});
 	std::filesystem::path shared_decision_dir;
 	const std::filesystem::path *decision_dir = nullptr;
 	if (args.one_world_run && args.one_world_run->unit &&
@@ -2076,7 +5375,70 @@ void add_entry_drawings(PrescanResult &plan,
 	}
 	std::size_t kept_bytes = 0;
 	constexpr std::size_t max_kept_bytes = 64 * 1024 * 1024;
-	for (const auto &drawing : drawings) {
+	std::map<std::size_t, std::string> grouped_drawing_errors;
+	std::map<std::size_t, std::size_t> grouped_drawing_bytes;
+	std::set<std::size_t> checked_groups;
+	std::set<std::size_t> reserved_groups;
+	for (const auto drawing_index : drawing_order) {
+		const auto &frame = turn_frames[drawing_index];
+		if (!frame.claimed_cells || !checked_groups.insert(frame.group_key).second)
+			continue;
+		std::size_t group_bytes = 0;
+		std::string group_error;
+		for (std::size_t member_index = 0; member_index < drawings.size();
+				++member_index) {
+			if (turn_frames[member_index].group_key != frame.group_key ||
+					!turn_frames[member_index].claimed_cells)
+				continue;
+			const auto &member = drawings[member_index];
+			if (!entry_drawing_listing_supported(member, group_error))
+				break;
+			const auto file = building_values::fetch_entry_drawing(member, &group_error);
+			if (!file) {
+				if (group_error.empty())
+					group_error = "drawing file is unavailable";
+				break;
+			}
+			std::error_code ec;
+			const auto bytes = std::filesystem::file_size(*file, ec);
+			if (ec || bytes > max_kept_bytes - group_bytes) {
+				group_error = "group drawings exceed the per-process memory bound";
+				break;
+			}
+			group_bytes += static_cast<std::size_t>(bytes);
+			std::shared_ptr<const structures::SchemDocument> document;
+			try {
+				document = load_entry_drawing_document(*file);
+			} catch (const std::exception &error) {
+				group_error = error.what();
+				break;
+			}
+			if (!document || document->width != member.size[0] ||
+					document->height != member.size[1] ||
+					document->length != member.size[2]) {
+				group_error = "group drawing size does not match its listing";
+				break;
+			}
+			if (!entry_drawing_blocks_supported(*document, member, group_error))
+				break;
+			auto safe_document = *document;
+			if (!sanitize_entry_drawing(safe_document, member.origin[1], group_error))
+				break;
+			try {
+				(void)structures::ColumnSchematic::from_document(safe_document);
+			} catch (const std::exception &error) {
+				group_error = error.what();
+				break;
+			}
+		}
+		if (!group_error.empty())
+			grouped_drawing_errors.emplace(frame.group_key, std::move(group_error));
+		else
+			grouped_drawing_bytes.emplace(frame.group_key, group_bytes);
+	}
+	for (const std::size_t drawing_index : drawing_order) {
+		const auto &drawing = drawings[drawing_index];
+		const auto &turn_frame = turn_frames[drawing_index];
 		const std::string decision_id = "entry/" + drawing.id;
 		const auto existing_decision = read_entry_decision(decision_id, decision_dir);
 		if (existing_decision == false)
@@ -2156,6 +5518,19 @@ void add_entry_drawings(PrescanResult &plan,
 				(void)settle_entry_decision(
 						decision_id, false, why, std::nullopt, decision_dir);
 		};
+		if (turn_frame.claimed_cells &&
+				reserved_groups.insert(turn_frame.group_key).second) {
+			const auto bytes = grouped_drawing_bytes.find(turn_frame.group_key);
+			if (bytes == grouped_drawing_bytes.end() ||
+					bytes->second > max_kept_bytes - kept_bytes)
+				grouped_drawing_errors.insert_or_assign(turn_frame.group_key,
+						"group drawings exceed the remaining per-process memory bound");
+		}
+		if (const auto failed_group = grouped_drawing_errors.find(turn_frame.group_key);
+				failed_group != grouped_drawing_errors.end()) {
+			reject("a drawing turned with this one is invalid: " + failed_group->second);
+			continue;
+		}
 		const bool already_replaced = std::any_of(
 				drawing.replaces.begin(), drawing.replaces.end(), [&](const auto &key) {
 					return std::find(plan.suppressed.begin(), plan.suppressed.end(),
@@ -2221,17 +5596,48 @@ void add_entry_drawings(PrescanResult &plan,
 			continue;
 		}
 
-		const double quarter_value = std::round((args.rotation - drawing.turn) / 90.0);
-		if (std::abs(args.rotation - drawing.turn - quarter_value * 90.0) > 3.0)
+		const double relative_turn = args.rotation - drawing.turn;
+		const double quarter_value = std::round(relative_turn / 90.0);
+		const bool quarter_aligned =
+				std::abs(relative_turn - quarter_value * 90.0) <= 3.0;
+		if (!quarter_aligned && !drawing.turns_freely)
 			continue;
-		const int quarters = (static_cast<int>(quarter_value) % 4 + 4) % 4;
 		if (!editor.mg) {
 			reject("world projection is unavailable");
 			continue;
 		}
+		const double geometry_rotation =
+				quarter_aligned ? quarter_value * 90.0 : relative_turn;
+		double drawing_rotation = geometry_rotation;
+		int drawing_origin_x = drawing.origin[0];
+		int drawing_origin_z = drawing.origin[2];
+		std::optional<EntryColumnTurn> free_turn;
+		std::shared_ptr<const EntryPlannedImage> free_turn_columns;
+		if (!quarter_aligned && drawing.turns_freely) {
+			try {
+				free_turn = entry_column_turn(relative_turn);
+				auto turned = turn_entry_schematic(*prepared_schematic,
+						turn_frame.source_origin_x, turn_frame.source_origin_z,
+						turn_frame.source_shift_x, turn_frame.source_shift_z,
+						drawing.origin[1], safe_document.height, *free_turn, editor);
+				prepared_schematic = std::move(turned.schematic);
+				drawing_origin_x = turned.anchor_x;
+				drawing_origin_z = turned.anchor_z;
+				free_turn_columns = std::move(turned.planned_columns);
+				free_turn->planned_columns = free_turn_columns.get();
+				// The sheared lattice is already aligned with world axes; avoid
+				// applying a second continuous transform in the landmark writer.
+				drawing_rotation = 0.0;
+			} catch (const std::exception &e) {
+				reject(e.what());
+				continue;
+			}
+		}
 		const auto anchor_pos = editor.mg->ll_to_pos({drawing.lat, drawing.lon});
-		const int anchor_x = static_cast<int>(anchor_pos.X);
-		const int anchor_z = static_cast<int>(anchor_pos.Y);
+		const int member_anchor_x = static_cast<int>(anchor_pos.X);
+		const int member_anchor_z = static_cast<int>(anchor_pos.Y);
+		const int anchor_x = turn_frame.world_x;
+		const int anchor_z = turn_frame.world_z;
 
 		std::vector<std::pair<int, int>> outline;
 		std::vector<Key> replacements;
@@ -2271,31 +5677,22 @@ void add_entry_drawings(PrescanResult &plan,
 		const auto mean_x = sum_x / static_cast<std::int64_t>(outline.size());
 		const auto mean_z = sum_z / static_cast<std::int64_t>(outline.size());
 		const auto model_point = [&](double x, double z) {
-			const double dx = x - anchor_x, dz = z - anchor_z;
-			switch (quarters) {
-			case 1:
-				return std::pair{drawing.origin[0] + dz, drawing.origin[2] - dx};
-			case 2:
-				return std::pair{drawing.origin[0] - dx, drawing.origin[2] - dz};
-			case 3:
-				return std::pair{drawing.origin[0] - dz, drawing.origin[2] + dx};
-			default:
-				return std::pair{drawing.origin[0] + dx, drawing.origin[2] + dz};
-			}
+			const auto [dx, dz] =
+					rotate(x - member_anchor_x, z - member_anchor_z, -geometry_rotation);
+			return std::pair{drawing.origin[0] + dx, drawing.origin[2] + dz};
 		};
 		const auto world_point = [&](int x, int z) {
-			const int dx = x - drawing.origin[0];
-			const int dz = z - drawing.origin[2];
-			switch (quarters) {
-			case 1:
-				return std::pair{anchor_x - dz, anchor_z + dx};
-			case 2:
-				return std::pair{anchor_x - dx, anchor_z - dz};
-			case 3:
-				return std::pair{anchor_x + dz, anchor_z - dx};
-			default:
+			if (free_turn) {
+				const auto [dx, dz] = free_turn->apply(x + turn_frame.source_shift_x,
+						z + turn_frame.source_shift_z, turn_frame.source_origin_x,
+						turn_frame.source_origin_z);
 				return std::pair{anchor_x + dx, anchor_z + dz};
 			}
+			const int dx = x - drawing.origin[0];
+			const int dz = z - drawing.origin[2];
+			const auto [rx, rz] = rotate(dx, dz, geometry_rotation);
+			return std::pair{static_cast<int>(std::lround(anchor_x + rx)),
+					static_cast<int>(std::lround(anchor_z + rz))};
 		};
 		const auto [middle_x, middle_z] = model_point(mean_x, mean_z);
 		if (middle_x < 0 || middle_z < 0 || middle_x >= drawing.size[0] ||
@@ -2303,30 +5700,24 @@ void add_entry_drawings(PrescanResult &plan,
 			reject("drawing anchor does not lie on its replacement");
 			continue;
 		}
-		std::array<std::pair<int, int>, 4> corners{};
+		std::array<std::pair<double, double>, 4> corners{};
 		const std::array<std::pair<int, int>, 4> model_corners{
 				{{0, 0}, {drawing.size[0] - 1, 0}, {0, drawing.size[2] - 1},
 						{drawing.size[0] - 1, drawing.size[2] - 1}}};
 		for (std::size_t i = 0; i < corners.size(); ++i) {
-			const int dx = model_corners[i].first - drawing.origin[0];
-			const int dz = model_corners[i].second - drawing.origin[2];
-			switch (quarters) {
-			case 1:
-				corners[i] = {anchor_x - dz, anchor_z + dx};
-				break;
-			case 2:
-				corners[i] = {anchor_x - dx, anchor_z - dz};
-				break;
-			case 3:
-				corners[i] = {anchor_x + dz, anchor_z - dx};
-				break;
-			default:
-				corners[i] = {anchor_x + dx, anchor_z + dz};
-				break;
+			if (free_turn) {
+				const auto [wx, wz] =
+						world_point(model_corners[i].first, model_corners[i].second);
+				corners[i] = {static_cast<double>(wx), static_cast<double>(wz)};
+			} else {
+				const double dx = model_corners[i].first - drawing.origin[0];
+				const double dz = model_corners[i].second - drawing.origin[2];
+				const auto [rx, rz] = rotate(dx, dz, geometry_rotation);
+				corners[i] = {member_anchor_x + rx, member_anchor_z + rz};
 			}
 		}
-		int draw_min_x = corners[0].first, draw_max_x = corners[0].first;
-		int draw_min_z = corners[0].second, draw_max_z = corners[0].second;
+		double draw_min_x = corners[0].first, draw_max_x = corners[0].first;
+		double draw_min_z = corners[0].second, draw_max_z = corners[0].second;
 		for (const auto &[x, z] : corners) {
 			draw_min_x = std::min(draw_min_x, x);
 			draw_max_x = std::max(draw_max_x, x);
@@ -2336,8 +5727,11 @@ void add_entry_drawings(PrescanResult &plan,
 		const auto overlap = [](int a0, int a1, int b0, int b1) -> std::int64_t {
 			return std::max(0, std::min(a1, b1) - std::max(a0, b0) + 1);
 		};
-		const auto shared = overlap(min_x, max_x, draw_min_x, draw_max_x) *
-							overlap(min_z, max_z, draw_min_z, draw_max_z);
+		const auto shared =
+				overlap(min_x, max_x, static_cast<int>(std::floor(draw_min_x)),
+						static_cast<int>(std::ceil(draw_max_x))) *
+				overlap(min_z, max_z, static_cast<int>(std::floor(draw_min_z)),
+						static_cast<int>(std::ceil(draw_max_z)));
 		const auto outline_area =
 				static_cast<std::int64_t>(max_x - min_x + 1) * (max_z - min_z + 1);
 		if (outline_area <= 0 || shared * 2 < outline_area) {
@@ -2427,30 +5821,68 @@ void add_entry_drawings(PrescanResult &plan,
 		const int drawing_base =
 				read_entry_base(decision_id, decision_dir).value_or(sampled_base);
 		std::vector<Key> drawing_suppression = replacements;
+		std::vector<const ProcessedElement *> replacement_elements;
+		for (const auto &element : drawing_elements)
+			if (contains(replacements, Key{std::string(element.kind()), element.id()}))
+				replacement_elements.push_back(&element);
+		const auto replacement_grounds = entry_grounds(replacement_elements);
+		const auto drawn_at = [&](const std::pair<int, int> &at) {
+			const auto [mx, mz] = model_point(at.first, at.second);
+			return lowest.contains({static_cast<int>(std::lround(mx)),
+					static_cast<int>(std::lround(mz))});
+		};
+		const auto on_building = [&](const std::pair<int, int> &at) {
+			if (drawn_at(at))
+				return true;
+			for (const EntryGround &ground : replacement_grounds)
+				if (ground.holds(at))
+					return true;
+			return false;
+		};
 		for (const auto &element : drawing_elements) {
-			// Rust only suppresses building parts that the non-empty drawing
-			// actually covers. Other replaceable features (for example pitches
-			// or nearby buildings) must remain in the world unless explicitly
-			// listed by the drawing's replacement manifest.
-			if (!element.tags().contains("building:part") ||
-					std::find(replacements.begin(), replacements.end(),
-							Key{std::string(element.kind()), element.id()}) !=
-							replacements.end())
-				continue;
-			const auto geometry = points(element);
-			if (geometry.empty())
-				continue;
-			std::int64_t sx = 0, sz = 0;
-			for (const auto &[x, z] : geometry) {
-				sx += x;
-				sz += z;
+			const Key key{std::string(element.kind()), element.id()};
+			const bool listed = contains(replacements, key);
+			bool goes = false;
+			if (element.tags().contains("building:part")) {
+				const auto geometry = points(element);
+				if (!geometry.empty()) {
+					std::int64_t sx = 0, sz = 0;
+					for (const auto &[x, z] : geometry) {
+						sx += x;
+						sz += z;
+					}
+					goes = drawn_at({static_cast<int>(sx / static_cast<std::int64_t>(
+																   geometry.size())),
+							static_cast<int>(
+									sz / static_cast<std::int64_t>(geometry.size()))});
+				}
 			}
-			const auto [mx, mz] = model_point(
-					static_cast<double>(sx / static_cast<std::int64_t>(geometry.size())),
-					static_cast<double>(sz / static_cast<std::int64_t>(geometry.size())));
-			if (lowest.contains({static_cast<int>(mx), static_cast<int>(mz)}))
-				drawing_suppression.emplace_back(
-						std::string(element.kind()), element.id());
+			if (!goes && stands_on_a_roof(element.tags())) {
+				const auto line = whole_line(element);
+				const int reach = element.tags().contains("barrier") ? 1 : 0;
+				std::size_t near_count = 0;
+				for (const auto &[x, z] : line) {
+					bool near = false;
+					for (int dx = -reach; dx <= reach && !near; ++dx)
+						for (int dz = -reach; dz <= reach && !near; ++dz)
+							near = on_building({x + dx, z + dz});
+					near_count += near;
+				}
+				goes = !line.empty() && 2 * near_count > line.size();
+			}
+			if (goes && !listed)
+				drawing_suppression.push_back(key);
+		}
+		for (const auto &element : drawing_elements) {
+			if (!entry_element_modelled(element))
+				continue;
+			const auto qid = trim(tag(element, "wikidata"));
+			const auto anchor = model_element_anchor(element);
+			const bool same_building =
+					qid == drawing.id || (anchor && on_building(*anchor));
+			const Key key{std::string(element.kind()), element.id()};
+			if (same_building && !contains(drawing_suppression, key))
+				drawing_suppression.push_back(key);
 		}
 		if (decides_entry && !settle_entry_decision(decision_id, true, "placed",
 									 drawing_base, decision_dir))
@@ -2461,6 +5893,20 @@ void add_entry_drawings(PrescanResult &plan,
 		dynamic->owned_qid = std::make_shared<const std::string>("entry/" + drawing.id);
 		dynamic->owned_schematic_path =
 				std::make_shared<const std::string>(file->string());
+		if (turn_frame.claimed_cells && prepared_schematic) {
+			auto owned = std::make_shared<structures::PalettizedSchematic>(
+					*prepared_schematic);
+			std::vector<structures::ColumnVoxel> first_owned;
+			first_owned.reserve(owned->voxels.size());
+			for (const auto &voxel : owned->voxels) {
+				if (turn_frame.claimed_cells->claim(int(voxel.x) - drawing_origin_x,
+							int(voxel.y) - drawing.origin[1],
+							int(voxel.z) - drawing_origin_z))
+					first_owned.push_back(voxel);
+			}
+			owned->voxels = std::move(first_owned);
+			prepared_schematic = std::move(owned);
+		}
 		dynamic->prepared_schematic = std::move(prepared_schematic);
 		dynamic->name = dynamic->owned_name->c_str();
 		dynamic->qid = dynamic->owned_qid->c_str();
@@ -2468,17 +5914,18 @@ void add_entry_drawings(PrescanResult &plan,
 		dynamic->osm_ids = std::move(replacements);
 		dynamic->latitude = drawing.lat;
 		dynamic->longitude = drawing.lon;
-		dynamic->anchor_x = drawing.origin[0];
-		dynamic->anchor_z = drawing.origin[2];
+		dynamic->anchor_x = drawing_origin_x;
+		dynamic->anchor_z = drawing_origin_z;
 		dynamic->ground_y = drawing.origin[1];
 		dynamic->fixed_base_y =
 				read_entry_base(decision_id, decision_dir).value_or(drawing_base);
-		dynamic->suppress_half_x = drawing.size[0] / 2.0;
-		dynamic->suppress_half_z = drawing.size[2] / 2.0;
-		dynamic->reach_m = std::max(drawing.size[0], drawing.size[2]);
+		dynamic->suppress_half_x = dynamic->prepared_schematic->width / 2.0;
+		dynamic->suppress_half_z = dynamic->prepared_schematic->length / 2.0;
+		dynamic->reach_m = std::max(
+				dynamic->prepared_schematic->width, dynamic->prepared_schematic->length);
 		dynamic->height = drawing.size[1] - drawing.origin[1];
 		dynamic->turn = args.rotation;
-		dynamic->drawing_rotation = quarters * 90.0;
+		dynamic->drawing_rotation = drawing_rotation;
 		Placement placement;
 		placement.landmark = dynamic.get();
 		placement.world_x = anchor_x;
@@ -2772,7 +6219,7 @@ void add_entry_relief_assets(PrescanResult &plan,
 }
 
 bool place(WorldEditor &editor, const Placement &placement, double scale,
-		double rotation_degrees)
+		double rotation_degrees, const std::vector<std::pair<int, int>> *neighbours_kept)
 {
 	if (!placement.landmark || scale <= 0.0 || !std::isfinite(scale) ||
 			!std::isfinite(rotation_degrees) ||
@@ -3029,12 +6476,36 @@ bool place(WorldEditor &editor, const Placement &placement, double scale,
 			const int own_clear_top = shared_column && shared_count
 											  ? std::min(column_clear_top, column_top)
 											  : column_clear_top;
-			if (column && count)
+			const bool beside =
+					neighbours_kept && std::binary_search(neighbours_kept->begin(),
+											   neighbours_kept->end(), std::pair{wx, wz});
+			auto own_draws_y = [&](int y) {
+				for (std::size_t i = 0; column && i < count; ++i) {
+					const auto &voxel = model.schematic->voxels[column[i]];
+					const int y0 =
+							column_base +
+							static_cast<int>(std::lround(
+									(voxel.y - placement.landmark->ground_y) * scale));
+					const int y1 = std::max(y0 + 1,
+							column_base +
+									static_cast<int>(std::lround(
+											(voxel.y + 1 - placement.landmark->ground_y) *
+											scale)));
+					if (y >= y0 && y < y1)
+						return true;
+				}
+				return false;
+			};
+			if (column && count) {
 				for (int y = std::max(clear_from, world_floor);
-						y < own_clear_top && y <= world_ceiling; ++y)
+						y < own_clear_top && y <= world_ceiling; ++y) {
+					if (beside && y > terrain && !own_draws_y(y))
+						continue;
 					if (editor.get_block_absolute(wx, y, wz))
 						editor.set_block_absolute(
 								AIR, wx, y, wz, std::nullopt, empty_replacements);
+				}
+			}
 
 			if (column && count && column_low <= placement.landmark->ground_y + 2) {
 				const int foundation_floor =
@@ -3091,11 +6562,15 @@ bool place(WorldEditor &editor, const Placement &placement, double scale,
 }
 
 std::size_t place_all(WorldEditor &editor, const PrescanResult &prescan, double scale,
-		double rotation_degrees)
+		double rotation_degrees, const NeighbourColumns *neighbours)
 {
 	std::size_t placed = 0;
-	for (const auto &placement : prescan.placements)
-		placed += place(editor, placement, scale, rotation_degrees) ? 1 : 0;
+	for (std::size_t i = 0; i < prescan.placements.size(); ++i) {
+		const auto *kept =
+				neighbours && i < neighbours->size() ? &(*neighbours)[i] : nullptr;
+		placed += place(editor, prescan.placements[i], scale, rotation_degrees, kept) ? 1
+																					  : 0;
+	}
 	return placed;
 }
 } // namespace arnis::landmarks

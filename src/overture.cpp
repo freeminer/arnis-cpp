@@ -4,6 +4,7 @@
 #include "overture/mvt.h"
 #include "overture/cache.h"
 #include "overture/pmtiles.h"
+#include "fm_tile_mirror.h"
 #include "overture/fm_range_fetch.h"
 #include "retrieve_data.h"
 #include "element_processing/buildings.h"
@@ -14,7 +15,6 @@
 #include "mapillary/geometry.h"
 #include "net.h"
 #include "strict_parse.h"
-#include "../../http.h"
 
 #if defined(USE_ARROW) && USE_ARROW
 #include <arrow/api.h>
@@ -1289,6 +1289,80 @@ BuildingSource pmtiles_building_source(pmtiles::Header header,
 	};
 }
 
+struct LimitedRangeBody
+{
+	std::string bytes;
+	std::size_t limit = 0;
+	bool too_large = false;
+};
+
+std::size_t limited_range_write(
+		void *data, std::size_t size, std::size_t count, void *opaque)
+{
+	auto *body = static_cast<LimitedRangeBody *>(opaque);
+	if (size != 0 && count > std::numeric_limits<std::size_t>::max() / size)
+		return 0;
+	const auto length = size * count;
+	if (length > body->limit - std::min(body->limit, body->bytes.size())) {
+		body->too_large = true;
+		return 0;
+	}
+	body->bytes.append(static_cast<const char *>(data), length);
+	return length;
+}
+
+std::optional<std::vector<std::uint8_t>> fetch_remote_range(const std::string &url,
+		std::uint64_t start, std::uint64_t length, unsigned attempts)
+{
+	if (length == 0 || length > std::numeric_limits<std::size_t>::max() ||
+			start > std::numeric_limits<std::uint64_t>::max() - (length - 1))
+		return std::nullopt;
+	for (unsigned attempt = 0; attempt < attempts; ++attempt) {
+		if (attempt)
+			std::this_thread::sleep_for(std::chrono::milliseconds(500U << (attempt - 1)));
+		CURL *curl = curl_easy_init();
+		if (!curl)
+			continue;
+		LimitedRangeBody body;
+		body.limit = static_cast<std::size_t>(length);
+		const auto range =
+				std::to_string(start) + "-" + std::to_string(start + length - 1);
+		const auto target = tile_mirror::route(url);
+		curl_easy_setopt(curl, CURLOPT_URL, target.c_str());
+		curl_easy_setopt(curl, CURLOPT_RANGE, range.c_str());
+		curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, limited_range_write);
+		curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
+		const auto user_agent = retrieve_data::osm_user_agent();
+		curl_easy_setopt(curl, CURLOPT_USERAGENT, user_agent.c_str());
+		curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+		curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 20L);
+		curl_easy_setopt(curl, CURLOPT_TIMEOUT, 90L);
+		long status = 0;
+		[[maybe_unused]] auto permit = net::request_permit("Arnis HTTP range");
+		const auto result = curl_easy_perform(curl);
+		curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+		curl_easy_cleanup(curl);
+		if (result == CURLE_OK && status == 206 && body.bytes.size() == length)
+			return std::vector<std::uint8_t>(body.bytes.begin(), body.bytes.end());
+		// A CDN can ignore Range while filling its cache. Drop its whole-file response
+		// and retry without treating the reachable host as a mirror failure.
+		if (status == 200)
+			continue;
+		if (result != CURLE_OK && !body.too_large) {
+			const auto why = net::failure_kind(result, 0);
+			tile_mirror::failed(target, std::nullopt, why);
+			continue;
+		}
+		if (status != 206) {
+			const bool other_address =
+					tile_mirror::failed(target, status, "HTTP " + std::to_string(status));
+			const bool worth_retrying = other_address || status >= 500 || status == 429;
+			if (!worth_retrying)
+				break;
+		}
+	}
+	return std::nullopt;
+}
 static BuildingTransportSource http_pmtiles_building_transport_source_impl(
 		std::string archive_url, std::uint8_t zoom, std::filesystem::path cache_directory,
 		bool debug, bool include_osm_sourced, std::size_t footprint_budget,
@@ -1330,21 +1404,11 @@ static BuildingTransportSource http_pmtiles_building_transport_source_impl(
 									cached && cached->size() == length)
 								return cached;
 						}
-						std::string bytes;
-						for (unsigned attempt = 0; attempt < 3; ++attempt) {
-							if (attempt > 0)
-								std::this_thread::sleep_for(
-										std::chrono::milliseconds(500U << (attempt - 1)));
-							// http_get_range owns the shared network permit.
-							bytes = http_get_range(url, offset, length);
-							if (bytes.size() == length)
-								break;
-						}
-						if (bytes.size() != length)
+						const auto data = fetch_remote_range(url, offset, length, 3);
+						if (!data || data->size() != length)
 							return std::nullopt;
-						auto data = std::vector<std::uint8_t>(bytes.begin(), bytes.end());
 						if (!cache_file.empty())
-							cache::write_atomic(cache_file, data);
+							cache::write_atomic(cache_file, *data);
 						return data;
 					});
 		};
@@ -1471,38 +1535,9 @@ std::optional<std::vector<std::uint8_t>> fetch_parquet_range(const std::string &
 			cache_dir / (std::to_string(start) + "_" + std::to_string(length) + ".bin");
 	if (const auto bytes = cache::read(cache_file); bytes && bytes->size() == length)
 		return bytes;
-	std::string body;
-	for (unsigned attempt = 0; attempt < attempts; ++attempt) {
-		if (attempt)
-			std::this_thread::sleep_for(std::chrono::milliseconds(500U << (attempt - 1)));
-		CURL *curl = curl_easy_init();
-		if (!curl)
-			continue;
-		body.clear();
-		const auto range =
-				std::to_string(start) + "-" + std::to_string(start + length - 1);
-		curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-		curl_easy_setopt(curl, CURLOPT_RANGE, range.c_str());
-		curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, binary_write);
-		curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
-		const auto user_agent = retrieve_data::osm_user_agent();
-		curl_easy_setopt(curl, CURLOPT_USERAGENT, user_agent.c_str());
-		curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-		curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 20L);
-		curl_easy_setopt(curl, CURLOPT_TIMEOUT, 90L);
-		long status = 0;
-		[[maybe_unused]] auto permit = net::request_permit("Overture parquet range");
-		const auto result = curl_easy_perform(curl);
-		curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-		curl_easy_cleanup(curl);
-		if (result == CURLE_OK && status == 206 && body.size() == length)
-			break;
-		body.clear();
-	}
-	if (body.size() != length)
-		return std::nullopt;
-	std::vector<std::uint8_t> bytes(body.begin(), body.end());
-	cache::write_atomic(cache_file, bytes);
+	const auto bytes = fetch_remote_range(url, start, length, attempts);
+	if (bytes)
+		cache::write_atomic(cache_file, *bytes);
 	return bytes;
 }
 
@@ -2424,6 +2459,16 @@ std::optional<ProcessedWay> overture_building_to_way(const OvertureBuilding &bui
 			((useful_floors && *building.height > 28.) ||
 					(!useful_floors && *building.height >= 10.)))
 		way.tags["height"] = format_one_decimal(*building.height);
+	if (!way.tags.contains("height") && !useful_floors) {
+		const auto low =
+				building.height && *building.height > 0. && *building.height < 10.
+						? building.height
+						: (building.num_floors && *building.num_floors == 1
+										  ? std::optional<double>(4.0)
+										  : std::nullopt);
+		if (low)
+			way.tags["arnis:measured_low"] = format_one_decimal(*low);
+	}
 	if (building.min_height && *building.min_height > 0. && *building.min_height < 1000.)
 		way.tags["min_height"] = format_one_decimal(*building.min_height);
 	if (building.num_floors && *building.num_floors >= 2 && *building.num_floors < 200)

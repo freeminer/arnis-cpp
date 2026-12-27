@@ -20,7 +20,8 @@ constexpr uint32_t STRATA_WARP = 0x5157A7A1, LEDGE = 0x1ED6E5A1, SCREE = 0x5C4EE
 				   SNOW_LINE = 0x5A0E11A4, SNOW_DRIFT = 0xD41F7B05,
 				   SNOW_FIELD = 0xF1E1D5A0, STRATA_WAVE = 0x5157A7A2,
 				   BED_EDGE = 0x5157A7A4, BED_LENS = 0x5157A7A5,
-				   SCREE_EDGE_SALT = 0x5C4EED6E, STREAK = 0x57EAC0DE,
+				   SCREE_EDGE_SALT = 0x5C4EED6E, PEAT = 0x9EA7B061,
+				   BLUE_ICE_SALT = 0xB1CE1CE5, STREAK = 0x57EAC0DE,
 				   STREAK_RUN = 0x57EA0F11, SHADE_X = 0x05ADE0A1, SHADE_Z = 0x05ADE0B2;
 constexpr int BED_FLOOR = -2200, BED_CEIL = 4200;
 constexpr std::array<int, 10> BED_THICKNESS{2, 3, 3, 4, 4, 5, 5, 6, 7, 9};
@@ -327,8 +328,8 @@ std::pair<Block, Block> bare_rock_palette(int x, int z, Rock rock)
 	const Block surface = n < .15 ? GRAVEL : n < .35 ? ANDESITE : STONE;
 	return {climate::speckle(surface, x, z), STONE};
 }
-std::pair<Block, Block> steep_palette(
-		int x, int z, int ground_y, int slope, uint8_t cover, Rock rock)
+std::pair<Block, Block> steep_palette(int x, int z, int ground_y, int slope,
+		uint8_t cover, Rock rock, const std::function<double()> &convexity)
 {
 	if (slope > 6)
 		return slope <= 8 && noise(x, z, 10, LEDGE) < .1
@@ -347,12 +348,43 @@ std::pair<Block, Block> steep_palette(
 								 rock_base(rock)};
 	const double outcrop =
 			.7 * noise(x, z, 14, SCREE) + .3 * noise(x, z, 5, SCREE_EDGE_SALT);
-	if (vegetated(cover) && outcrop < .53)
+	const double shape = hollow_shape(convexity());
+	if (vegetated(cover) && outcrop < .53 + .15 * shape)
 		return noise(x, z, 6, WORN) < .08 ? std::pair{COARSE_DIRT, DIRT}
 										  : std::pair{GRASS_BLOCK, DIRT};
-	if (!vegetated(cover) && outcrop < .33)
+	if (!vegetated(cover) && outcrop < .33 + .3 * shape)
 		return rock_loose(rock);
 	return bare_rock_palette(x, z, rock);
+}
+
+double hollow_shape(double convexity)
+{
+	return std::clamp(convexity / 2.0, -1.0, 1.0);
+}
+
+bool is_peat_climate(biome::Climate climate, double abs_latitude)
+{
+	return climate == biome::Climate::Boreal || climate == biome::Climate::Tundra ||
+		   climate == biome::Climate::IceCap ||
+		   (climate == biome::Climate::Temperate && abs_latitude >= 55.0);
+}
+
+std::pair<Block, Block> peat_bog(int x, int z)
+{
+	const double n = noise(x, z, 5, PEAT);
+	const Block surface = n < .18	? MUD
+						  : n < .38 ? PODZOL
+						  : n < .48 ? GRASS_BLOCK
+									: MOSS_BLOCK;
+	return {surface, DIRT};
+}
+
+std::pair<Block, Block> glacier_ice(
+		int x, int z, int slope, const std::function<double()> &convexity)
+{
+	const double n = noise(x, z, 6, BLUE_ICE_SALT);
+	const bool blue = slope >= 3 ? n < .4 : n < .25 && hollow_shape(convexity()) < -.4;
+	return blue ? std::pair{BLUE_ICE, PACKED_ICE} : std::pair{PACKED_ICE, PACKED_ICE};
 }
 SnowLine::SnowLine(int threshold, double bpm, double latitude, double rotation) :
 		threshold_y(threshold), band_blocks(std::fmax(200.0 * bpm, 4.0))

@@ -7,6 +7,7 @@
 #include "element_processing/subprocessor/interior/uses.h"
 #include "survey/roofs.h"
 #include "cache_root.h"
+#include "fm_tile_mirror.h"
 #include "net.h"
 #include "coordinate_system/geographic/llbbox.h"
 #include "models_3d/catalogue/index.h"
@@ -1353,24 +1354,37 @@ std::filesystem::path entries_list_path(const std::filesystem::path &seed_path,
 								continue;
 							if (std::chrono::steady_clock::now() >= *refresh_deadline)
 								continue;
-							CURL *curl = curl_easy_init();
-							if (curl) {
+							struct SquareResponse
+							{
+								CURLcode code = CURLE_FAILED_INIT;
+								long status = 0;
+								bool same = false;
 								HttpBody body;
+								std::string etag;
+							};
+							auto request_square = [&](const std::string &target) {
+								SquareResponse response;
+								response.body.cap = MAX_ENTRY_SQUARE_BYTES;
+								response.body.rate_grace = std::chrono::seconds(10);
+								response.body.minimum_bytes_per_second = 512.0 * 1024.0;
 								HttpHeaders headers;
-								headers.body = &body;
+								headers.body = &response.body;
 								curl_slist *request_headers = nullptr;
 								if (!old_etag.empty() && have_square) {
 									const auto conditional = "If-None-Match: " + old_etag;
 									request_headers = curl_slist_append(
 											request_headers, conditional.c_str());
+								}
+								CURL *curl = curl_easy_init();
+								if (!curl) {
+									curl_slist_free_all(request_headers);
+									return response;
+								}
+								curl_easy_setopt(curl, CURLOPT_URL, target.c_str());
+								curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
+								if (request_headers)
 									curl_easy_setopt(
 											curl, CURLOPT_HTTPHEADER, request_headers);
-								}
-								body.cap = MAX_ENTRY_SQUARE_BYTES;
-								body.rate_grace = std::chrono::seconds(10);
-								body.minimum_bytes_per_second = 512.0 * 1024.0;
-								curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-								curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
 								curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT,
 										ENTRY_SQUARE_REQUEST_TIMEOUT.count());
 								curl_easy_setopt(curl, CURLOPT_TIMEOUT,
@@ -1383,70 +1397,93 @@ std::filesystem::path entries_list_path(const std::filesystem::path &seed_path,
 										curl, CURLOPT_ACCEPT_ENCODING, "identity");
 								curl_easy_setopt(
 										curl, CURLOPT_WRITEFUNCTION, append_http_body);
-								curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
+								curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response.body);
 								curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION,
 										capture_http_headers);
 								curl_easy_setopt(curl, CURLOPT_HEADERDATA, &headers);
-								const auto request = curl_easy_perform(curl);
-								long status = 0;
+								response.code = curl_easy_perform(curl);
 								char *effective = nullptr;
-								curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+								curl_easy_getinfo(
+										curl, CURLINFO_RESPONSE_CODE, &response.status);
 								curl_easy_getinfo(
 										curl, CURLINFO_EFFECTIVE_URL, &effective);
-								const bool same = effective && url == effective;
-								host_failure = request != CURLE_OK
-													   ? !body.too_large || body.too_slow
-													   : !same || (status != 200 &&
-																		  status != 304 &&
-																		  status != 404);
+								response.same = effective && target == effective;
+								response.etag = std::move(headers.etag);
 								curl_easy_cleanup(curl);
 								curl_slist_free_all(request_headers);
-								if (request == CURLE_OK && status == 304 && same &&
-										have_square) {
-									request_ok = true;
-								} else if (request == CURLE_OK && status == 404 && same) {
-									std::error_code remove_error;
-									std::filesystem::remove(square, remove_error);
-									raw.clear();
-									have_square = false;
-									request_ok = true;
-									note_doc["none"] = true;
-									note_doc["etag"] = "";
-									note_doc["refused"] = "";
-								} else if (request == CURLE_OK && !body.too_large &&
-										   status == 200 && same &&
-										   valid_entries_list(body.bytes) &&
-										   timely_entry_square(body.bytes)) {
-									const auto as_of = [](const std::vector<char>
-																	   &bytes) {
-										const auto document = Json::parse(bytes.begin(),
-												bytes.end(), nullptr, false);
-										if (!document.is_object() ||
-												!document.contains("as_of") ||
-												!document["as_of"].is_string())
-											return std::optional<std::uint64_t>{};
-										return entry_square_timestamp(
-												document["as_of"].get<std::string>());
-									};
-									const auto incoming_time = as_of(body.bytes);
-									const auto cached_time = as_of(raw);
-									const bool older = have_square && incoming_time &&
-													   cached_time &&
-													   *incoming_time < *cached_time;
-									if (older) {
-										note_doc["refused"] = headers.etag;
-									} else if (write_entries_cache(square, body.bytes)) {
-										raw = std::move(body.bytes);
-										have_square = true;
-										request_ok = true;
-										note_doc["none"] = false;
-										note_doc["etag"] = headers.etag;
-										note_doc["refused"] = "";
-									}
+								return response;
+							};
+							std::string target = tile_mirror::route(url);
+							auto response = request_square(target);
+							if (response.code != CURLE_OK || response.status < 200 ||
+									response.status >= 300) {
+								const auto why = net::failure_kind(response.code,
+										response.code == CURLE_OK ? response.status : 0);
+								const std::optional<long> status =
+										response.code == CURLE_OK
+												? std::optional<long>(response.status)
+												: std::nullopt;
+								if (tile_mirror::failed(target, status, why)) {
+									target = tile_mirror::route(url);
+									response = request_square(target);
 								}
-								if (request_ok && status == 304 && !headers.etag.empty())
-									note_doc["etag"] = headers.etag;
 							}
+							const auto request = response.code;
+							const auto status = response.status;
+							auto &body = response.body;
+							const bool same = response.same;
+							HttpHeaders headers;
+							headers.body = &body;
+							host_failure =
+									request != CURLE_OK
+											? !body.too_large || body.too_slow
+											: !same || (status != 200 && status != 304 &&
+															   status != 404);
+							headers.etag = std::move(response.etag);
+							if (request == CURLE_OK && status == 304 && same &&
+									have_square) {
+								request_ok = true;
+							} else if (request == CURLE_OK && status == 404 && same) {
+								std::error_code remove_error;
+								std::filesystem::remove(square, remove_error);
+								raw.clear();
+								have_square = false;
+								request_ok = true;
+								note_doc["none"] = true;
+								note_doc["etag"] = "";
+								note_doc["refused"] = "";
+							} else if (request == CURLE_OK && !body.too_large &&
+									   status == 200 && same &&
+									   valid_entries_list(body.bytes) &&
+									   timely_entry_square(body.bytes)) {
+								const auto as_of = [](const std::vector<char> &bytes) {
+									const auto document = Json::parse(
+											bytes.begin(), bytes.end(), nullptr, false);
+									if (!document.is_object() ||
+											!document.contains("as_of") ||
+											!document["as_of"].is_string())
+										return std::optional<std::uint64_t>{};
+									return entry_square_timestamp(
+											document["as_of"].get<std::string>());
+								};
+								const auto incoming_time = as_of(body.bytes);
+								const auto cached_time = as_of(raw);
+								const bool older = have_square && incoming_time &&
+												   cached_time &&
+												   *incoming_time < *cached_time;
+								if (older) {
+									note_doc["refused"] = headers.etag;
+								} else if (write_entries_cache(square, body.bytes)) {
+									raw = std::move(body.bytes);
+									have_square = true;
+									request_ok = true;
+									note_doc["none"] = false;
+									note_doc["etag"] = headers.etag;
+									note_doc["refused"] = "";
+								}
+							}
+							if (request_ok && status == 304 && !headers.etag.empty())
+								note_doc["etag"] = headers.etag;
 						} catch (const std::exception &) {
 							// Use a valid cached square if the network is unavailable.
 						}
@@ -2356,7 +2393,8 @@ std::vector<EntryDrawing> entry_drawings_in(const osm_parser::RawOsmDocument &da
 		const double turn = drawing["turn"].get<double>();
 		if (!std::isfinite(turn) || std::abs(turn) > 360.0)
 			continue;
-		if (rotation) {
+		const bool turns_freely = drawing.value("turns", std::string{}) == "any";
+		if (rotation && !turns_freely) {
 			const double quarters = std::round((*rotation - turn) / 90.0);
 			if (std::abs(*rotation - turn - quarters * 90.0) > turn_tolerance)
 				continue;
@@ -2396,6 +2434,7 @@ std::vector<EntryDrawing> entry_drawings_in(const osm_parser::RawOsmDocument &da
 		model.lat = lat;
 		model.lon = lon;
 		model.turn = turn;
+		model.turns_freely = turns_freely;
 		model.levelled = drawing.contains("levelled") &&
 						 drawing["levelled"].is_boolean() &&
 						 drawing["levelled"].get<bool>();
@@ -3698,7 +3737,8 @@ std::optional<std::filesystem::path> fetch_entry_drawing(
 		return fail("could not create the entry drawing request");
 	HttpBody body;
 	body.cap = static_cast<std::size_t>(drawing.bytes);
-	curl_easy_setopt(curl, CURLOPT_URL, drawing.url.c_str());
+	const auto target = tile_mirror::route(drawing.url);
+	curl_easy_setopt(curl, CURLOPT_URL, target.c_str());
 	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
 	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
 	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
@@ -3713,7 +3753,7 @@ std::optional<std::filesystem::path> fetch_entry_drawing(
 	char *effective_url = nullptr;
 	curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
 	curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &effective_url);
-	const bool same_url = effective_url && drawing.url == effective_url;
+	const bool same_url = effective_url && target == effective_url;
 	curl_easy_cleanup(curl);
 	if (request != CURLE_OK || body.too_large || status < 200 || status >= 300 ||
 			!same_url)
@@ -3776,7 +3816,8 @@ std::optional<std::filesystem::path> fetch_entry_relief(
 		return fail("could not create the entry relief request");
 	HttpBody body;
 	body.cap = static_cast<std::size_t>(variant.bytes);
-	curl_easy_setopt(curl, CURLOPT_URL, variant.url.c_str());
+	const auto target = tile_mirror::route(variant.url);
+	curl_easy_setopt(curl, CURLOPT_URL, target.c_str());
 	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
 	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
 	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
@@ -3791,7 +3832,7 @@ std::optional<std::filesystem::path> fetch_entry_relief(
 	char *effective_url = nullptr;
 	curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
 	curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &effective_url);
-	const bool same_url = effective_url && variant.url == effective_url;
+	const bool same_url = effective_url && target == effective_url;
 	curl_easy_cleanup(curl);
 	if (request != CURLE_OK || body.too_large || status < 200 || status >= 300 ||
 			!same_url || !matches(body.bytes))

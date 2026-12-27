@@ -63,8 +63,13 @@ const std::vector<Block> &talus_buries();
 bool takes_talus(std::uint8_t cover);
 std::optional<std::pair<Block, Block>> talus_palette(
 		int x, int z, double nearr, std::uint8_t cover, Rock rock = Rock::Grey);
-std::pair<Block, Block> steep_palette(
-		int x, int z, int ground_y, int slope, uint8_t cover, Rock rock = Rock::Grey);
+std::pair<Block, Block> steep_palette(int x, int z, int ground_y, int slope,
+		uint8_t cover, Rock rock, const std::function<double()> &convexity);
+double hollow_shape(double convexity);
+bool is_peat_climate(biome::Climate climate, double abs_latitude);
+std::pair<Block, Block> peat_bog(int x, int z);
+std::pair<Block, Block> glacier_ice(
+		int x, int z, int slope, const std::function<double()> &convexity);
 std::pair<Block, Block> bare_rock_palette(int x, int z, Rock rock = Rock::Grey);
 
 struct Snow

@@ -276,6 +276,13 @@ const std::optional<std::vector<Block>> &mapped_sands()
 	return blocks;
 }
 
+const std::optional<std::vector<Block>> &mapped_scree_blocks()
+{
+	static const std::optional<std::vector<Block>> blocks{
+			std::vector<Block>{GRAVEL, TUFF, RED_SAND, RED_SANDSTONE}};
+	return blocks;
+}
+
 const std::optional<std::vector<Block>> &stone_surface()
 {
 	static const std::optional<std::vector<Block>> blocks{std::vector<Block>{STONE}};
@@ -302,6 +309,13 @@ const std::optional<std::vector<Block>> &steep_replacements()
 			LIGHT_GRAY_CONCRETE, WHITE_CONCRETE, YELLOW_CONCRETE, DIRT_PATH,
 			POLISHED_ANDESITE, SMOOTH_STONE, STONE_BRICKS, BRICK, OAK_PLANKS,
 			BLACK_CONCRETE, swimming_pools::COPING, swimming_pools::LINING}};
+	return blocks;
+}
+
+const std::optional<std::vector<Block>> &rocky_paving_replacements()
+{
+	static const std::optional<std::vector<Block>> blocks{std::vector<Block>{COBBLESTONE,
+			COBBLED_DEEPSLATE, STONE_BRICKS, ANDESITE, LIGHT_GRAY_CONCRETE_POWDER}};
 	return blocks;
 }
 
@@ -504,10 +518,13 @@ bool street_side(const WorldEditor &editor, int x, int z)
 				   wall_reach);
 }
 
-bool is_road_top(Block block)
+bool is_road_top(const WorldEditor &editor, int x, int z, Block block)
 {
 	return block == GRAY_CONCRETE_POWDER || block == CYAN_TERRACOTTA ||
-		   block == WHITE_CONCRETE || block == YELLOW_CONCRETE;
+		   block == WHITE_CONCRETE || block == YELLOW_CONCRETE ||
+		   ((block == COBBLED_DEEPSLATE || block == STONE_BRICKS ||
+					block == COBBLESTONE) &&
+				   editor.on_sett_street(x, z));
 }
 
 bool is_street_surface(WorldEditor &editor, int x, int y, int z)
@@ -515,8 +532,7 @@ bool is_street_surface(WorldEditor &editor, int x, int y, int z)
 	if (editor.on_sunk_street(x, z) || editor.was_road_top(x, y, z))
 		return true;
 	if (const auto block = editor.get_block_absolute(x, y, z))
-		return *block == GRAY_CONCRETE_POWDER || *block == CYAN_TERRACOTTA ||
-			   *block == WHITE_CONCRETE || *block == YELLOW_CONCRETE;
+		return is_road_top(editor, x, z, *block);
 	return false;
 }
 
@@ -731,7 +747,8 @@ int street_step(
 		if (!road_y)
 			return std::nullopt;
 		const auto surface = editor.get_block_absolute(px, *road_y, pz);
-		return surface && (is_road_top(*surface) || editor.was_road_top(px, *road_y, pz))
+		return surface && (is_road_top(editor, px, pz, *surface) ||
+								  editor.was_road_top(px, *road_y, pz))
 					   ? road_y
 					   : std::nullopt;
 	};
@@ -964,12 +981,19 @@ int street_step(
 		}
 		const bool lanes = editor.on_carriageway(x, z);
 		const auto ramp = curb_ramp(*surface);
-		const auto driven = lanes ? std::optional<Block>(STONE_BLOCK_SLAB) : std::nullopt;
+		const bool road_top = is_road_top(editor, x, z, *surface);
+		const auto driven =
+				lanes || road_top
+						? std::optional<Block>(
+								  *surface == COBBLED_DEEPSLATE ? COBBLED_DEEPSLATE_SLAB
+								  : *surface == COBBLESTONE		? COBBLESTONE_SLAB
+																: STONE_BLOCK_SLAB)
+						: std::nullopt;
 		if (ramp || driven) {
 			const Block placed = (ramp && (walked_here || !lanes)) ? STONE_BLOCK_SLAB
 								 : ramp							   ? *ramp
 																   : *driven;
-			if (is_road_top(*surface))
+			if (road_top)
 				editor.mark_slabbed_road_top(x, y, z);
 			editor.set_block_absolute(
 					placed, x, top, z, std::nullopt, std::vector<Block>{});
@@ -983,16 +1007,26 @@ int street_step(
 
 std::pair<Block, Block> natural_surface_palette(WorldEditor &editor, int x, int z,
 		int ground_y, int slope, int slope_t27, std::uint8_t cover, bool has_cover,
-		terrain_surface::Rock rock, bool surface_patches)
+		terrain_surface::Rock rock, bool surface_patches, double center_latitude)
 {
 	if (slope > slope_t27)
-		return terrain_surface::steep_palette(x, z, ground_y, slope, cover, rock);
+		return terrain_surface::steep_palette(x, z, ground_y, slope, cover, rock, [&] {
+			return editor.ground ? editor.ground->convexity(editor.ground_point(x, z))
+								 : 0.0;
+		});
 	if (has_cover && editor.ground) {
-		const auto climate = editor.ground->climate_at(editor.ground_point(x, z));
+		const auto point = editor.ground_point(x, z);
+		const auto climate = editor.ground->climate_at(point);
 		auto climate_palette = climate::surface_palette(
 				climate, cover, x, z, rock == terrain_surface::Rock::Red);
 		if (climate_palette)
 			return *climate_palette;
+		const auto sea_max_y = editor.ground->sea_surface_max_y();
+		if (cover == land_cover::LC_WETLAND &&
+				terrain_surface::is_peat_climate(climate,
+						std::abs(editor.ground->latitude_at(point, center_latitude))) &&
+				(!sea_max_y || ground_y > *sea_max_y))
+			return terrain_surface::peat_bog(x, z);
 	}
 	if (cover == land_cover::LC_BEACH) {
 		const auto climate =
@@ -1641,8 +1675,13 @@ void generate_ground_region(WorldEditor &editor, const Args &args, const XZBBox 
 					// repose, but replace mapped surfaces on steeper faces.
 					const bool mapped_sand = editor.check_for_block_absolute(
 							x, ground_y, z, mapped_sands());
+					const bool mapped_scree =
+							editor.ground_mark(GroundMark::Scree, x, z) &&
+							editor.check_for_block_absolute(
+									x, ground_y, z, mapped_scree_blocks());
 					const bool steep_override =
-							terrain_enabled && slope > 4 && (slope > 6 || !mapped_sand);
+							terrain_enabled && slope > 4 &&
+							(slope > 6 || (!mapped_sand && !mapped_scree));
 					const auto relative = editor.ground_point(x, z);
 					const bool planetary = !is_earth(body);
 					const bool has_cover =
@@ -1813,12 +1852,26 @@ void generate_ground_region(WorldEditor &editor, const Args &args, const XZBBox 
 									: talus_block ? *talus_block
 									: slope > slope_t27
 											? terrain_surface::steep_palette(x, z,
-													  ground_y, slope, cover_here, rock)
-									: glacier ? std::pair{PACKED_ICE, PACKED_ICE}
-											  : natural_surface_palette(editor, x, z,
-														ground_y, slope, slope_t27,
-														cover_here, has_cover, rock,
-														args.surface_patches);
+													  ground_y, slope, cover_here, rock,
+													  [&] {
+														  return editor.ground
+																		 ? editor.ground->convexity(
+																				   relative)
+																		 : 0.0;
+													  })
+									: glacier
+											? terrain_surface::glacier_ice(x, z, slope,
+													  [&] {
+														  return editor.ground
+																		 ? editor.ground->convexity(
+																				   relative)
+																		 : 0.0;
+													  })
+											: natural_surface_palette(editor, x, z,
+													  ground_y, slope, slope_t27,
+													  cover_here, has_cover, rock,
+													  args.surface_patches,
+													  center_latitude);
 							if (floor_here && !planetary && !talus_block &&
 									slope <= slope_t27 && !glacier && !climate_palette) {
 								palette = forest_floor_surface(x, z, *floor_here);
@@ -1927,8 +1980,16 @@ void generate_ground_region(WorldEditor &editor, const Args &args, const XZBBox 
 							if (steep_override) {
 								// Match Rust's steep-face blacklist: roads, structures, bedrock,
 								// and water remain authored even when terrain rock is forced.
+								const bool preserve_rocky_paving =
+										(editor.surface_is_sealed(x, z) ||
+												editor.on_pedestrian_street(x, z)) &&
+										editor.check_for_block_absolute(x, ground_y, z,
+												rocky_paving_replacements());
 								editor.set_block_absolute(surface, x, ground_y, z,
-										std::nullopt, steep_replacements());
+										std::nullopt,
+										preserve_rocky_paving
+												? rocky_paving_replacements()
+												: steep_replacements());
 							} else if (talus_block && surface == talus_block->first) {
 								editor.set_block_absolute(surface, x, ground_y, z,
 										talus_bury_replacements(), std::nullopt);

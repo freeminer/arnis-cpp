@@ -84,6 +84,27 @@ struct NaturalCellSurface
 	Block surface;
 };
 
+Block scree_block(const WorldEditor &editor, terrain_surface::Rock rock, int x, int z)
+{
+	const auto gradient =
+			editor.ground
+					? editor.ground->slope_and_gradient(editor.ground_point(x, z)).second
+					: std::pair{0.0, 0.0};
+	const double length = std::hypot(gradient.first, gradient.second);
+	const double dx = length > .05 ? gradient.first / length : 0.0;
+	const double dz = length > .05 ? gradient.second / length : 0.0;
+	double sum = 0.0;
+	for (int k = -6; k <= 6; ++k) {
+		const double step = k * 1.5;
+		sum += ground_generation::value_noise_salted(
+				x + static_cast<int>(std::lround(dx * step)),
+				z + static_cast<int>(std::lround(dz * step)), 2, 0x5C4EE001u);
+	}
+	const bool streak = sum / 13.0 > .542;
+	return rock == terrain_surface::Rock::Red ? (streak ? RED_SANDSTONE : RED_SAND)
+											  : (streak ? TUFF : GRAVEL);
+}
+
 NaturalCellSurface natural_cell_surface(const WorldEditor &editor,
 		const std::string &natural_type, Block block_type, int x, int z,
 		bool rock_variation)
@@ -94,7 +115,8 @@ NaturalCellSurface natural_cell_surface(const WorldEditor &editor,
 							biome::climate_is_dry(climate_value);
 	const bool bare_rock = natural_type == "bare_rock" || natural_type == "rock" ||
 						   natural_type == "stone";
-	const bool needs_rock = dry_ground || bare_rock || block_type == SAND;
+	const bool scree = natural_type == "scree";
+	const bool needs_rock = dry_ground || bare_rock || scree || block_type == SAND;
 	const auto rock =
 			needs_rock ? terrain_surface::rock_at(climate_value, x, z,
 								 [&](int sx, int sz) { return editor.ecoregion(sx, sz); })
@@ -113,6 +135,8 @@ NaturalCellSurface natural_cell_surface(const WorldEditor &editor,
 			surface = palette->first;
 	} else if (bare_rock) {
 		surface = terrain_surface::bare_rock_palette(x, z, rock).first;
+	} else if (scree) {
+		surface = scree_block(editor, rock, x, z);
 	} else if (rock_variation) {
 		surface = vary_rock_block(mapped, x, z);
 	}
@@ -349,6 +373,8 @@ static void generate_natural_area(WorldEditor &editor, const ProcessedElement &e
 	} else if (natural_type == "bare_rock" || natural_type == "rock" ||
 			   natural_type == "stone") {
 		block_type = STONE;
+	} else if (natural_type == "scree") {
+		block_type = GRAVEL;
 	} else if (natural_type == "shingle") {
 		block_type = GRAVEL;
 	} else if (natural_type == "blockfield") {
@@ -411,9 +437,17 @@ static void generate_natural_area(WorldEditor &editor, const ProcessedElement &e
 					// Match Rust's outline pass: it paints the natural tag's base
 					// block (or its deterministic rock variation), not the climate-
 					// and land-cover-adjusted fill palette used for interior cells.
-					const Block edge_block = rock_variation
-													 ? vary_rock_block(block_type, bx, bz)
-													 : block_type;
+					Block edge_block = block_type;
+					if (natural_type == "scree") {
+						const auto climate =
+								editor.local_climate(bx, bz).value_or(editor.climate());
+						const auto rock = terrain_surface::rock_at(climate, bx, bz,
+								[&](int sx, int sz) { return editor.ecoregion(sx, sz); });
+						editor.mark_ground(GroundMark::Scree, bx, bz);
+						edge_block = scree_block(editor, rock, bx, bz);
+					} else if (rock_variation) {
+						edge_block = vary_rock_block(block_type, bx, bz);
+					}
 					editor.set_block(edge_block, bx, 0, bz, std::nullopt, std::nullopt);
 				}
 			}
@@ -508,6 +542,8 @@ static void generate_natural_area(WorldEditor &editor, const ProcessedElement &e
 							natural_type == "heath") &&
 					biome::climate_is_dry(climate);
 			const bool sealed = editor.surface_is_sealed(x, z);
+			if (natural_type == "scree" && !sealed)
+				editor.mark_ground(GroundMark::Scree, x, z);
 			const auto wood_floor =
 					natural_type == "wood" ? editor.forest_floor_at(x, z) : std::nullopt;
 			auto cell_surface = natural_cell_surface(

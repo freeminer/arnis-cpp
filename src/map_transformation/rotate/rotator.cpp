@@ -96,7 +96,7 @@ void rotate_node(ProcessedNode &node, double cx, double cz, double sin_r, double
 	node.z = rust_numeric::round_i32(rz);
 }
 
-std::optional<double> compass_bearing_degrees(std::string_view value)
+std::optional<double> parse_compass_bearing_degrees(std::string_view value)
 {
 	while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())))
 		value.remove_prefix(1);
@@ -170,6 +170,11 @@ void rotate_bearing_tags(tags_t &tags, double angle_degrees)
 	}
 }
 
+}
+
+std::optional<double> compass_bearing_degrees(std::string_view value)
+{
+	return parse_compass_bearing_degrees(value);
 }
 
 std::pair<int, int> rotate_xz_point(

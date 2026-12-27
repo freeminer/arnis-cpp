@@ -35,20 +35,6 @@ bool has(const std::vector<std::pair<std::string, std::uint64_t>> &v,
 {
 	return std::find(v.begin(), v.end(), k) != v.end();
 }
-std::vector<std::pair<int, int>> points(const ProcessedElement &e)
-{
-	std::vector<std::pair<int, int>> o;
-	if (e.is_node())
-		o.push_back({e.as_node().x, e.as_node().z});
-	else if (e.is_way())
-		for (auto &n : e.as_way().nodes)
-			o.push_back({n.x, n.z});
-	else
-		for (auto &m : e.as_relation().members)
-			for (auto &n : m.way->nodes)
-				o.push_back({n.x, n.z});
-	return o;
-}
 bool direction(const std::string &s, double &o)
 {
 	const auto value = trim(s);
@@ -208,7 +194,9 @@ PrescanResult prescan(const std::vector<ProcessedElement> &elements, double rota
 	struct FootprintOwner
 	{
 		Bounds bounds;
+		std::optional<model_footprint::Area> ground;
 		std::pair<std::string, std::uint64_t> key;
+		std::unordered_set<std::uint64_t> member_ways;
 	};
 	std::vector<FootprintOwner> footprints;
 	for (const auto &e : elements) {
@@ -221,22 +209,15 @@ PrescanResult prescan(const std::vector<ProcessedElement> &elements, double rota
 		auto *entry = lookup_wikidata(qid);
 		if (!entry)
 			continue;
-		auto p = points(e);
-		if (p.empty())
-			continue;
 		const auto anchor = model_element_anchor(e);
-		if (!anchor)
+		const auto raw_bounds = model_footprint::element_bounds(e);
+		if (!anchor || !raw_bounds)
 			continue;
-		int minx = p[0].first, maxx = minx, minz = p[0].second, maxz = minz;
-		for (auto [x, z] : p) {
-			minx = std::min(minx, x);
-			maxx = std::max(maxx, x);
-			minz = std::min(minz, z);
-			maxz = std::max(maxz, z);
-		}
 		const auto [ax, az] = *anchor;
-		bool raw = maxx > minx || maxz > minz;
-		Bounds fp = raw ? Bounds{minx, minz, maxx, maxz}
+		const bool raw = raw_bounds->max_x > raw_bounds->min_x ||
+						 raw_bounds->max_z > raw_bounds->min_z;
+		Bounds fp = raw ? Bounds{raw_bounds->min_x, raw_bounds->min_z, raw_bounds->max_x,
+								  raw_bounds->max_z}
 						: Bounds{ax - 8, az - 8, ax + 8, az + 8};
 		double yaw = 0;
 		direction(tag(e, "direction"), yaw);
@@ -254,27 +235,62 @@ PrescanResult prescan(const std::vector<ProcessedElement> &elements, double rota
 				resolve_palette_layers(entry->palette_layers)});
 		r.suppressed.push_back(key);
 		r.suppression_claims.push_back({key, key});
-		if (raw)
-			footprints.push_back({fp, key});
+		// Rust's raw Bbox exists for nodes too; keep their point-sized owner
+		// footprint separate from the synthetic extent used to size a model.
+		FootprintOwner owner{{raw_bounds->min_x, raw_bounds->min_z, raw_bounds->max_x,
+									 raw_bounds->max_z},
+				model_footprint::element_area(e), key, {}};
+		if (e.is_relation())
+			for (const auto &member : e.as_relation().members)
+				if (member.way)
+					owner.member_ways.insert(member.way->id);
+		footprints.push_back(std::move(owner));
 	}
 	for (const auto &e : elements) {
 		auto key = std::make_pair(std::string(e.kind()), e.id());
 		if (has(already, key) || has(r.suppressed, key) ||
-				(tag(e, "building").empty() && tag(e, "building:part").empty()))
-			continue;
-		auto p = points(e);
-		if (p.empty())
+				(!e.tags().contains("building") && !e.tags().contains("building:part")))
 			continue;
 		const auto anchor = model_element_anchor(e);
-		if (!anchor)
+		if (!anchor || !model_footprint::element_bounds(e))
 			continue;
 		const auto [x, z] = *anchor;
-		for (const auto &owner : footprints)
-			if (owner.bounds.contains(x, z)) {
+		const auto area = model_footprint::element_area(e);
+		for (const auto &owner : footprints) {
+			if (!owner.bounds.contains(x, z))
+				continue;
+			const bool owned_way =
+					e.is_way() && owner.member_ways.contains(e.as_way().id);
+			bool declared_part = false;
+			if (const auto part = e.tags().find("arnis:model_part_of");
+					part != e.tags().end()) {
+				const auto owner_key =
+						owner.key.first + "/" + std::to_string(owner.key.second);
+				std::string_view rest = part->second;
+				while (!rest.empty()) {
+					while (!rest.empty() && rest.front() == ' ')
+						rest.remove_prefix(1);
+					const auto end = rest.find(' ');
+					if (rest.substr(0, end) == owner_key) {
+						declared_part = true;
+						break;
+					}
+					if (end == std::string_view::npos)
+						break;
+					rest.remove_prefix(end + 1);
+				}
+			}
+			const bool hidden =
+					!owner.ground || owned_way || declared_part ||
+					(area && owner.ground->shared(*area) >=
+									 0.5 * std::min(area->size, owner.ground->size)) ||
+					(!area && owner.ground->holds(static_cast<double>(x) + 0.5, z));
+			if (hidden) {
 				r.suppressed.push_back(key);
 				r.suppression_claims.push_back({key, owner.key});
 				break;
 			}
+		}
 	}
 	return r;
 }

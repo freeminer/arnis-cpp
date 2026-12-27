@@ -87,6 +87,8 @@ struct Use
 std::optional<Use> use_from_tags(const tags_t &tags);
 std::optional<Use> use_from_building_type(
 		std::string_view building_type, const tags_t &tags);
+std::optional<bool> holds_flats(std::string_view building_type);
+bool single_house(std::string_view building_type);
 std::optional<Use> use_from_area(const tags_t &tags);
 bool area_use_fits(Use use, std::size_t footprint);
 std::optional<int> parse_level(std::string_view value);

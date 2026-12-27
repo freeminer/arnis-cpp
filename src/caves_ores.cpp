@@ -175,6 +175,10 @@ void place_blob(world_editor::WorldEditor &editor, int cx, int cy, int cz, const
 					if (ore.discard > 0.0 && exposed >= 1 &&
 							random.next_float() < ore.discard)
 						continue;
+					if ((editor.surface_is_sealed(bx, bz) ||
+								editor.on_pedestrian_street(bx, bz)) &&
+							by + 1 >= editor.get_ground_level(bx, bz))
+						continue;
 					const bool deep = editor.check_for_block_absolute(
 							bx, by, bz, deep_filter, std::nullopt);
 					const Block block = deep ? ore.deep : ore.stone;
@@ -224,9 +228,12 @@ void place_ores_region(world_editor::WorldEditor &editor, const CaveRect &region
 									: sample_y(ore.distribution, ore.y_min, ore.y_max,
 											  random) +
 											  shift;
+					std::optional<XoroRandom> blob_random;
+					if (cave_datum_pinned())
+						blob_random.emplace(XoroRandom::from_seed(random.next_long()));
 					if (y > ground_y - 2 || !editor.block_exists_absolute(x, y, z))
 						continue;
-					place_blob(editor, x, y, z, ore, random);
+					place_blob(editor, x, y, z, ore, blob_random ? *blob_random : random);
 				}
 			}
 		}

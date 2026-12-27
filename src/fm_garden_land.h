@@ -40,6 +40,7 @@ enum class GroundMark : std::uint8_t
 	Dwelling,
 	Tall,
 	House,
+	Scree,
 	Count
 };
 

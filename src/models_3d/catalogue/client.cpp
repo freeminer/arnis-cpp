@@ -2,6 +2,7 @@
 
 #include "../../assets_root.h"
 #include "../../cache_root.h"
+#include "../../fm_tile_mirror.h"
 #include "../../net.h"
 #include "../../../../../../util/hashing.h"
 
@@ -357,8 +358,9 @@ FetchResult Client::fetch(const Entry &entry) const
 	std::optional<std::vector<std::uint8_t>> bytes;
 	try {
 		auto permit = arnis::net::request_permit("3D models (ImmersiveMap)");
-		bytes = fetch_ ? fetch_(entry.url, MAX_BYTES)
-					   : request(entry.url, MAX_BYTES, entry.bytes);
+		const auto target = tile_mirror::route(entry.url);
+		bytes = fetch_ ? fetch_(target, MAX_BYTES)
+					   : request(target, MAX_BYTES, entry.bytes);
 	} catch (const std::exception &e) {
 		next_host_turn = std::chrono::steady_clock::now() + REQUEST_GAP;
 		const std::string message = e.what();

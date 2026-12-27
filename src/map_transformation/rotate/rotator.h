@@ -4,6 +4,7 @@
 #include <vector>
 #include <string>
 #include <optional>
+#include <string_view>
 
 #include "../../floodfill_cache.h"
 #include "../operator.h"
@@ -32,6 +33,7 @@ struct Rotator : map_transformation::Operator
 
 std::pair<int, int> rotate_xz_point(
 		int x, int z, double angle_degrees, const cartesian::XZBBox &xzbbox);
+std::optional<double> compass_bearing_degrees(std::string_view value);
 
 // Compatibility name retained for existing C++ callers; Rust's API names this
 // overload rotate_world(..., ground).

@@ -1,6 +1,7 @@
 #include "guide.h"
 
 #include "font.h"
+#include "../map_item_palette.h"
 
 #include <algorithm>
 #include <array>
@@ -328,17 +329,17 @@ std::uint8_t guide_color(GuideTint tint)
 	case GuideTint::Black:
 		return colors::BLACK;
 	case GuideTint::Blue:
-		return colors::BLUE;
+		return map_palette::map_color_id(25, 1);
 	case GuideTint::Green:
-		return colors::SIGN_GREEN;
+		return map_palette::map_color_id(58, 0);
 	case GuideTint::Yellow:
-		return colors::YELLOW;
+		return map_palette::map_color_id(30, 2);
 	case GuideTint::Orange:
 		return colors::ORANGE;
 	case GuideTint::Red:
-		return colors::BRIGHT_RED;
+		return map_palette::map_color_id(52, 2);
 	case GuideTint::Brown:
-		return colors::BROWN;
+		return map_palette::map_color_id(37, 0);
 	}
 	return colors::WHITE;
 }
@@ -373,9 +374,27 @@ std::optional<GuidePanel> GuidePanel::make(GuideLayout layout, GuideTint tint,
 	return panel;
 }
 
-Canvas render_guide_panel(const GuidePanel &panel)
+GuidePanel GuidePanel::folded_panel() const
 {
-	Canvas canvas(panel.cols, panel.rows);
+	if (folded)
+		return *this;
+	GuidePanel result = *this;
+	const int pad =
+			kind.type == GuideKind::Type::Tab	  ? BORDER_INSET + BORDER + 22
+			: kind.type == GuideKind::Type::Gore  ? BORDER_INSET + BORDER + GORE_MARGIN
+			: kind.type == GuideKind::Type::Place ? BORDER_INSET + BORDER + PLACE_MARGIN
+												  : BORDER_INSET + BORDER + MARGIN;
+	const double width = minimum_width(*this) + 2.0 * pad;
+	const auto blocks = std::ceil(width / (double(TILE) * std::sqrt(2.0)));
+	result.cols = static_cast<std::uint8_t>(2 * std::max(1.0, blocks));
+	result.folded = true;
+	return result;
+}
+
+namespace
+{
+Canvas render_flat_guide_panel(const GuidePanel &panel, Canvas canvas)
+{
 	const int width = static_cast<int>(canvas.width);
 	const int height = static_cast<int>(canvas.height);
 	const auto background = guide_color(panel.tint);
@@ -572,6 +591,25 @@ Canvas render_guide_panel(const GuidePanel &panel)
 				rx += rw + GAP;
 			}
 		}
+	}
+	return canvas;
+}
+} // namespace
+
+Canvas render_guide_panel(const GuidePanel &panel)
+{
+	Canvas canvas(panel.cols, panel.rows);
+	if (!panel.folded)
+		return render_flat_guide_panel(panel, std::move(canvas));
+	const auto seen_width = static_cast<std::uint32_t>(
+			std::lround(double(canvas.width) / std::sqrt(2.0)));
+	Canvas flat = render_flat_guide_panel(panel,
+			Canvas::with_size(std::max<std::uint32_t>(1, seen_width), canvas.height));
+	for (std::uint32_t x = 0; x < canvas.width; ++x) {
+		const auto from = static_cast<int>(
+				(std::uint64_t(x) * flat.width + canvas.width - 1) / canvas.width);
+		for (std::uint32_t y = 0; y < canvas.height; ++y)
+			canvas.set(static_cast<int>(x), static_cast<int>(y), flat.get(from, y));
 	}
 	return canvas;
 }

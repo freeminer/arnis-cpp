@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <array>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -73,6 +74,8 @@ struct RooftopBrief
 	bool whole_building{};
 	bool sparse{};
 	bool green{};
+	bool car_deck{};
+	std::optional<std::array<int, 4>> whole;
 
 	int scaled(int value) const;
 	int storeys() const;

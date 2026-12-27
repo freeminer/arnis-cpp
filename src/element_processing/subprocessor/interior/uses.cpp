@@ -348,6 +348,24 @@ std::optional<Use> use_from_building_type(std::string_view type, const tags_t &t
 	return std::nullopt;
 }
 
+std::optional<bool> holds_flats(std::string_view type)
+{
+	if (includes({"apartments", "dormitory", "residential"}, type))
+		return true;
+	if (includes({"house", "detached", "semidetached_house", "terrace", "bungalow",
+						 "villa", "cabin", "farm", "static_caravan", "houseboat", "hut"},
+				type))
+		return false;
+	return std::nullopt;
+}
+
+bool single_house(std::string_view type)
+{
+	return includes({"house", "detached", "bungalow", "villa", "cabin", "farm",
+							"static_caravan", "houseboat", "hut"},
+			type);
+}
+
 std::optional<Use> use_from_area(const tags_t &tags)
 {
 	const auto amenity = tag(tags, "amenity");

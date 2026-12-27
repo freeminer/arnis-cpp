@@ -2,6 +2,7 @@
 
 #include "element_processing/bridges.h"
 #include "element_processing/highways.h"
+#include "element_processing/rail_track.h"
 #include "bresenham.h"
 #include "strict_parse.h"
 
@@ -131,7 +132,8 @@ bool is_rail(const ProcessedWay &way)
 	if (!rail || (tag(way.tags, "tunnel") && *tag(way.tags, "tunnel") != "no"))
 		return false;
 	return *rail == "rail" || *rail == "light_rail" || *rail == "tram" ||
-		   *rail == "narrow_gauge" || *rail == "preserved" || *rail == "funicular";
+		   *rail == "narrow_gauge" || *rail == "preserved" || *rail == "funicular" ||
+		   (*rail == "subway" && railways::is_at_grade_track(way));
 }
 
 std::unordered_set<Point, PointHash> rail_cells(

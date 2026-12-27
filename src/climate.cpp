@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <iterator>
 #include <array>
 #include <atomic>
 #include <exception>
@@ -98,7 +99,96 @@ std::uint8_t koppen_class(double latitude, double longitude)
 			std::clamp<double>(std::floor((90. - latitude) / .1), 0, KOPPEN_ROWS - 1));
 	return bytes[row * KOPPEN_COLS + col];
 }
+
+class LineGrid
+{
+	struct Tile
+	{
+		std::once_flag once;
+		std::optional<std::vector<std::uint8_t>> data;
+	};
+	std::vector<std::uint8_t> bytes_;
+	std::optional<geo_grid::TiledGrid> grid_;
+	std::vector<std::unique_ptr<Tile>> tiles_;
+
+	std::uint16_t raw(std::pair<std::size_t, std::size_t> cell) const
+	{
+		if (!grid_)
+			return 0;
+		const auto index = grid_->tile_of(cell);
+		if (index >= tiles_.size())
+			return 0;
+		auto &tile = *tiles_[index];
+		std::call_once(tile.once, [&] { tile.data = grid_->decode(index); });
+		return tile.data ? grid_->value(*tile.data, grid_->index_in_tile(cell)) : 0;
+	}
+
+public:
+	explicit LineGrid(const char *relative_path)
+	{
+		const auto path = assets::path(relative_path);
+		std::ifstream input(path, std::ios::binary);
+		if (input)
+			bytes_ = std::vector<std::uint8_t>(std::istreambuf_iterator<char>(input),
+					std::istreambuf_iterator<char>());
+		grid_ = geo_grid::TiledGrid::parse(bytes_);
+		if (grid_) {
+			tiles_.reserve(grid_->tile_count());
+			for (std::size_t i = 0; i < grid_->tile_count(); ++i)
+				tiles_.push_back(std::make_unique<Tile>());
+		}
+	}
+
+	std::optional<double> metres(double latitude, double longitude) const
+	{
+		if (!grid_)
+			return std::nullopt;
+		const auto [col, row] = grid_->position(latitude, longitude);
+		const double cell_x = col - 0.5;
+		const double cell_z = row - 0.5;
+		const double frac_x = cell_x - std::floor(cell_x);
+		const double frac_z = cell_z - std::floor(cell_z);
+		double sum = 0.0;
+		double weight = 0.0;
+		for (const auto &[dz, wz] :
+				{std::pair{0.0, 1.0 - frac_z}, std::pair{1.0, frac_z}}) {
+			for (const auto &[dx, wx] :
+					{std::pair{0.0, 1.0 - frac_x}, std::pair{1.0, frac_x}}) {
+				const double w = wx * wz;
+				const auto value = raw(
+						grid_->cell(std::floor(cell_x) + dx, std::floor(cell_z) + dz));
+				if (value > 0 && w > 0.0) {
+					sum += w * (static_cast<double>(value - 1) * 32.0 - 1024.0);
+					weight += w;
+				}
+			}
+		}
+		return weight > 0.0 ? std::optional<double>(sum / weight) : std::nullopt;
+	}
+};
+
+const LineGrid &snow_line_grid()
+{
+	static const LineGrid grid("climate/snowline.grid");
+	return grid;
 }
+
+const LineGrid &tree_line_grid()
+{
+	static const LineGrid grid("climate/treeline.grid");
+	return grid;
+}
+}
+std::optional<double> climatic_snow_line_m(double latitude, double longitude)
+{
+	return snow_line_grid().metres(latitude, longitude);
+}
+
+std::optional<double> tree_line_m(double latitude, double longitude)
+{
+	return tree_line_grid().metres(latitude, longitude);
+}
+
 std::optional<std::pair<Block, Block>> surface_palette(
 		arnis::biome::Climate c, std::uint8_t cover, int x, int z, bool red_earth)
 {

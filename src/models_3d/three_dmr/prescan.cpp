@@ -6,6 +6,7 @@
 #include "../../unicode_text.h"
 #include <algorithm>
 #include <cmath>
+#include <unordered_set>
 #include <string_view>
 namespace arnis::models_3d::three_dmr
 {
@@ -20,20 +21,6 @@ bool has(const std::vector<std::pair<std::string, std::uint64_t>> &v,
 		const std::pair<std::string, std::uint64_t> &k)
 {
 	return std::find(v.begin(), v.end(), k) != v.end();
-}
-std::vector<std::pair<int, int>> points(const ProcessedElement &e)
-{
-	std::vector<std::pair<int, int>> o;
-	if (e.is_node())
-		o.push_back({e.as_node().x, e.as_node().z});
-	else if (e.is_way())
-		for (auto &n : e.as_way().nodes)
-			o.push_back({n.x, n.z});
-	else
-		for (auto &m : e.as_relation().members)
-			for (auto &n : m.way->nodes)
-				o.push_back({n.x, n.z});
-	return o;
 }
 bool direction(const std::string &s, double &o)
 {
@@ -65,7 +52,14 @@ PrescanResult prescan(const std::vector<ProcessedElement> &elements, double rota
 		const std::vector<std::pair<std::string, std::uint64_t>> &already)
 {
 	PrescanResult r;
-	std::vector<Bounds> footprints;
+	struct Footprint
+	{
+		Bounds bounds;
+		std::optional<model_footprint::Area> ground;
+		std::pair<std::string, std::uint64_t> key;
+		std::unordered_set<std::uint64_t> member_ways;
+	};
+	std::vector<Footprint> footprints;
 	for (const auto &e : elements) {
 		auto key = std::make_pair(std::string(e.kind()), e.id());
 		if (has(already, key))
@@ -92,45 +86,77 @@ PrescanResult prescan(const std::vector<ProcessedElement> &elements, double rota
 		} catch (...) {
 			continue;
 		}
-		auto pts = points(e);
-		if (pts.empty())
-			continue;
 		const auto anchor = model_element_anchor(e);
 		if (!anchor)
 			continue;
-		int x0 = pts[0].first, x1 = x0, z0 = pts[0].second, z1 = z0;
-		for (auto [x, z] : pts) {
-			x0 = std::min(x0, x);
-			x1 = std::max(x1, x);
-			z0 = std::min(z0, z);
-			z1 = std::max(z1, z);
-		}
+		const auto bounds = model_footprint::element_bounds(e);
+		if (!bounds)
+			continue;
 		const auto [ax, az] = *anchor;
 		// Match Rust's osm_bbox: a node (or degenerate one-point geometry)
 		// retains its actual point-sized footprint. Do not synthesize an area.
-		Bounds fp{x0, z0, x1, z1};
+		Bounds fp{bounds->min_x, bounds->min_z, bounds->max_x, bounds->max_z};
 		double yaw = 0;
 		direction(tag(e, "direction"), yaw);
 		r.placements.push_back({e.id(), model, ax, az, fp, yaw + rotation});
 		r.suppressed.push_back(key);
 		// Rust also uses this raw OSM bbox for building suppression.
-		footprints.push_back(fp);
+		Footprint footprint{fp, model_footprint::element_area(e), key, {}};
+		if (e.is_relation())
+			for (const auto &member : e.as_relation().members)
+				if (member.way)
+					footprint.member_ways.insert(member.way->id);
+		footprints.push_back(std::move(footprint));
 	}
 	for (const auto &e : elements) {
 		auto key = std::make_pair(std::string(e.kind()), e.id());
 		if (has(already, key) || has(r.suppressed, key) ||
-				(tag(e, "building").empty() && tag(e, "building:part").empty()))
-			continue;
-		auto p = points(e);
-		if (p.empty())
+				(!e.tags().contains("building") && !e.tags().contains("building:part")))
 			continue;
 		const auto anchor = model_element_anchor(e);
-		if (!anchor)
+		const auto bounds = model_footprint::element_bounds(e);
+		if (!anchor || !bounds)
 			continue;
 		const auto [x, z] = *anchor;
-		if (std::any_of(footprints.begin(), footprints.end(),
-					[&](const Bounds &b) { return b.contains(x, z); }))
-			r.suppressed.push_back(key);
+		const auto area = model_footprint::element_area(e);
+		for (const auto &footprint : footprints) {
+			if (!footprint.bounds.contains(x, z))
+				continue;
+			const bool owned_way =
+					e.is_way() && footprint.member_ways.contains(e.as_way().id);
+			bool declared_part = false;
+			if (const auto part = e.tags().find("arnis:model_part_of");
+					part != e.tags().end()) {
+				const auto owner_key =
+						footprint.key.first + "/" + std::to_string(footprint.key.second);
+				std::string_view rest = part->second;
+				while (!rest.empty()) {
+					while (!rest.empty() && rest.front() == ' ')
+						rest.remove_prefix(1);
+					const auto end = rest.find(' ');
+					if (rest.substr(0, end) == owner_key) {
+						declared_part = true;
+						break;
+					}
+					if (end == std::string_view::npos)
+						break;
+					rest.remove_prefix(end + 1);
+				}
+			}
+			if (!footprint.ground || owned_way || declared_part) {
+				r.suppressed.push_back(key);
+				break;
+			}
+			if (area && footprint.ground->shared(*area) >=
+								0.5 * std::min(area->size, footprint.ground->size)) {
+				r.suppressed.push_back(key);
+				break;
+			}
+			if (!area && footprint.ground->holds(static_cast<double>(x) + 0.5, z)) {
+				r.suppressed.push_back(key);
+				break;
+			}
+		}
 	}
 	return r;
 }

@@ -2526,6 +2526,19 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 												crate::block_definitions::Block>>(),
 										surface_protection);
 							}
+							const bool on_ground = !bridge_area && !is_bridge_ramp &&
+												   effective_elevation == 0;
+							if (on_ground && highway_type == "pedestrian")
+								editor.register_pedestrian(set_x, set_z);
+							if (parking_row && on_ground &&
+									(road_block == crate::block_definitions::
+															COBBLED_DEEPSLATE ||
+											road_block == crate::block_definitions::
+																  STONE_BRICKS ||
+											road_block == crate::block_definitions::
+																  COBBLESTONE) &&
+									!editor.on_mapped_path(set_x, set_z))
+								editor.register_sett_row(set_x, set_z);
 						}
 
 						const bool elevated_deck =

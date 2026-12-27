@@ -33,6 +33,7 @@ struct EntryDrawing
 	double lat{};
 	double lon{};
 	double turn{};
+	bool turns_freely{};
 	std::array<std::int32_t, 3> size{};
 	std::array<std::int32_t, 3> origin{};
 	bool levelled{};

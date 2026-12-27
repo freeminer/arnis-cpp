@@ -110,6 +110,7 @@
 #include "element_processing/swimming_pools.h"
 #include "element_processing/rail_track.h"
 #include "element_processing/stations.h"
+#include "element_processing/street_furniture.h"
 #include "element_processing/buildings.h"
 #include "element_processing/building_eras.h"
 #include "element_processing/blueprint.h"
@@ -2981,6 +2982,8 @@ bool generate_world(WorldEditor &editor,
 	// Castle-grounds inheritance depends on the outline identity tags above;
 	// run it before the final priority ordering, as the Rust parser does.
 	fortifications::mark_castle_grounds(building_filtered_elements, args.scale);
+	buildings::mark_levels_around(
+			building_filtered_elements, args.scale, args.one_world_enabled());
 	if (!elements_prepared)
 		sort_elements_by_priority(building_filtered_elements);
 	std::vector<ProcessedElement> mode_filtered_elements = building_filtered_elements;
@@ -3062,7 +3065,9 @@ bool generate_world(WorldEditor &editor,
 		// separately generated pieces do not choose different snow lines.
 		const double snow_line_lat =
 				tree_ground_frame.anchor_lat(generation_geographic_bbox);
-		editor.ground->set_snow_line_for_latitude(snow_line_lat);
+		const double snow_line_lon =
+				tree_ground_frame.anchor_lon(generation_geographic_bbox);
+		editor.ground->set_snow_line_for_latitude(snow_line_lat, snow_line_lon);
 	}
 	// Rust loads the global ecoregion raster as a source, then builds and keeps
 	// a bbox-aligned EcoMap on Ground so vegetation can query it per column.
@@ -3453,8 +3458,11 @@ bool generate_world(WorldEditor &editor,
 			if (ground_frame.mercator)
 				land_cover.remap_rows_to_mercator(ground_fetch_plan.bbox.max().lat(),
 						ground_fetch_plan.bbox.min().lat());
-			if (pad > 0)
+			if (pad > 0) {
+				editor.ground->water_rim = water_depth::WaterRim::from_padded(
+						land_cover.grid, pad, final_width, final_height);
 				land_cover.crop(pad, pad, final_width, final_height);
+			}
 		}
 		if (land_cover.width > 0 && land_cover.height > 0) {
 			editor.ground->set_land_cover_data(
@@ -4200,16 +4208,21 @@ bool generate_world(WorldEditor &editor,
 	// render duplicate building outlines.
 	auto outline_suppression = mode_filter::outline_suppression_for_mode(
 			building_data.outline_suppression, args.mode);
+	const auto element_standing = [&](const auto &key) {
+		if (outline_suppression.contains(key) ||
+				std::find(landmark_plan.suppressed.begin(),
+						landmark_plan.suppressed.end(),
+						key) != landmark_plan.suppressed.end() ||
+				stadium_plan.suppressed.contains(key))
+			return false;
+		return !model_pipeline || std::find(model_pipeline->suppressed().begin(),
+										  model_pipeline->suppressed().end(),
+										  key) == model_pipeline->suppressed().end();
+	};
 	const auto replaced_door_ids = landmarks::replaced_doors(
-			elements, landmark_plan.suppressed, [&](const auto &key) {
-				if (outline_suppression.contains(key))
-					return false;
-				if (model_pipeline && std::find(model_pipeline->suppressed().begin(),
-											  model_pipeline->suppressed().end(),
-											  key) != model_pipeline->suppressed().end())
-					return false;
-				return !stadium_plan.suppressed.contains({key.first, key.second});
-			});
+			elements, landmark_plan.suppressed, element_standing);
+	const auto landmark_neighbours_kept = landmarks::neighbours_kept(
+			landmark_plan, elements, args.scale, args.rotation, element_standing);
 	editor.set_replaced_doors(
 			replaced_door_ids.empty()
 					? nullptr
@@ -4502,7 +4515,10 @@ bool generate_world(WorldEditor &editor,
 		for (const auto index : landmark_units)
 			if (index < landmark_plan.placements.size())
 				landmarks::place(editor, landmark_plan.placements[index], args.scale,
-						args.rotation);
+						args.rotation,
+						index < landmark_neighbours_kept.size()
+								? &landmark_neighbours_kept[index]
+								: nullptr);
 	};
 	auto style_region_if_ready = [&](const std::pair<int, int> &region) {
 		const auto remaining = remaining_region_tiles.find(region);
@@ -4923,7 +4939,7 @@ bool generate_world(WorldEditor &editor,
 			if (way.tags.contains("barrier") && !way.tags.contains("building") &&
 					way.tags.get("power") == std::optional<std::string>("generator"))
 				power::generate_power(editor, element, building_footprints,
-						flood_fill_cache, args.timeout);
+						flood_fill_cache, bridge_surface, args.timeout);
 
 			if (way.tags.get("man_made") == std::optional<std::string>("pier")) {
 				// Rust dispatches piers directly to the waterfront pass before the
@@ -5089,7 +5105,7 @@ bool generate_world(WorldEditor &editor,
 						editor, element, args, flood_fill_cache, building_footprints);
 			} else if (way.tags.contains("power")) {
 				power::generate_power(editor, element, building_footprints,
-						flood_fill_cache, args.timeout);
+						flood_fill_cache, bridge_surface, args.timeout);
 				if (editor.signage_enabled())
 					signage::generate_power_signage(editor, way, road_mask);
 			} else if (way.tags.contains("place")) {
@@ -5186,6 +5202,10 @@ bool generate_world(WorldEditor &editor,
 				emergency::generate_emergency(editor, node, road_mask);
 			} else if (node.tags.contains("advertising")) {
 				advertising::generate_advertising(editor, node, road_mask);
+			} else if (node.tags.get("leisure") ==
+					   std::optional<std::string>(std::string("picnic_table"))) {
+				street_furniture::generate_picnic_table(
+						editor, node, road_mask, building_footprints);
 			} else if (node.tags.get("natural") == std::optional<std::string>("stone") ||
 					   node.tags.get("natural") == std::optional<std::string>("rock")) {
 				// Rust places mapped boulders after advertising and other node
@@ -5781,7 +5801,8 @@ bool generate_world(WorldEditor &editor,
 		std::iota(stadium_indices.begin(), stadium_indices.end(), 0);
 		element_processing::stadiums::place_stadiums(
 				editor, stadium_plan, stadium_indices);
-		landmarks::place_all(editor, landmark_plan, args.scale, args.rotation);
+		landmarks::place_all(editor, landmark_plan, args.scale, args.rotation,
+				&landmark_neighbours_kept);
 	}
 
 	railways::advtrains::finish_network(editor);

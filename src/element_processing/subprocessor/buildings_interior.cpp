@@ -66,6 +66,168 @@ InteriorWood interior_wood(std::uint64_t seed)
 	}
 }
 
+struct InteriorFloorFinish
+{
+	enum class Style
+	{
+		Plain,
+		Checker,
+		Fleck,
+		Carpet
+	} style{Style::Plain};
+	Block first{OAK_PLANKS};
+	Block second{OAK_PLANKS};
+
+	Block at(int x, int z) const
+	{
+		if (style == Style::Checker)
+			return (x + z) % 2 == 0 ? first : second;
+		if (style == Style::Fleck)
+			return interior_mix(x, z, 0xF1EC) % 5 == 0 ? second : first;
+		return first;
+	}
+};
+
+std::optional<InteriorFloorFinish> interior_floor_finish(interior_uses::Use use,
+		std::size_t floor, std::size_t floors, const InteriorWood &wood)
+{
+	using interior_uses::Eatery;
+	using interior_uses::Faith;
+	using interior_uses::Goods;
+	using interior_uses::UseKind;
+	using Style = InteriorFloorFinish::Style;
+	const auto plain = [](Block block) {
+		return InteriorFloorFinish{Style::Plain, block, block};
+	};
+	const auto checker = [](Block a, Block b) {
+		return InteriorFloorFinish{Style::Checker, a, b};
+	};
+	const auto fleck = [](Block a, Block b) {
+		return InteriorFloorFinish{Style::Fleck, a, b};
+	};
+	const auto marble = checker(POLISHED_DIORITE, POLISHED_ANDESITE);
+	const auto tiles = checker(WHITE_CONCRETE, LIGHT_GRAY_CONCRETE);
+	const auto terracotta = checker(TERRACOTTA, WHITE_TERRACOTTA);
+	switch (use.kind) {
+	case UseKind::Home:
+		return std::nullopt;
+	case UseKind::Shop:
+		switch (use.goods) {
+		case Goods::General:
+		case Goods::Grocery:
+		case Goods::Butcher:
+			return tiles;
+		case Goods::Bakery:
+		case Goods::Florist:
+		case Goods::Drinks:
+			return terracotta;
+		case Goods::Books:
+			return plain(DARK_OAK_PLANKS);
+		case Goods::Clothes:
+			return plain(PALE_OAK_PLANKS);
+		case Goods::Toys:
+			return plain(BIRCH_PLANKS);
+		case Goods::Furniture:
+			return plain(wood.planks);
+		case Goods::Electronics:
+			return plain(LIGHT_GRAY_CONCRETE);
+		case Goods::Hardware:
+			return fleck(POLISHED_ANDESITE, GRAY_CONCRETE);
+		case Goods::Pharmacy:
+			return plain(CALCITE);
+		case Goods::Jewelry:
+			return marble;
+		case Goods::Salon:
+			return checker(WHITE_CONCRETE, BLACK_CONCRETE);
+		}
+		return tiles;
+	case UseKind::Supermarket:
+		return tiles;
+	case UseKind::Food:
+		if (use.eatery == Eatery::FastFood)
+			return checker(WHITE_CONCRETE, RED_CONCRETE);
+		return plain(use.eatery == Eatery::Bar ? DARK_OAK_PLANKS : wood.planks);
+	case UseKind::Office:
+		return InteriorFloorFinish{Style::Carpet, LIGHT_GRAY_CARPET, LIGHT_GRAY_CARPET};
+	case UseKind::Bank:
+		return marble;
+	case UseKind::Workshop:
+	case UseKind::Factory:
+		return fleck(POLISHED_ANDESITE, GRAY_CONCRETE);
+	case UseKind::School:
+	case UseKind::Kindergarten:
+		return plain(BIRCH_PLANKS);
+	case UseKind::Library:
+	case UseKind::Museum:
+		return plain(DARK_OAK_PLANKS);
+	case UseKind::Clinic:
+	case UseKind::Hospital:
+		return plain(LIGHT_GRAY_CONCRETE);
+	case UseKind::Hotel:
+		return floor == 0 && floors > 1 ? marble : plain(DARK_OAK_PLANKS);
+	case UseKind::Station:
+		return checker(SMOOTH_STONE, POLISHED_ANDESITE);
+	case UseKind::Worship:
+		return use.faith == Faith::Muslim ? std::nullopt : std::optional{marble};
+	case UseKind::SportsHall:
+		return plain(wood.planks);
+	case UseKind::Gym:
+	case UseKind::Auditorium:
+		return plain(GRAY_CONCRETE);
+	case UseKind::Warehouse:
+		return plain(LIGHT_GRAY_CONCRETE);
+	case UseKind::Barn:
+		return fleck(SPRUCE_PLANKS, HAY_BALE);
+	}
+	return std::nullopt;
+}
+
+enum class InteriorLamp
+{
+	Lantern,
+	Rod
+};
+
+std::optional<InteriorLamp> interior_lamp(interior_uses::Use use)
+{
+	using interior_uses::Eatery;
+	using interior_uses::Goods;
+	using interior_uses::UseKind;
+	if (use.kind == UseKind::Home)
+		return std::nullopt;
+	if (use.kind == UseKind::Shop) {
+		switch (use.goods) {
+		case Goods::Electronics:
+		case Goods::Hardware:
+		case Goods::Pharmacy:
+		case Goods::Jewelry:
+		case Goods::Clothes:
+		case Goods::Toys:
+		case Goods::Salon:
+			return InteriorLamp::Rod;
+		default:
+			return InteriorLamp::Lantern;
+		}
+	}
+	switch (use.kind) {
+	case UseKind::Supermarket:
+	case UseKind::Office:
+	case UseKind::Bank:
+	case UseKind::School:
+	case UseKind::Clinic:
+	case UseKind::Hospital:
+	case UseKind::Museum:
+	case UseKind::Gym:
+	case UseKind::SportsHall:
+	case UseKind::Auditorium:
+		return InteriorLamp::Rod;
+	case UseKind::Food:
+		return use.eatery == Eatery::FastFood ? InteriorLamp::Rod : InteriorLamp::Lantern;
+	default:
+		return InteriorLamp::Lantern;
+	}
+}
+
 const char *ladder_facing(std::pair<int, int> direction)
 {
 	if (direction.first > 0)
@@ -4462,6 +4624,7 @@ void generate_building_interior(WorldEditor &editor, const InteriorRequest &requ
 	const auto &claims = request.claims;
 	const double scale = request.scale;
 	const std::uint64_t interior_seed = request.seed;
+	const std::size_t minimum_home_cells = request.flats ? 20 : 45;
 	const auto building_wood = interior_wood(interior_seed);
 	if (floor_area.empty() || floor_levels.empty() || plan.floors.empty())
 		return;
@@ -4893,7 +5056,8 @@ void generate_building_interior(WorldEditor &editor, const InteriorRequest &requ
 			if (homes_fit)
 				for (std::size_t i = 0;
 						i < floor_units.size() && i < unit_zone_cells.size(); ++i)
-					if (floor_units[i].use.kind == interior_uses::UseKind::Home)
+					if (floor_units[i].use.kind == interior_uses::UseKind::Home &&
+							unit_zone_cells[i].size() >= minimum_home_cells)
 						residential_pattern_cells.insert(residential_pattern_cells.end(),
 								unit_zone_cells[i].begin(), unit_zone_cells[i].end());
 		} else {
@@ -5106,9 +5270,12 @@ void generate_building_interior(WorldEditor &editor, const InteriorRequest &requ
 								building_salt);
 					continue;
 				}
-				if (unit.use.kind == interior_uses::UseKind::Home && !homes_fit) {
+				if (unit.use.kind == interior_uses::UseKind::Home &&
+						(!homes_fit || unit_index >= unit_zone_cells.size() ||
+								unit_zone_cells[unit_index].size() <
+										minimum_home_cells)) {
 					if (unit_index >= unit_zone_cells.size() ||
-							unit_zone_cells[unit_index].size() < 45)
+							unit_zone_cells[unit_index].size() < minimum_home_cells)
 						continue;
 					auto free_cell = [&](int x, int z) {
 						const auto key = interior_cell_key(x, z);
@@ -5522,6 +5689,95 @@ void generate_building_interior(WorldEditor &editor, const InteriorRequest &requ
 						if (++placed == fixtures.size())
 							break;
 					}
+				}
+			}
+
+			// Rust finishes each non-home unit with a use-specific floor. Replace
+			// only the untouched base floor so furnishings and the legacy room
+			// patterns remain intact; home and Muslim floors are intentionally left
+			// to their dedicated furnishing passes.
+			for (std::size_t unit_index = 0; unit_index < floor_units.size() &&
+											 unit_index < unit_zone_cells.size();
+					++unit_index) {
+				const auto finish = interior_floor_finish(floor_units[unit_index].use,
+						floor_index, floor_levels.size(), building_wood);
+				if (!finish)
+					continue;
+				for (const auto &[x, z] : unit_zone_cells[unit_index]) {
+					const auto key = interior_cell_key(x, z);
+					if (structural_cells.contains(key) || kept_cells.contains(key))
+						continue;
+					const auto claim = claimed_top.find(key);
+					const double floor_metres =
+							static_cast<double>(floor_y - start_y_offset) /
+							std::max(scale, 0.01);
+					if (claim != claimed_top.end() && claim->second > floor_metres + 1.0)
+						continue;
+					if (building_passages.contains(x, z) &&
+							floor_y < start_y_offset +
+											  std::min(passage_height, building_height))
+						continue;
+					const int y = floor_y + y_offset + abs_terrain_offset;
+					const auto existing = editor.get_block_absolute(x, y, z);
+					if (existing && *existing != floor_block)
+						continue;
+					editor.set_block_absolute(
+							finish->at(x, z), x, y, z, std::nullopt, std::nullopt);
+				}
+			}
+			if (current_floor_ceiling - floor_y < 6) {
+				for (std::size_t unit_index = 0; unit_index < floor_units.size() &&
+												 unit_index < unit_zone_cells.size();
+						++unit_index) {
+					const auto lamp_kind = interior_lamp(floor_units[unit_index].use);
+					const auto &cells = unit_zone_cells[unit_index];
+					if (!lamp_kind || cells.empty())
+						continue;
+					int min_x = cells.front().first, max_x = min_x;
+					int min_z = cells.front().second, max_z = min_z;
+					for (const auto &[x, z] : cells) {
+						min_x = std::min(min_x, x);
+						max_x = std::max(max_x, x);
+						min_z = std::min(min_z, z);
+						max_z = std::max(max_z, z);
+					}
+					const int width = max_x - min_x + 1;
+					const int depth = max_z - min_z + 1;
+					const int spacing = *lamp_kind == InteriorLamp::Lantern ? 5 : 6;
+					const int nx = std::max(1, (width + spacing / 2) / spacing);
+					const int nz = std::max(1, (depth + spacing / 2) / spacing);
+					const int ceiling_y = current_floor_ceiling + abs_terrain_offset;
+					const BlockWithProperties lamp =
+							*lamp_kind == InteriorLamp::Lantern
+									? BlockWithProperties{LANTERN, {{"hanging", "true"}}}
+									: BlockWithProperties{END_ROD, {{"facing", "down"}}};
+					const std::vector<Block> replace_light{LIGHT};
+					for (int i = 0; i < nx; ++i)
+						for (int k = 0; k < nz; ++k) {
+							const int x = min_x + (2 * i + 1) * width / (2 * nx);
+							const int z = min_z + (2 * k + 1) * depth / (2 * nz);
+							for (const auto &[dx, dz] :
+									std::array<std::pair<int, int>, 5>{
+											{{0, 0}, {1, 0}, {0, 1}, {-1, 0}, {0, -1}}}) {
+								const int px = x + dx, pz = z + dz;
+								const auto key = interior_cell_key(px, pz);
+								if (std::find(cells.begin(), cells.end(),
+											std::pair{px, pz}) == cells.end() ||
+										structural_cells.contains(key) ||
+										kept_cells.contains(key))
+									continue;
+								const auto current =
+										editor.get_block_absolute(px, ceiling_y, pz);
+								if (current && *current != LIGHT)
+									continue;
+								editor.set_block_with_properties_absolute(lamp, px,
+										ceiling_y, pz, std::nullopt, replace_light);
+								const auto now =
+										editor.get_block_absolute(px, ceiling_y, pz);
+								if (now && *now == lamp.block)
+									break;
+							}
+						}
 				}
 			}
 

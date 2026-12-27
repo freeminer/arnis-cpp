@@ -36,6 +36,12 @@ bool link_road(std::string_view highway)
 	return highway == "motorway_link" || highway == "trunk_link";
 }
 
+bool diagonal_heading(const std::pair<double, double> &direction)
+{
+	const double x = std::abs(direction.first), z = std::abs(direction.second);
+	return std::min(x, z) > std::max(x, z) * 0.41421356237309503;
+}
+
 std::string value(const tags_t &tags, std::string_view key)
 {
 	return tags.get(std::string(key));
@@ -590,11 +596,19 @@ std::optional<int> gantry_post_footing(world_editor::WorldEditor &editor,
 														: std::nullopt;
 }
 
+std::optional<std::tuple<int, int, int>> build_folded_guide_gantry(
+		world_editor::WorldEditor &editor, const GuideSite &site,
+		const BuildingFootprintBitmap &footprints,
+		const bridges::BridgeSurfaceMap &bridges);
+
 std::optional<std::tuple<int, int, int>> build_guide_gantry(
 		world_editor::WorldEditor &editor, const GuideSite &site,
 		const BuildingFootprintBitmap &footprints,
 		const bridges::BridgeSurfaceMap &bridges)
 {
+	if (const auto *key = std::get_if<decals::GuideKey>(&site.panel);
+			key && key->panel.is_folded())
+		return build_folded_guide_gantry(editor, site, footprints, bridges);
 	if (!editor.signage_enabled() || !editor.signage_context ||
 			!editor.signage_context->has(site.panel) ||
 			(site.tab && !editor.signage_context->has(*site.tab)))
@@ -764,6 +778,174 @@ std::optional<std::tuple<int, int, int>> build_guide_gantry(
 		}
 		editor.place_decal_panel(tx, top + 1, tz, facing, *site.tab, false, true);
 	}
+	return std::tuple{ax, top, az};
+}
+
+std::optional<std::tuple<int, int, int>> build_folded_guide_gantry(
+		world_editor::WorldEditor &editor, const GuideSite &site,
+		const BuildingFootprintBitmap &footprints,
+		const bridges::BridgeSurfaceMap &bridges)
+{
+	if (!editor.signage_enabled() || !editor.signage_context ||
+			!editor.signage_context->has(site.panel))
+		return std::nullopt;
+	const auto entry = editor.decal_registry->get(site.panel);
+	const auto *key = std::get_if<decals::GuideKey>(&site.panel);
+	const auto tab_entry =
+			site.tab ? editor.decal_registry->get(*site.tab) : std::nullopt;
+	if (!entry || !key || !key->panel.is_folded() ||
+			(site.tab && (!tab_entry || !editor.signage_context->has(*site.tab))))
+		return std::nullopt;
+	const int sx = site.direction.first < 0.0 ? -1 : 1;
+	const int sz = site.direction.second < 0.0 ? -1 : 1;
+	const std::pair<int, int> right{-sz, sx};
+	const std::pair<int, int> back = sx * sz > 0 ? std::pair{sx, 0} : std::pair{0, sz};
+	const int cols = (static_cast<int>(entry->cols) + 1) / 2;
+	const int rows = static_cast<int>(entry->rows);
+	if (cols <= 0 || rows <= 0)
+		return std::nullopt;
+	const int road_y = bridges.deck_y_at(site.x, site.z)
+							   .value_or(editor.get_ground_level(site.x, site.z));
+	const double perp_x = -site.direction.second;
+	const double perp_z = site.direction.first;
+	const double cosine =
+			std::max(0.5, std::abs(right.first * perp_x + right.second * perp_z));
+	const int reach = static_cast<int>(std::ceil(site.half_width / cosine));
+	const bool elevated = bridges.deck_y_at(site.x, site.z).has_value();
+	struct Post
+	{
+		int x, z, footing, offset;
+	};
+	const auto post = [&](int from, int sign) -> std::optional<Post> {
+		for (int k = from; k <= reach + 26; ++k) {
+			const int offset = k * sign;
+			const int x = site.x + right.first * offset + back.first;
+			const int z = site.z + right.second * offset + back.second;
+			if (const auto footing = gantry_post_footing(
+						editor, footprints, bridges, x, z, road_y, elevated))
+				return Post{x, z, *footing, offset};
+		}
+		return std::nullopt;
+	};
+	auto left = post(reach, -1);
+	auto right_post = post(reach, 1);
+	if (!left || !right_post)
+		return std::nullopt;
+	int lo = left->offset, hi = right_post->offset;
+	if (cols > hi - lo - 1) {
+		const int from = std::max(reach, (cols + 2) / 2);
+		left = post(from, -1);
+		right_post = post(from, 1);
+		if (!left || !right_post)
+			return std::nullopt;
+		lo = left->offset;
+		hi = right_post->offset;
+	}
+	if (cols > hi - lo - 1)
+		return std::nullopt;
+	const double along_right = right.first * perp_x + right.second * perp_z;
+	const bool exit_toward_right =
+			(along_right > 0.0) == (key->panel.side == decals::GuideSide::Right);
+	const int centre = (exit_toward_right ? 1 : -1) * (reach / 2);
+	const int start = std::clamp(centre - (cols - 1) / 2, lo + 1, hi - cols);
+	const int bottom = road_y + 6;
+	const int top = bottom + rows - 1;
+	const int tab_cols = tab_entry ? (static_cast<int>(tab_entry->cols) + 1) / 2 : 0;
+	const int beam = top + (tab_entry ? 1 : 0) + 1;
+	if (beam - road_y > 24)
+		return std::nullopt;
+	const int tab_start = exit_toward_right ? start + cols - tab_cols : start;
+	if (tab_cols > 0 && (tab_start < lo + 1 || tab_start + tab_cols - 1 > hi - 1))
+		return std::nullopt;
+	const auto host = [&](int c) {
+		return std::pair{site.x + right.first * c, site.z + right.second * c};
+	};
+	const auto behind = [&](int c) {
+		const auto [x, z] = host(c);
+		return std::pair{x + back.first, z + back.second};
+	};
+	const int dx = right.second, dz = -right.first;
+	std::vector<std::tuple<int, int, int>> needed;
+	for (int c = start; c < start + cols; ++c) {
+		const auto [x, z] = host(c);
+		for (int y = bottom; y <= top; ++y) {
+			needed.emplace_back(x, y, z);
+			needed.emplace_back(x - dx, y, z);
+			needed.emplace_back(x, y, z - dz);
+		}
+	}
+	for (int c = tab_start; c < tab_start + tab_cols; ++c) {
+		const auto [x, z] = host(c);
+		needed.emplace_back(x, top + 1, z);
+		needed.emplace_back(x - dx, top + 1, z);
+		needed.emplace_back(x, top + 1, z - dz);
+	}
+	for (int c = lo; c <= hi; ++c) {
+		const auto [x, z] = behind(c);
+		needed.emplace_back(x, bottom, z);
+		needed.emplace_back(x, beam, z);
+	}
+	for (const auto &post : {*left, *right_post})
+		for (int y = post.footing + 2; y <= beam; ++y)
+			needed.emplace_back(post.x, y, post.z);
+	for (const auto &[x, y, z] : needed)
+		if (!editor.owns(x, z) || !editor.in_bounds(x, z) ||
+				!editor.cell_open_at(x, y, z))
+			return std::nullopt;
+	for (int c = lo; c <= hi; ++c) {
+		const auto [x, z] = host(c);
+		const auto [bx, bz] = behind(c);
+		if (footprints.contains(x, z) || footprints.contains(bx, bz))
+			return std::nullopt;
+		const auto deck = bridges.deck_y_at(x, z);
+		const auto back_deck = bridges.deck_y_at(bx, bz);
+		if ((deck && *deck > road_y + 1 && *deck <= beam + 2) ||
+				(back_deck && *back_deck > road_y + 1 && *back_deck <= beam + 2))
+			return std::nullopt;
+	}
+	const auto [ax, az] = host(start);
+	if (!editor.folded_panel_fits({ax, top, az}, right, site.panel))
+		return std::nullopt;
+	const auto [tx, tz] = host(tab_start);
+	const bool tab_fits =
+			tab_entry && editor.folded_panel_fits({tx, top + 1, tz}, right, *site.tab);
+	for (const auto &post : {*left, *right_post}) {
+		for (int y = post.footing + 1; y < beam; ++y)
+			editor.set_block_absolute(
+					block_definitions::ANDESITE_WALL, post.x, y, post.z);
+		editor.set_block_absolute(
+				block_definitions::POLISHED_ANDESITE, post.x, beam, post.z);
+	}
+	for (int c = lo + 1; c < hi; ++c) {
+		const auto [x, z] = behind(c);
+		editor.set_block_absolute(block_definitions::POLISHED_ANDESITE, x, beam, z);
+		editor.set_block_absolute(block_definitions::POLISHED_ANDESITE, x, bottom, z);
+		for (int y = bottom + 1; y < beam; ++y)
+			if (editor.cell_open_at(x, y, z))
+				editor.set_block_absolute(block_definitions::IRON_BARS, x, y, z);
+	}
+	for (int c = lo; c < hi; ++c) {
+		const auto [x, z] = host(c);
+		editor.set_block_absolute(block_definitions::POLISHED_ANDESITE, x, beam, z);
+		editor.set_block_absolute(block_definitions::POLISHED_ANDESITE, x, bottom, z);
+	}
+	for (int c = start; c < start + cols; ++c) {
+		const auto [x, z] = host(c);
+		for (int row = 0; row < rows; ++row)
+			editor.set_block_absolute(
+					block_definitions::LIGHT_GRAY_CONCRETE, x, top - row, z);
+	}
+	if (tab_fits) {
+		for (int c = tab_start; c < tab_start + tab_cols; ++c) {
+			const auto [x, z] = host(c);
+			editor.set_block_absolute(
+					block_definitions::LIGHT_GRAY_CONCRETE, x, top + 1, z);
+		}
+	}
+	if (!editor.place_folded_panel({ax, top, az}, right, site.panel))
+		return std::nullopt;
+	if (tab_fits)
+		editor.place_folded_panel({tx, top + 1, tz}, right, *site.tab);
 	return std::tuple{ax, top, az};
 }
 
@@ -1236,11 +1418,15 @@ GuidePlan plan_guide_signs(const std::vector<ProcessedElement> &elements,
 										return site.x == x && site.z == z;
 									}))
 							continue;
-						if (panel)
+						if (panel) {
+							auto laid = *panel;
+							if (diagonal_heading(heading))
+								laid = laid.folded_panel();
 							alternatives.push_back(
 									{x, z, road_half_width(type, *main, scale), heading,
-											decals::GuideKey{*panel}, false, group_base,
-											tab_key});
+											decals::GuideKey{std::move(laid)}, false,
+											group_base, tab_key});
+						}
 					}
 					std::vector<GuideSite> advance_alternatives;
 					if (panel && (!panel->lines.empty() || !panel->routes.empty())) {
@@ -1319,10 +1505,13 @@ GuidePlan plan_guide_signs(const std::vector<ProcessedElement> &elements,
 												return site.x == x && site.z == z;
 											}))
 									continue;
-								advance_alternatives.push_back(
-										{x, z, road_half_width(type, *main, scale),
-												heading, decals::GuideKey{*advance_panel},
-												false, group_base + 1, tab_key});
+								auto laid = *advance_panel;
+								if (diagonal_heading(heading))
+									laid = laid.folded_panel();
+								advance_alternatives.push_back({x, z,
+										road_half_width(type, *main, scale), heading,
+										decals::GuideKey{std::move(laid)}, false,
+										group_base + 1, tab_key});
 							}
 							if (!advance_alternatives.empty())
 								break;

@@ -37,6 +37,8 @@ public:
 };
 
 arnis::biome::Climate from_koppen_class(unsigned char c);
+std::optional<double> climatic_snow_line_m(double latitude, double longitude);
+std::optional<double> tree_line_m(double latitude, double longitude);
 // Köppen-Geiger 0.1° classification at a geographic point / bbox centre.
 // Missing or malformed bundled data deliberately falls back to Temperate.
 arnis::biome::Climate classify(double latitude, double longitude);

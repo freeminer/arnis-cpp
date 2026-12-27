@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -34,7 +35,31 @@ namespace arnis::water_depth
 void set_crossing_carve(water_detail::CarveDepth carve);
 
 inline constexpr int BORE_ROOM = 7 + tunnel_grade::FLOOR_GUARD;
-inline constexpr int MAX_WATER_DEPTH = 6;
+inline constexpr int MAX_WATER_DEPTH = 10;
+inline constexpr int RIVER_MAX_DEPTH = 6;
+inline constexpr std::uint16_t OPEN_WATER_UNITS = 150;
+
+// Border water context sampled from the padded land-cover raster before its
+// margin is cropped. This keeps carve depths stable across adjacent One World
+// extracts without retaining the padded raster itself.
+class WaterRim
+{
+public:
+	static std::shared_ptr<const WaterRim> from_padded(
+			const std::vector<std::vector<std::uint8_t>> &grid, std::size_t pad,
+			std::size_t width, std::size_t height);
+	std::optional<std::pair<std::uint8_t, std::uint8_t>> at(int x, int z) const;
+	bool fits(std::size_t width, std::size_t height) const
+	{
+		return width_ == width && height_ == height;
+	}
+
+private:
+	std::size_t width_ = 0;
+	std::size_t height_ = 0;
+	std::vector<std::uint8_t> dist_;
+	std::vector<std::uint8_t> body_;
+};
 // Keep every block that can obstruct an underwater bore in one shared set,
 // matching Rust's water_depth::BORE_SHELL. Water carving uses this to leave
 // the channel bed on top of the shell when there is not enough room below it.

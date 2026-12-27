@@ -6,7 +6,6 @@
 #include <functional>
 #include <memory>
 #include <optional>
-#include <optional>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -102,10 +101,17 @@ struct PrescanResult
 	std::vector<std::pair<int, int>> deferred_regions;
 };
 
+using NeighbourColumns = std::vector<std::vector<std::pair<int, int>>>;
+
 // World columns covered by placed landmark drawings, plus the one-column
 // clearance ring used by vegetation and tree placement.
 std::vector<std::pair<int, int>> drawn_columns(
 		const PrescanResult &plan, double scale, double rotation_degrees);
+NeighbourColumns neighbours_kept(const PrescanResult &plan,
+		const std::vector<ProcessedElement> &elements, double scale,
+		double rotation_degrees,
+		const std::function<bool(const std::pair<std::string, std::uint64_t> &)>
+				&standing);
 
 const std::vector<Landmark> &catalogue();
 bool sturdy(const world_editor::WorldEditor &editor, Block block);
@@ -133,9 +139,10 @@ std::vector<std::vector<std::pair<int, int>>> placement_regions(
 // Stamp one resolved landmark after ground generation.  Placement intentionally
 // uses the generic Sponge decoder rather than an exporter-specific writer.
 bool place(world_editor::WorldEditor &, const Placement &, double scale,
-		double rotation_degrees = 0.0);
+		double rotation_degrees = 0.0,
+		const std::vector<std::pair<int, int>> *neighbours_kept = nullptr);
 std::size_t place_all(world_editor::WorldEditor &, const PrescanResult &, double scale,
-		double rotation_degrees = 0.0);
+		double rotation_degrees = 0.0, const NeighbourColumns *neighbours_kept = nullptr);
 // Add validated, cached building-entry drawings to the ordinary landmark
 // placement plan so tile deferral and suppression use the same path.
 void add_entry_drawings(PrescanResult &, const std::vector<ProcessedElement> &,

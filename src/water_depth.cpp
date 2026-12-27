@@ -105,6 +105,122 @@ void chamfer_3_4_dt(std::vector<std::uint8_t> &d, std::size_t w, std::size_t h)
 		}
 }
 
+std::shared_ptr<const WaterRim> WaterRim::from_padded(
+		const std::vector<std::vector<std::uint8_t>> &grid, std::size_t pad,
+		std::size_t width, std::size_t height)
+{
+	const std::size_t padded_height = grid.size();
+	const std::size_t padded_width = padded_height ? grid.front().size() : 0;
+	if (pad == 0 || width < 2 || height < 2 ||
+			pad > (std::numeric_limits<std::size_t>::max() - width) / 2 ||
+			pad > (std::numeric_limits<std::size_t>::max() - height) / 2 ||
+			padded_width < width + 2 * pad || padded_height < height + 2 * pad ||
+			padded_width > std::numeric_limits<std::size_t>::max() / padded_height)
+		return {};
+	for (const auto &row : grid)
+		if (row.size() != padded_width)
+			return {};
+	const std::size_t total = padded_width * padded_height;
+	const std::size_t ring_size = 2 * width + 2 * (height - 2);
+	std::vector<std::size_t> ring;
+	ring.reserve(ring_size);
+	for (std::size_t x = 0; x < width; ++x)
+		ring.push_back((pad * padded_width) + pad + x);
+	for (std::size_t x = 0; x < width; ++x)
+		ring.push_back(((pad + height - 1) * padded_width) + pad + x);
+	for (std::size_t z = 1; z + 1 < height; ++z)
+		ring.push_back((pad + z) * padded_width + pad);
+	for (std::size_t z = 1; z + 1 < height; ++z)
+		ring.push_back((pad + z) * padded_width + pad + width - 1);
+	const auto is_water = [&](std::size_t i) {
+		return grid[i / padded_width][i % padded_width] == land_cover::LC_WATER;
+	};
+	if (std::none_of(ring.begin(), ring.end(), is_water))
+		return {};
+
+	std::vector<std::uint8_t> dt(total, 0);
+	for (std::size_t z = 0; z < padded_height; ++z)
+		for (std::size_t x = 0; x < padded_width; ++x)
+			if (grid[z][x] == land_cover::LC_WATER)
+				dt[z * padded_width + x] = std::numeric_limits<std::uint8_t>::max();
+	chamfer_3_4_dt(dt, padded_width, padded_height);
+
+	std::unordered_map<std::size_t, std::size_t> ring_slot;
+	ring_slot.reserve(ring.size());
+	for (std::size_t slot = 0; slot < ring.size(); ++slot)
+		ring_slot.emplace(ring[slot], slot);
+	auto result = std::make_shared<WaterRim>();
+	result->width_ = width;
+	result->height_ = height;
+	result->dist_.resize(ring.size());
+	result->body_.assign(ring.size(), 0);
+	for (std::size_t slot = 0; slot < ring.size(); ++slot)
+		result->dist_[slot] = dt[ring[slot]];
+
+	std::vector<std::uint64_t> seen((total + 63) / 64, 0);
+	const auto was_seen = [&](std::size_t i) {
+		return ((seen[i >> 6] >> (i & 63U)) & 1ULL) != 0;
+	};
+	const auto mark_seen = [&](std::size_t i) { seen[i >> 6] |= 1ULL << (i & 63U); };
+	for (const auto start : ring) {
+		if (dt[start] == 0 || was_seen(start))
+			continue;
+		std::uint8_t reach = 0;
+		std::vector<std::size_t> members;
+		std::vector<std::size_t> frontier{start};
+		mark_seen(start);
+		while (!frontier.empty()) {
+			const auto i = frontier.back();
+			frontier.pop_back();
+			reach = std::max(reach, dt[i]);
+			if (const auto slot = ring_slot.find(i); slot != ring_slot.end())
+				members.push_back(slot->second);
+			const std::size_t x = i % padded_width;
+			const std::size_t z = i / padded_width;
+			const auto visit = [&](std::size_t n) {
+				if (dt[n] != 0 && !was_seen(n)) {
+					mark_seen(n);
+					frontier.push_back(n);
+				}
+			};
+			if (x > 0)
+				visit(i - 1);
+			if (x + 1 < padded_width)
+				visit(i + 1);
+			if (z > 0)
+				visit(i - padded_width);
+			if (z + 1 < padded_height)
+				visit(i + padded_width);
+		}
+		for (const auto slot : members)
+			result->body_[slot] = reach;
+	}
+	return result;
+}
+
+std::optional<std::pair<std::uint8_t, std::uint8_t>> WaterRim::at(int x, int z) const
+{
+	if (x < 0 || z < 0 || static_cast<std::size_t>(x) >= width_ ||
+			static_cast<std::size_t>(z) >= height_)
+		return std::nullopt;
+	const std::size_t ux = static_cast<std::size_t>(x);
+	const std::size_t uz = static_cast<std::size_t>(z);
+	std::size_t slot = 0;
+	if (uz == 0)
+		slot = ux;
+	else if (uz == height_ - 1)
+		slot = width_ + ux;
+	else if (ux == 0)
+		slot = 2 * width_ + uz - 1;
+	else if (ux == width_ - 1)
+		slot = 2 * width_ + (height_ - 2) + uz - 1;
+	else
+		return std::nullopt;
+	if (dist_[slot] == 0)
+		return std::nullopt;
+	return std::pair{dist_[slot], body_[slot]};
+}
+
 std::pair<int, int> grid_span_to_block_span(std::size_t grid_lo, std::size_t grid_hi,
 		std::size_t world_dim, std::size_t grid_dim)
 {
@@ -167,7 +283,9 @@ int polygon_local_max(std::uint16_t component_max_units)
 		return 3;
 	if (component_max_units < 75)
 		return 4;
-	return 6;
+	if (component_max_units < OPEN_WATER_UNITS)
+		return RIVER_MAX_DEPTH;
+	return MAX_WATER_DEPTH;
 }
 
 int depth_from_dt(
@@ -177,10 +295,11 @@ int depth_from_dt(
 		return 0;
 	const int local_max = polygon_local_max(component_max_units);
 	const double dist_blocks = (dt_eff - static_cast<double>(SHOAL_DT_UNITS)) / 3.0;
-	const double span = component_max_units < 21   ? 6.
-						: component_max_units < 45 ? 12.
-						: component_max_units < 75 ? 20.
-												   : 35.;
+	const double span = component_max_units < 21				 ? 6.
+						: component_max_units < 45				 ? 12.
+						: component_max_units < 75				 ? 20.
+						: component_max_units < OPEN_WATER_UNITS ? 35.
+																 : 75.;
 	const double depth = local_max * std::sqrt(std::clamp(dist_blocks / span, 0., 1.));
 	return std::clamp(
 			static_cast<int>(round_depth ? std::round(depth) : std::floor(depth)), 0,
@@ -712,7 +831,7 @@ std::vector<BoreCrossing> bore_crossings(
 		const double dt_eff = static_cast<double>(near_) * ratio + 2.0;
 		int depth = 0;
 		for (const std::uint16_t tier : {std::uint16_t{0}, std::uint16_t{21},
-					 std::uint16_t{45}, std::uint16_t{75}})
+					 std::uint16_t{45}, std::uint16_t{75}, OPEN_WATER_UNITS})
 			depth = std::max(depth, depth_from_dt(dt_eff, tier));
 		depth = carve.crossing(depth);
 		result.push_back({depth, lowest[k]});
@@ -775,13 +894,20 @@ BigWaterField compute_big_water_field(
 				<< "Warning: water area too large for depth carving; rendering flat water\n";
 		return {};
 	}
+	const auto rim = editor.get_ground() ? editor.get_ground()->water_rim : nullptr;
+	const bool rim_fits = rim && rim->fits(static_cast<std::size_t>(max_x - min_x + 1),
+										 static_cast<std::size_t>(max_z - min_z + 1));
 
 	std::vector<std::uint8_t> dt(total, 0);
 	for (int z = smin_z; z <= smax_z; ++z) {
 		const auto row = static_cast<std::size_t>(z - smin_z) * sw;
 		for (int x = smin_x; x <= smax_x; ++x) {
-			if (editor.is_lc_water(x, z))
-				dt[row + static_cast<std::size_t>(x - smin_x)] = DT_MAX;
+			if (editor.is_lc_water(x, z)) {
+				const auto rim_cell =
+						rim_fits ? rim->at(x - min_x, z - min_z) : std::nullopt;
+				dt[row + static_cast<std::size_t>(x - smin_x)] =
+						rim_cell ? rim_cell->first : DT_MAX;
+			}
 		}
 	}
 	chamfer_3_4_dt(dt, sw, sh);
@@ -820,6 +946,12 @@ BigWaterField compute_big_water_field(
 			for (auto c : cur) {
 				const auto idx = static_cast<std::size_t>(c);
 				comp_max = std::max(comp_max, dt[idx]);
+				if (rim_fits) {
+					const int x = smin_x + static_cast<int>(idx % sw);
+					const int z = smin_z + static_cast<int>(idx / sw);
+					if (const auto rim_cell = rim->at(x - min_x, z - min_z))
+						comp_max = std::max(comp_max, rim_cell->second);
+				}
 				neighbors(idx, [&](std::size_t n) {
 					if (dt[n] != 0 && !bit_get(visited, n)) {
 						bit_set(visited, n);
