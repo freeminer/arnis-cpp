@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <iostream>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -213,34 +214,50 @@ const Model &model(std::string_view id)
 		if (const auto found = models.find(key); found != models.end())
 			return *found->second;
 	}
-	const auto root = model_dir();
-	auto value = std::make_shared<Model>();
-	value->id = key;
-	const auto meta = read_json(root / (key + ".meta.json"));
-	const auto &java = meta.at("java");
-	value->meta.centre = json_vec3(java.at("centre"));
-	value->meta.scale = java.at("scale").get<double>();
-	value->meta.bounds = {
-			json_vec3(meta.at("bounds").at(0)), json_vec3(meta.at("bounds").at(1))};
-	const auto &texture_size = meta.at("texture");
-	value->meta.texture = {texture_size.at(0).get<std::uint32_t>(),
-			texture_size.at(1).get<std::uint32_t>()};
-	for (auto it = meta.at("bones").begin(); it != meta.at("bones").end(); ++it)
-		value->meta.bones.emplace(it.key(), json_vec3(it.value()));
-	value->brake = std::filesystem::is_regular_file(root / (key + "_brake.java.json"));
-	value->parked = std::filesystem::is_regular_file(root / (key + "_parked.java.json"));
-	value->gear_up = std::filesystem::is_regular_file(root / (key + "_up.java.json"));
-	value->geometry = read_json(root / (key + ".geo.json"));
-	value->java = read_json(root / (key + ".java.json"));
-	if (value->brake)
-		value->brake_java = read_json(root / (key + "_brake.java.json"));
-	if (value->parked)
-		value->parked_java = read_json(root / (key + "_parked.java.json"));
-	if (value->gear_up)
-		value->up_java = read_json(root / (key + "_up.java.json"));
-	std::lock_guard lock(model_mutex);
-	const auto [entry, inserted] = models.emplace(key, value);
-	return inserted ? *value : *entry->second;
+	try {
+		const auto root = model_dir();
+		auto value = std::make_shared<Model>();
+		value->id = key;
+		const auto meta = read_json(root / (key + ".meta.json"));
+		const auto &java = meta.at("java");
+		value->meta.centre = json_vec3(java.at("centre"));
+		value->meta.scale = java.at("scale").get<double>();
+		value->meta.bounds = {
+				json_vec3(meta.at("bounds").at(0)), json_vec3(meta.at("bounds").at(1))};
+		const auto &texture_size = meta.at("texture");
+		value->meta.texture = {texture_size.at(0).get<std::uint32_t>(),
+				texture_size.at(1).get<std::uint32_t>()};
+		for (auto it = meta.at("bones").begin(); it != meta.at("bones").end(); ++it)
+			value->meta.bones.emplace(it.key(), json_vec3(it.value()));
+		value->brake =
+				std::filesystem::is_regular_file(root / (key + "_brake.java.json"));
+		value->parked =
+				std::filesystem::is_regular_file(root / (key + "_parked.java.json"));
+		value->gear_up = std::filesystem::is_regular_file(root / (key + "_up.java.json"));
+		value->geometry = read_json(root / (key + ".geo.json"));
+		value->java = read_json(root / (key + ".java.json"));
+		if (value->brake)
+			value->brake_java = read_json(root / (key + "_brake.java.json"));
+		if (value->parked)
+			value->parked_java = read_json(root / (key + "_parked.java.json"));
+		if (value->gear_up)
+			value->up_java = read_json(root / (key + "_up.java.json"));
+		std::lock_guard lock(model_mutex);
+		const auto [entry, inserted] = models.emplace(key, value);
+		return inserted ? *value : *entry->second;
+	} catch (const std::bad_alloc &) {
+		throw;
+	} catch (const std::exception &error) {
+		// Vehicle packs are optional. A missing or malformed model must not abort
+		// world generation; return an unavailable model and report each ID once.
+		static const Model unavailable;
+		static std::set<std::string> reported;
+		std::lock_guard lock(model_mutex);
+		if (reported.insert(key).second)
+			std::cerr << "Warning: vehicle model " << key
+					  << " unavailable: " << error.what() << '\n';
+		return unavailable;
+	}
 }
 
 std::vector<std::string> model_ids()
@@ -416,41 +433,53 @@ nlohmann::json bedrock_geometry(std::string_view model_name, std::string_view id
 
 std::vector<std::uint8_t> texture(const Look &look, bool bedrock)
 {
-	const auto image = decode(look.model);
-	if (image->image.size() != image->mask.size())
+	try {
+		const auto image = decode(look.model);
+		if (image->image.size() != image->mask.size())
+			return {};
+		auto pixels = image->image;
+		std::array<std::array<std::array<std::uint8_t, 3>, 256>, 5> shades{};
+		const auto &palette = paint_table();
+		for (std::size_t slot = 0; slot < look.colours.size(); ++slot) {
+			const auto paint = palette.find(look.colours[slot]);
+			if (paint == palette.end())
+				throw std::runtime_error("no paint for " + look.colours[slot]);
+			for (unsigned k = 0; k < 256; ++k)
+				shades[slot][k] = shade(paint->second, double(k) / 127.5 - 1.0);
+		}
+		for (std::size_t i = 0; i < pixels.size(); i += 4) {
+			const auto slot = image->mask[i];
+			const auto amount = image->mask[i + 1];
+			const auto flags = image->mask[i + 2];
+			const auto used = image->mask[i + 3];
+			if (used == 0) {
+				pixels[i] = pixels[i + 1] = pixels[i + 2] = pixels[i + 3] = 0;
+				continue;
+			}
+			if (slot >= 1 && slot <= 5) {
+				const auto &rgb = shades[slot - 1][amount];
+				pixels[i] = rgb[0];
+				pixels[i + 1] = rgb[1];
+				pixels[i + 2] = rgb[2];
+				pixels[i + 3] = 255;
+			} else {
+				pixels[i + 3] = 255;
+			}
+			if (bedrock && (flags & LIT))
+				pixels[i + 3] = 0;
+		}
+		return encode_rgba(image->width, image->height, pixels);
+	} catch (const std::bad_alloc &) {
+		throw;
+	} catch (const std::exception &error) {
+		static std::mutex warning_mutex;
+		static std::set<std::string> reported;
+		std::lock_guard lock(warning_mutex);
+		if (reported.insert(look.model).second)
+			std::cerr << "Warning: vehicle texture " << look.model
+					  << " unavailable: " << error.what() << '\n';
 		return {};
-	auto pixels = image->image;
-	std::array<std::array<std::array<std::uint8_t, 3>, 256>, 5> shades{};
-	const auto &palette = paint_table();
-	for (std::size_t slot = 0; slot < look.colours.size(); ++slot) {
-		const auto paint = palette.find(look.colours[slot]);
-		if (paint == palette.end())
-			throw std::runtime_error("no paint for " + look.colours[slot]);
-		for (unsigned k = 0; k < 256; ++k)
-			shades[slot][k] = shade(paint->second, double(k) / 127.5 - 1.0);
 	}
-	for (std::size_t i = 0; i < pixels.size(); i += 4) {
-		const auto slot = image->mask[i];
-		const auto amount = image->mask[i + 1];
-		const auto flags = image->mask[i + 2];
-		const auto used = image->mask[i + 3];
-		if (used == 0) {
-			pixels[i] = pixels[i + 1] = pixels[i + 2] = pixels[i + 3] = 0;
-			continue;
-		}
-		if (slot >= 1 && slot <= 5) {
-			const auto &rgb = shades[slot - 1][amount];
-			pixels[i] = rgb[0];
-			pixels[i + 1] = rgb[1];
-			pixels[i + 2] = rgb[2];
-			pixels[i + 3] = 255;
-		} else {
-			pixels[i + 3] = 255;
-		}
-		if (bedrock && (flags & LIT))
-			pixels[i + 3] = 0;
-	}
-	return encode_rgba(image->width, image->height, pixels);
 }
 
 std::uint64_t atlas_px(const std::vector<Look> &looks)
@@ -459,7 +488,10 @@ std::uint64_t atlas_px(const std::vector<Look> &looks)
 	std::uint64_t pixels = 0;
 	for (const auto &look : looks)
 		if (seen.emplace(look.model, look.livery).second) {
-			const auto size = model(look.model).meta.texture;
+			const auto &loaded = model(look.model);
+			if (loaded.id.empty())
+				continue;
+			const auto size = loaded.meta.texture;
 			pixels += std::uint64_t(size[0]) * size[1];
 		}
 	return pixels;
@@ -487,6 +519,8 @@ std::vector<PackFile> java_pack(
 	std::vector<PackFile> out;
 	for (const auto &[id, entries] : by_model) {
 		const auto &base = model(id);
+		if (base.id.empty())
+			continue;
 		const std::string first_texture = colour_texture_name(*entries.front());
 		auto add_model = [&](std::string suffix, nlohmann::json json) {
 			json["textures"] = {{"t", first_texture}, {"particle", first_texture}};
@@ -501,17 +535,17 @@ std::vector<PackFile> java_pack(
 		if (base.brake)
 			add_text(out, "assets/arnis/items/vehicle/" + id + "_brake.json",
 					json_bytes(item_definition(item_definition_model(id + "_brake"))));
-		if (std::any_of(entries.begin(), entries.end(), parks)) {
-			if (!base.parked)
-				throw std::runtime_error(
-						"vehicle model " + id + " has no parked variant");
+		if (base.parked && std::any_of(entries.begin(), entries.end(), parks)) {
 			add_model("_parked", base.parked_java);
 		}
 		for (const auto *look : entries) {
 			const auto name = look->name();
 			const auto texture_id = colour_texture_name(*look);
+			auto image = texture(*look);
+			if (image.empty())
+				continue;
 			out.push_back({"assets/arnis/textures/block/vehicle/" + name + ".png",
-					texture(*look)});
+					std::move(image)});
 			auto child = [&](std::string suffix, std::string parent) {
 				const nlohmann::json json{{"parent", std::move(parent)},
 						{"textures", {{"t", texture_id}, {"particle", texture_id}}}};
@@ -529,7 +563,7 @@ std::vector<PackFile> java_pack(
 				add_text(out, "assets/arnis/items/vehicle/" + name + "_up.json",
 						json_bytes(item_definition(item_definition_model(up_parent))));
 			}
-			if (parks(look)) {
+			if (base.parked && parks(look)) {
 				child("_parked", item_definition_model(id + "_parked"));
 				add_text(out, "assets/arnis/items/vehicle/" + name + "_parked.json",
 						json_bytes(item_definition(

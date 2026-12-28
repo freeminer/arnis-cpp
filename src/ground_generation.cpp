@@ -1076,9 +1076,17 @@ std::pair<Block, Block> natural_surface_palette(WorldEditor &editor, int x, int 
 			}
 		if (neighboring_bare == 0)
 			return {GRASS_BLOCK, DIRT};
-		if (ground_noise(x, z, 6, SALT_BARE_EARTH) < .45)
+		if (ground_noise(x, z, 6, SALT_BARE_EARTH) < .45) {
+			const double shape = terrain_surface::hollow_shape(
+					editor.ground ? editor.ground->convexity(editor.ground_point(x, z))
+								  : 0.0);
+			if (shape < -.5)
+				return terrain_surface::bare_rock_palette(x, z);
+			if (shape > .35)
+				return {climate::speckle(GRAVEL, x, z), STONE};
 			return {COARSE_DIRT, DIRT};
-		return terrain_surface::bare_rock_palette(x, z, rock);
+		}
+		return terrain_surface::bare_rock_palette(x, z);
 	}
 	if (cover == land_cover::LC_WETLAND || cover == land_cover::LC_MANGROVES)
 		return {MUD, DIRT};

@@ -5,6 +5,9 @@
 #include "fortifications.h"
 #include "world_editor.h"
 #include "highways.h"
+#include "landuse.h"
+#include "sport_pitches.h"
+#include "../land_cover/land_cover.h"
 #include "../strict_parse.h"
 #include "../unicode_text.h"
 
@@ -21,6 +24,8 @@
 #include <memory>
 #include <string_view>
 #include <unordered_set>
+#include <set>
+#include <map>
 
 #include "../../../arnis_adapter.h"
 #include "bridges.h"
@@ -89,6 +94,7 @@ struct RoadSegment
 
 struct RoadClearance::Impl
 {
+	std::set<std::tuple<std::uint64_t, int, int>> country;
 	std::shared_ptr<const CoordinateBitmap> roads;
 	std::vector<RoadSegment> segments;
 	std::unordered_map<RoadBucket, std::vector<std::uint32_t>, RoadBucketHash> buckets;
@@ -552,7 +558,7 @@ struct BarrierTrace
 };
 struct BarrierStyle
 {
-	Block material{block_definitions::COBBLESTONE_WALL};
+	Block material{block_definitions::IRON_BARS};
 	int height{2};
 	bool crosses_roads{false};
 	bool spaced{false};
@@ -566,61 +572,132 @@ BarrierStyle barrier_style(const tags_t &tags)
 		return style;
 	}
 	const auto type = tags.get("barrier");
+	const auto fence = tags.get("fence_type");
+	const auto material = tags.get("material");
+	const auto wall = tags.contains("wall") ? tags.get("wall") : fence;
+	const auto one_of = [](const std::string &value,
+								const std::initializer_list<const char *> &options) {
+		return std::any_of(options.begin(), options.end(),
+				[&](const char *option) { return value == option; });
+	};
+	const bool secured = tags.contains("power") || tags.contains("aeroway") ||
+						 tags.contains("military") || tags.contains("telecom") ||
+						 tags.get("landuse") == "military" ||
+						 tags.get("amenity") == "prison";
+	auto bollard = [&]() -> Block {
+		const auto color = tags.get("colour");
+		if (material == "wood")
+			return block_definitions::OAK_FENCE;
+		if (one_of(color, {"black", "darkgrey", "darkgray", "#555555"}))
+			return block_definitions::POLISHED_DEEPSLATE_WALL;
+		if (color == "white")
+			return block_definitions::DIORITE_WALL;
+		if (material == "stone" || material == "sandstone")
+			return block_definitions::STONE_BRICK_WALL;
+		return block_definitions::ANDESITE_WALL;
+	};
 	auto set = [&](const Block &block, int height) {
 		style.material = block;
 		style.height = height;
 	};
 	if (type == "bollard") {
-		set(block_definitions::COBBLESTONE_WALL, 1);
+		set(bollard(), 1);
 		style.crosses_roads = true;
+		style.spaced = true;
+	} else if (type == "chain") {
+		set(bollard(), 1);
 		style.spaced = true;
 	} else if (type == "kerb" || type == "ditch") {
 		style.height = 0;
 	} else if (type == "hedge") {
 		set(block_definitions::OAK_LEAVES, 2);
 	} else if (type == "fence") {
-		const auto fence_type = tags.get("fence_type");
-		if (fence_type == "railing" || fence_type == "bars" || fence_type == "krest")
-			set(block_definitions::STONE_BRICK_WALL, 1);
-		else if (fence_type == "chain_link" || fence_type == "metal" ||
-				 fence_type == "wire" || fence_type == "barbed_wire" ||
-				 fence_type == "corrugated_metal" || fence_type == "electric" ||
-				 fence_type == "metal_bars")
-			set(block_definitions::STONE_BRICK_WALL, 2);
-		else if (fence_type == "slatted" || fence_type == "paling")
+		if (one_of(fence, {"railing", "krest", "wire", "barbed_wire", "electric"}))
+			set(block_definitions::IRON_BARS, 1);
+		else if (one_of(fence,
+						 {"chain_link", "metal", "bars", "metal_bars", "steel", "iron",
+								 "wrought_iron", "wire_mesh", "mesh", "net", "security"}))
+			set(block_definitions::IRON_BARS, 2);
+		else if (one_of(fence,
+						 {"slatted", "paling", "picket", "split_rail", "post_and_rail",
+								 "pole", "ranch", "knee_rail", "roundpole"}))
 			set(block_definitions::OAK_FENCE, 1);
-		else if (fence_type == "wood" || fence_type == "split_rail" ||
-				 fence_type == "panel" || fence_type == "pole")
+		else if (one_of(fence, {"wood", "panel", "trellis_work", "bamboo", "wattle"}))
 			set(block_definitions::OAK_FENCE, 2);
-		else if (fence_type == "concrete" || fence_type == "stone")
+		else if (fence == "concrete" || fence == "stone")
 			set(block_definitions::STONE_BRICK_WALL, 2);
-		else if (fence_type == "glass")
+		else if (fence == "corrugated_metal")
+			set(block_definitions::LIGHT_GRAY_CONCRETE, 2);
+		else if (fence == "glass")
 			set(block_definitions::GLASS, 1);
-	} else if (type == "wall" || type == "city_wall") {
+		else if (!tags.contains("material") && !secured)
+			set(block_definitions::IRON_BARS, 1);
+	} else if (type == "city_wall") {
 		set(tags.get("fence_type") == "glass" ? block_definitions::GLASS
 											  : block_definitions::STONE_BRICK_WALL,
 				3);
-	} else if (type == "retaining_wall" || type == "guard_rail" || type == "handrail" ||
-			   type == "cable_barrier") {
+	} else if (type == "wall") {
+		if (wall == "glass")
+			set(block_definitions::GLASS, 3);
+		else if (wall == "dry_stone")
+			set(block_definitions::COBBLESTONE_WALL, 1);
+		else if (wall == "noise_barrier")
+			set(block_definitions::LIGHT_GRAY_CONCRETE, 3);
+		else if (one_of(wall, {"brick", "bricks"}))
+			set(block_definitions::BRICK, 2);
+		else if (one_of(wall, {"concrete", "concrete_block", "flood_wall", "seawall"}))
+			set(block_definitions::LIGHT_GRAY_CONCRETE, 2);
+		else if (wall == "jersey_barrier")
+			set(block_definitions::LIGHT_GRAY_CONCRETE, 1);
+		else if (wall == "gabion")
+			set(block_definitions::COBBLESTONE, 2);
+		else if (one_of(wall, {"paling", "picket", "slatted", "wattle", "bamboo"}))
+			set(block_definitions::OAK_FENCE, 2);
+		else if (material == "glass")
+			set(block_definitions::GLASS, 3);
+		else
+			set(block_definitions::STONE_BRICK_WALL, 2);
+	} else if (type == "retaining_wall") {
 		set(block_definitions::STONE_BRICK_WALL, 1);
+	} else if (one_of(type, {"guard_rail", "handrail", "cable_barrier"})) {
+		set(block_definitions::IRON_BARS, 1);
 	} else if (type == "jersey_barrier") {
 		set(block_definitions::LIGHT_GRAY_CONCRETE, 1);
 		style.crosses_roads = true;
 	} else if (type == "block") {
 		set(block_definitions::STONE, 1);
 		style.crosses_roads = true;
+	} else if (type == "log") {
+		set(block_definitions::OAK_LOG, 1);
+	} else if (type == "rock" || type == "debris") {
+		set(block_definitions::COBBLESTONE, 1);
 	}
-	const auto material = tags.get("material");
-	if (material == "brick")
+	if (one_of(type, {"bollard", "chain", "hedge", "log", "rock", "debris"}))
+		return style;
+	const bool open_wall =
+			one_of(tags.get("wall"), {"paling", "picket", "slatted", "wattle", "bamboo"});
+	const bool closed =
+			(one_of(type, {"wall", "city_wall", "retaining_wall"}) && !open_wall) ||
+			one_of(type, {"block", "jersey_barrier"}) || fence == "corrugated_metal";
+	if (one_of(material, {"brick", "bricks"}))
 		style.material = block_definitions::BRICK;
-	else if (material == "concrete")
+	else if (one_of(material, {"concrete", "reinforced_concrete"}))
 		style.material = block_definitions::LIGHT_GRAY_CONCRETE;
-	else if (material == "metal")
-		style.material = block_definitions::STONE_BRICK_WALL;
-	else if (material == "wood")
-		style.material = block_definitions::OAK_FENCE;
+	else if (one_of(material, {"metal", "steel", "iron", "wrought_iron", "metal_bars",
+									  "aluminium"}))
+		style.material = closed ? block_definitions::LIGHT_GRAY_CONCRETE
+								: block_definitions::IRON_BARS;
+	else if (one_of(material, {"wood", "bamboo"}))
+		style.material =
+				closed ? block_definitions::OAK_PLANKS : block_definitions::OAK_FENCE;
 	else if (material == "glass")
 		style.material = block_definitions::GLASS;
+	else if (material == "sandstone")
+		style.material = block_definitions::SANDSTONE_WALL;
+	else if (material == "granite")
+		style.material = block_definitions::ANDESITE_WALL;
+	else if (!closed && one_of(material, {"stone", "limestone", "masonry"}))
+		style.material = block_definitions::STONE_BRICK_WALL;
 	return style;
 }
 
@@ -824,6 +901,83 @@ void place_barrier_gate(WorldEditor &editor, int x, int y, int z, bool along_x)
 }
 } // namespace
 
+RoadClearance RoadClearance::with_settings(const std::vector<ProcessedElement> &elements,
+		const world_editor::WorldEditor &editor, const XZBBox &clip) const
+{
+	auto result = std::make_shared<Impl>(*impl_);
+	const auto plain = [](const tags_t &tags) {
+		const bool secured = tags.contains("power") || tags.contains("aeroway") ||
+				tags.contains("military") || tags.contains("telecom") ||
+				tags.get("landuse") == "military" || tags.get("amenity") == "prison";
+		return tags.get("barrier") == "fence" && !tags.contains("fence_type") &&
+				!tags.contains("material") && !secured;
+	};
+	if (std::none_of(elements.begin(), elements.end(), [&](const auto &element) {
+			return element.is_way() && plain(element.tags());
+		}))
+		return RoadClearance(std::move(result));
+	CoarseMask town(clip), country(clip), homes(clip);
+	const auto one_of = [](const std::string &value, std::initializer_list<const char *> options) {
+		return std::any_of(options.begin(), options.end(), [&](const char *v) { return value == v; });
+	};
+	landuse::area_spans(elements, clip, [&](const tags_t &t, bool) {
+		const auto leisure = t.get("leisure");
+		const bool court = (leisure == "pitch" || leisure == "track") &&
+				t.get("surface") != "sand" && sport_pitches::default_surface(t) != block_definitions::SAND;
+		return court || one_of(leisure, {"park", "garden", "playground", "sports_centre", "stadium"}) ||
+				one_of(t.get("landuse"), {"industrial", "commercial", "retail", "railway", "construction", "cemetery", "education", "military"}) ||
+				one_of(t.get("amenity"), {"school", "kindergarten", "university", "college", "hospital", "prison"}) ||
+				one_of(t.get("power"), {"substation", "plant", "generator"}) ||
+				one_of(t.get("aeroway"), {"aerodrome", "heliport", "apron"}) ||
+				one_of(t.get("man_made"), {"works", "wastewater_plant", "water_works"}) || t.contains("military");
+	}, [&](int x0, int x1, int z) { town.set_span(x0, x1, z); });
+	landuse::area_spans(elements, clip, [&](const tags_t &t, bool) {
+		return t.get("leisure") == "golf_course" ||
+				one_of(t.get("landuse"), {"farmland", "farmyard", "meadow", "orchard", "vineyard", "forest"}) ||
+				one_of(t.get("natural"), {"beach", "dune", "sand", "heath", "scrub", "grassland", "wood", "wetland"});
+	}, [&](int x0, int x1, int z) { country.set_span(x0, x1, z); });
+	landuse::area_spans(elements, clip, [](const tags_t &t, bool) { return t.get("landuse") == "residential"; },
+			[&](int x0, int x1, int z) { homes.set_span(x0, x1, z); });
+	const auto rural = [&](int x, int z) {
+		if (town.contains(x, z)) return false;
+		if (country.contains(x, z)) return true;
+		const auto cover = editor.cover_class(x, z);
+		if (homes.contains(x, z) || cover == 0 || cover == land_cover::LC_BUILT_UP) return false;
+		for (int r : {8, 24, 40, 56, 76, 96})
+			for (int a = -1; a <= 1; ++a)
+				for (int b = -1; b <= 1; ++b)
+					if (editor.on_wall_footprint(x + a * r, z + b * r)) return false;
+		return true;
+	};
+	const auto floor16 = [](int v) { const int q = v / 16; return q - (v % 16 < 0); };
+	for (const auto &element : elements) {
+		if (!element.is_way() || !plain(element.tags())) continue;
+		const auto &way = element.as_way();
+		const auto trace = trace_barrier(way, 1.0, false);
+		std::map<std::pair<int, int>, int> votes;
+		for (std::size_t i = 0; i < trace.cells.size(); ++i) {
+			const auto [x, z] = trace.cells[i];
+			const auto [dx, dz] = trace.directions[i];
+			if ((std::abs(dx) >= std::abs(dz) ? x : z) % 4 != 0) continue;
+			int vote = 0;
+			for (float side : {-4.f, 4.f})
+				vote += rural(x + static_cast<int>(-dz * side), z + static_cast<int>(dx * side)) ? 1 : -1;
+			for (int gx = floor16(x - 8); gx <= floor16(x + 8); ++gx)
+				for (int gz = floor16(z - 8); gz <= floor16(z + 8); ++gz)
+					votes[{gx, gz}] += vote;
+		}
+		for (const auto &[cell, vote] : votes)
+			if (vote > 0) result->country.emplace(way.id, cell.first, cell.second);
+	}
+	return RoadClearance(std::move(result));
+}
+
+bool RoadClearance::in_country(std::uint64_t way, int x, int z) const
+{
+	const auto floor16 = [](int v) { const int q = v / 16; return q - (v % 16 < 0); };
+	return impl_ && impl_->country.contains({way, floor16(x), floor16(z)});
+}
+
 void generate_barriers(world_editor::WorldEditor &editor, const ProcessedElement &element,
 		const bridges::BridgeSurfaceMap &bridge_surface, const RoadClearance &clearance,
 		const CoordinateBitmap &building_footprints)
@@ -923,16 +1077,27 @@ void generate_barriers(world_editor::WorldEditor &editor, const ProcessedElement
 			lift = rust_round_i32(std::max(0.0, *metres * scale));
 	const double height_scale = lift > 0 ? scale : 1.0;
 	int height = style.height;
+	std::optional<double> tagged_height;
 	if (const auto it = element.tags().find("height"); it != element.tags().end()) {
-		if (const auto metres = parse_min_height(it->second))
-			height = std::max(1, rust_round_i32(*metres * height_scale) - lift);
+		tagged_height = parse_min_height(it->second);
+		if (tagged_height)
+			height = std::max(1, rust_round_i32(*tagged_height * height_scale) - lift);
 	}
 	const bool hedge = style.material == block_definitions::OAK_LEAVES;
 	const bool joined =
 			connected_blocks::is_connectable(editor, style.material) && !style.spaced;
-	const bool capped =
-			height > 1 && !hedge && style.material != block_definitions::OAK_FENCE;
+	const bool masonry = !hedge && style.material != block_definitions::OAK_LOG &&
+						 style.material != block_definitions::OAK_FENCE &&
+						 style.material != block_definitions::SPRUCE_FENCE &&
+						 style.material != block_definitions::OAK_PLANKS &&
+						 style.material != block_definitions::IRON_BARS &&
+						 style.material != block_definitions::GLASS;
+	const bool capped = height > 1 && masonry;
+	const bool low = masonry && !style.spaced && lift == 0 && tagged_height &&
+					 *tagged_height * height_scale < .75;
 	const bool grounded = lift == 0;
+	const bool steps = grounded && height <= 2 && !style.spaced && !hedge &&
+					   way.tags.get("barrier") != "retaining_wall";
 	const auto trace = trace_barrier(way, scale, grounded);
 	std::vector<bool> on_deck(trace.cells.size(), false);
 	if (grounded && !bridge_surface.is_empty()) {
@@ -992,6 +1157,20 @@ void generate_barriers(world_editor::WorldEditor &editor, const ProcessedElement
 	};
 	const auto runs =
 			lay_out_barrier(trace, std::move(spots), style.spaced, joined, cost);
+	std::set<std::pair<int, int>> standing;
+	for (const auto &run : runs)
+		for (const auto &post : run)
+			standing.emplace(post.x, post.z);
+	const auto lone = [&](int x, int z) {
+		if (style.spaced || trace.cells.size() <= 2)
+			return false;
+		for (int dx = -1; dx <= 1; ++dx)
+			for (int dz = -1; dz <= 1; ++dz)
+				if ((dx != 0 || dz != 0) && (!joined || dx == 0 || dz == 0) &&
+						standing.contains({x + dx, z + dz}))
+					return false;
+		return true;
+	};
 	const bool floating = lift > 0;
 	// Rust measures every disconnected piece of one mapped floating barrier from
 	// the same lowest footing.  Computing this per run makes a single OSM way
@@ -1014,19 +1193,77 @@ void generate_barriers(world_editor::WorldEditor &editor, const ProcessedElement
 				cells.emplace_back(post.x, post.z);
 			bases = barrier_bases(editor, bridge_surface, cells);
 		}
+		std::vector<int> raised(run.size(), 0);
+		if (steps) {
+			std::vector<std::optional<int>> tops(run.size());
+			for (std::size_t i = 0; i < run.size(); ++i) {
+				if (!bases[i])
+					continue;
+				const auto &post = run[i];
+				const int base = *bases[i];
+				bool higher = false;
+				if (base == editor.get_absolute_y(post.x, 0, post.z))
+					for (int dx = -1; dx <= 1; ++dx)
+						for (int dz = -1; dz <= 1; ++dz)
+							if (!building_footprints.contains(post.x + dx, post.z + dz) &&
+									editor.get_absolute_y(post.x + dx, 0, post.z + dz) ==
+											base + 1)
+								higher = true;
+				tops[i] = base + int(higher);
+			}
+			const auto within = [](const auto &values, std::size_t reach, bool highest) {
+				auto result = values;
+				for (std::size_t i = 0; i < values.size(); ++i) {
+					if (!values[i])
+						continue;
+					for (std::size_t j = i > reach ? i - reach : 0;
+							j < std::min(values.size(), i + reach + 1); ++j)
+						if (values[j])
+							result[i] = highest ? std::max(*result[i], *values[j])
+												: std::min(*result[i], *values[j]);
+				}
+				return result;
+			};
+			const auto even = within(within(within(tops, 2, true), 4, false), 2, true);
+			for (std::size_t i = 0; i < run.size(); ++i)
+				if (even[i] && bases[i])
+					raised[i] = std::clamp(*even[i] - *bases[i], 0, 1);
+		}
 		for (std::size_t i = 0; i < run.size(); ++i) {
 			if (!bases[i])
 				continue;
-			editor.register_barrier(run[i].x, run[i].z);
 			if (run[i].gate)
 				continue;
 			const int x = run[i].x, z = run[i].z, base = *bases[i];
+			if (lone(x, z))
+				continue;
+			editor.register_barrier(x, z);
 			if (hedge && !editor.surface_is_sealed(x, z) &&
 					base == editor.get_absolute_y(x, 0, z))
 				editor.set_block_absolute(block_definitions::GRASS_BLOCK, x, base, z);
 			if (hedge)
 				editor.register_hedge(x, z);
-			for (int y = lift + 1; y <= lift + height; ++y) {
+			if (low) {
+				const Block slab =
+						style.material == block_definitions::BRICK
+								? block_definitions::BRICK_SLAB
+						: style.material == block_definitions::LIGHT_GRAY_CONCRETE
+								? block_definitions::SMOOTH_STONE_SLAB
+						: style.material == block_definitions::COBBLESTONE ||
+										style.material ==
+												block_definitions::COBBLESTONE_WALL
+								? block_definitions::COBBLESTONE_SLAB
+						: style.material == block_definitions::SANDSTONE_WALL
+								? block_definitions::CUT_SANDSTONE_SLAB
+						: style.material == block_definitions::ANDESITE_WALL
+								? block_definitions::ANDESITE_SLAB
+								: block_definitions::STONE_BRICK_SLAB;
+				if (raised[i])
+					editor.set_block_absolute(style.material, x, base + 1, z);
+				editor.set_block_absolute(slab, x, base + raised[i] + 1, z);
+				continue;
+			}
+			for (int y = lift + 1; y <= lift + height + raised[i]; ++y) {
 				if (joined)
 					connected_blocks::place_connected(
 							editor, style.material, x, base + y, z);
@@ -1035,7 +1272,7 @@ void generate_barriers(world_editor::WorldEditor &editor, const ProcessedElement
 			}
 			if (capped)
 				editor.set_block_absolute(block_definitions::STONE_BRICK_SLAB, x,
-						base + lift + height + 1, z);
+						base + lift + height + raised[i] + 1, z);
 		}
 		for (std::size_t i = 0; i < run.size(); ++i)
 			if (bases[i] && run[i].gate)
@@ -1090,8 +1327,8 @@ void generate_barrier_nodes(world_editor::WorldEditor &editor,
 	}
 	const std::string &val = it->second;
 	if (val == "bollard") {
-		place_barrier_node_block(
-				editor, node, bridge_surface, block_definitions::COBBLESTONE_WALL, 1);
+		place_barrier_node_block(editor, node, bridge_surface,
+				barrier_style(node.tags.read_view()).material, 1);
 	} else if (val == "stile" || val == "gate" || val == "swing_gate" ||
 			   val == "lift_gate") {
 		/* Future implementation for gates:

@@ -41,17 +41,55 @@ struct TreeCellHash
 
 bool is_log_block(Block block)
 {
-	const auto &logs = ground_decoration::wood_blocks();
-	return std::find(logs.begin(), logs.end(), block) != logs.end();
+	using namespace block_definitions;
+	// Do not cache this list: host block handles can be rebound during backend
+	// setup, and tests/library clients may supply them after first use.
+	return block == OAK_LOG || block == SPRUCE_LOG || block == BIRCH_LOG ||
+		   block == DARK_OAK_LOG || block == JUNGLE_LOG || block == ACACIA_LOG ||
+		   block == CHERRY_LOG || block == MANGROVE_LOG;
 }
 
 bool is_leaf_block(Block block)
 {
 	using namespace block_definitions;
-	static const std::array<Block, 9> leaves = {OAK_LEAVES, BIRCH_LEAVES, SPRUCE_LEAVES,
+	const std::array<Block, 9> leaves = {OAK_LEAVES, BIRCH_LEAVES, SPRUCE_LEAVES,
 			DARK_OAK_LEAVES, JUNGLE_LEAVES, ACACIA_LEAVES, CHERRY_LEAVES, MANGROVE_LEAVES,
 			AZALEA_LEAVES};
 	return std::find(leaves.begin(), leaves.end(), block) != leaves.end();
+}
+
+void cap_bare_logs(Schematic &schematic)
+{
+	std::vector<int> leaf_rows;
+	std::map<content_t, std::pair<std::size_t, Block>> counts;
+	std::set<std::tuple<int, int, int>> filled;
+	for (const auto &voxel : schematic.voxels) {
+		filled.emplace(voxel.x, voxel.y, voxel.z);
+		if (is_leaf_block(voxel.block)) {
+			leaf_rows.push_back(voxel.y);
+			auto &entry = counts[voxel.block.id()];
+			++entry.first;
+			entry.second = voxel.block;
+		}
+	}
+	if (leaf_rows.empty())
+		return;
+	const auto leaf = std::max_element(
+			counts.begin(), counts.end(), [](const auto &a, const auto &b) {
+				return std::pair{a.second.first, a.first} <
+					   std::pair{b.second.first, b.first};
+			})->second.second;
+	std::sort(leaf_rows.begin(), leaf_rows.end());
+	const int crown = leaf_rows[leaf_rows.size() / 10];
+	std::vector<Schematic::Voxel> caps;
+	for (const auto &voxel : schematic.voxels) {
+		const int above = int(voxel.y) + 1;
+		if (is_log_block(voxel.block) && voxel.y >= crown &&
+				above <= std::numeric_limits<std::int16_t>::max() &&
+				!filled.contains({voxel.x, above, voxel.z}))
+			caps.push_back({voxel.x, static_cast<std::int16_t>(above), voxel.z, leaf});
+	}
+	schematic.voxels.insert(schematic.voxels.end(), caps.begin(), caps.end());
 }
 
 void drop_stray_leaves(Schematic &schematic)
@@ -140,7 +178,6 @@ void drop_stray_leaves(Schematic &schematic)
 
 void finalize_tree_schematic(Schematic &schematic)
 {
-	schematic.voxels.shrink_to_fit();
 	if (!schematic.voxels.empty()) {
 		int min_y = schematic.voxels.front().y;
 		for (const auto &voxel : schematic.voxels)
@@ -148,6 +185,7 @@ void finalize_tree_schematic(Schematic &schematic)
 		if (min_y != 0)
 			for (auto &voxel : schematic.voxels)
 				voxel.y -= min_y;
+		cap_bare_logs(schematic);
 		schematic.height = 0;
 		std::set<std::pair<int, int>> leaf_columns;
 		for (const auto &voxel : schematic.voxels) {
@@ -157,6 +195,7 @@ void finalize_tree_schematic(Schematic &schematic)
 		}
 		schematic.leaf_columns = static_cast<std::uint32_t>(leaf_columns.size());
 	}
+	schematic.voxels.shrink_to_fit();
 	schematic.min_log_vy = schematic.height;
 	std::map<std::pair<std::int16_t, std::int16_t>, std::int16_t> lowest_wood;
 	for (const auto &voxel : schematic.voxels)
@@ -422,6 +461,23 @@ bool low_wood_clear(const world_editor::WorldEditor &editor, const Schematic &sc
 			return false;
 	}
 	return true;
+}
+
+bool wood_in(const Schematic &schem, unsigned rotation, int anchor_x, int anchor_z,
+		const std::function<bool(int, int)> &held)
+{
+	const bool quarter = (rotation & 1u) != 0;
+	const int fw = quarter ? schem.length : schem.width;
+	const int fl = quarter ? schem.width : schem.length;
+	const int cx = (fw - 1) / 2, cz = (fl - 1) / 2;
+	return std::any_of(schem.wood_columns.begin(), schem.wood_columns.end(),
+			[&](const auto &column) {
+				const auto [vx, vz, vy] = column;
+				(void)vy;
+				const auto [rx, rz] =
+						rotate_xz(vx, vz, schem.width, schem.length, rotation);
+				return held(anchor_x + rx - cx, anchor_z + rz - cz);
+			});
 }
 
 bool covers_any(const Schematic &schem, unsigned rotation, int anchor_x, int anchor_z,
@@ -701,11 +757,15 @@ bool place_schematic_tree(world_editor::WorldEditor &editor, const Schematic &s,
 		bool wrote = false;
 		if (log) {
 			const auto before = editor.get_block_with_properties_absolute(wx, wy, wz);
+			BlockWithProperties replacement{block};
+			if (before) {
+				// Keep the immutable Java-state and raw NBT payload together. Rebuilding
+				// from property_values() loses payloads that have no string properties.
+				replacement.properties = before->properties;
+				replacement.nbt_properties = before->nbt_properties;
+			}
 			wrote = editor.try_set_block_with_properties_absolute(
-					BlockWithProperties(
-							block, before ? before->property_values()
-										  : BlockWithProperties::Properties{}),
-					wx, wy, wz, std::nullopt, blacklist);
+					replacement, wx, wy, wz, std::nullopt, blacklist);
 			if (wrote && (!before || !is_log_block(before->block)))
 				wrote_wood.emplace_back(TreeVoxel{wx, wy, wz}, before);
 			cut |= !wrote;

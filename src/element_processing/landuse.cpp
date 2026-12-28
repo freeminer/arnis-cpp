@@ -13,6 +13,7 @@
 #include "tree.h"
 #include "bush.h"
 #include "construction_site.h"
+#include "highways.h"
 #include "../osm_parser.h"
 #include "world_editor.h"
 #include "../deterministic_rng.h"
@@ -270,6 +271,23 @@ std::optional<Block> military_ground(
 	return GRAVEL;
 }
 
+std::optional<Block> industrial_ground(
+		const WorldEditor &editor, biome::Climate climate_value, int x, int z)
+{
+	constexpr std::uint32_t salt = 0x9A2D1D05;
+	const auto bend = [&](std::uint32_t s) {
+		return static_cast<int>(
+				(ground_generation::value_noise_salted(x, z, 7, s) - .5) * 12.0);
+	};
+	const auto cover = editor.cover_class(x + bend(salt ^ 1), z + bend(salt ^ 2));
+	if (cover == land_cover::LC_TREE_COVER || cover == land_cover::LC_SHRUBLAND ||
+			cover == land_cover::LC_GRASSLAND || cover == land_cover::LC_CROPLAND)
+		return biome::climate_is_dry(climate_value) ? std::nullopt
+													: std::optional<Block>{GRASS_BLOCK};
+	const double n = ground_generation::ground_noise(x, z, 9, salt);
+	return n < .14 ? GRAVEL : n < .42 ? ANDESITE : STONE;
+}
+
 void plant_field_plot(
 		WorldEditor &editor, const field_texture::Plot &plot, Block surface, int x, int z)
 {
@@ -282,6 +300,13 @@ void plant_field_plot(
 	}
 }
 } // namespace
+
+void area_spans(const std::vector<ProcessedElement> &elements, const XZBBox &bbox,
+		const std::function<bool(const tags_t &, bool)> &pick,
+		const std::function<void(int, int, int)> &sink)
+{
+	garden_area_spans(elements, bbox, pick, sink);
+}
 
 void garden_areas(const std::vector<ProcessedElement> &elements, const XZBBox &bbox,
 		CoarseMask &grounds, CoarseMask &residential)
@@ -471,7 +496,7 @@ static void generate_landuse_area(WorldEditor &editor, ProcessedWay const &eleme
 		// outside both this editor's write bounds and its ownership rectangle;
 		// owned clip-margin cells still advance the deterministic material stream.
 		if (!editor.in_bounds(x, z) && !editor.owns(x, z)) {
-			if (landuse_tag == "industrial" || landuse_tag == "quarry")
+			if (landuse_tag == "quarry")
 				(void)rng.uniform(100);
 			continue;
 		}
@@ -493,15 +518,10 @@ static void generate_landuse_area(WorldEditor &editor, ProcessedWay const &eleme
 			actual_block = construction_site::ground_block(
 					x, z, construction_site::is_arid(climate));
 		} else if (landuse_tag == "industrial") {
-			// Industrial: primarily stone, with some stone bricks and smooth stone
-			int random_value = static_cast<int>(rng.uniform(100));
-			if (random_value < 70) {
-				actual_block = STONE;
-			} else if (random_value < 90) {
-				actual_block = STONE_BRICKS;
-			} else {
-				actual_block = SMOOTH_STONE;
-			}
+			const auto surface = industrial_ground(editor, climate, x, z);
+			if (!surface)
+				continue;
+			actual_block = *surface;
 		} else if (is_military) {
 			const auto surface = military_ground(editor, climate, x, z, military_rough);
 			if (!surface)
@@ -544,6 +564,8 @@ static void generate_landuse_area(WorldEditor &editor, ProcessedWay const &eleme
 			editor.set_block(actual_block, x, 0, z, std::optional<std::vector<Block>>(),
 					std::optional<std::vector<Block>>());
 		}
+		if (landuse_tag == "industrial" && actual_block == GRASS_BLOCK)
+			editor.mark_ground(GroundMark::Lawn, x, z);
 		const bool has_land_cover = editor.ground && editor.ground->has_land_cover();
 		const auto cover = has_land_cover ? editor.cover_class(x, z) : 0;
 		if (mown_land && !editor.surface_is_sealed(x, z) &&
@@ -864,6 +886,9 @@ void generate_place(WorldEditor &editor, ProcessedWay const &element, Args const
 		return;
 	}
 
+	const auto paving = element.tags.contains("surface")
+								? highways::square_paving(element.tags.get("surface"))
+								: std::span<const Block>{};
 	// Get the area using flood fill cache
 	const auto floor_area = flood_fill_cache.get_or_compute(element, args.timeout_ref());
 
@@ -871,8 +896,11 @@ void generate_place(WorldEditor &editor, ProcessedWay const &element, Args const
 	for (auto const &coord : *floor_area) {
 		int x = coord.first;
 		int z = coord.second;
-		editor.set_block(block_type, x, 0, z, std::optional<std::vector<Block>>(),
+		const Block block =
+				paving.empty() ? block_type : highways::paving_block(x, z, paving);
+		editor.set_block(block, x, 0, z, std::optional<std::vector<Block>>(),
 				std::optional<std::vector<Block>>());
+		editor.register_pedestrian(x, z);
 	}
 }
 

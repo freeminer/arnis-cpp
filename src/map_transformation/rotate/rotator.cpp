@@ -3,6 +3,7 @@
 #include "../../elevation/elevation.h"
 #include "../../survey/roofs.h"
 #include "../../rust_numeric.h"
+#include "../../strict_parse.h"
 
 #include <algorithm>
 #include <array>
@@ -137,23 +138,22 @@ std::optional<double> parse_compass_bearing_degrees(std::string_view value)
 		return 315.0;
 	if (lowered == "nnw")
 		return 337.5;
-	if (lowered.empty())
-		return std::nullopt;
-	char *end = nullptr;
-	const double degrees = std::strtod(lowered.c_str(), &end);
-	if (end != lowered.c_str() + lowered.size() || !std::isfinite(degrees))
+	const auto degrees = strict_parse::f64(lowered);
+	if (!degrees || !std::isfinite(*degrees))
 		return std::nullopt;
 	return degrees;
 }
 
 void rotate_bearing_tags(tags_t &tags, double angle_degrees)
 {
-	// These are absolute compass bearings. `direction` and
-	// `roof:orientation` are intentionally excluded: their consumers already
-	// account for model/map rotation or interpret them as a relative axis.
-	static constexpr std::array<std::string_view, 2> keys = {
-			"roof:direction", arnis::survey::roofs::DIRECTION_HINT};
+	// Bench direction is an absolute mapped bearing; most other uses of
+	// direction and roof:orientation are relative or rotated by their consumer.
+	const bool bench = tags.get("amenity") == "bench";
+	const std::array<std::string_view, 3> keys = {"roof:direction",
+			arnis::survey::roofs::DIRECTION_HINT, bench ? "direction" : ""};
 	for (const auto key : keys) {
+		if (key.empty())
+			continue;
 		auto it = tags.find(std::string(key));
 		if (it == tags.end())
 			continue;
@@ -229,7 +229,12 @@ void rotate_world(double angle_degrees, std::vector<ProcessedElement> &elements,
 		if (element.is_node()) {
 			auto &node = std::get<ProcessedNode>(element);
 			rotate_node(node, cx, cz, sin_r, cos_r);
-			rotate_bearing_tags(node.tags.mutable_view(), angle_degrees);
+			if (node.tags.contains("roof:direction") ||
+					node.tags.contains(
+							std::string(arnis::survey::roofs::DIRECTION_HINT)) ||
+					(node.tags.get("amenity") == "bench" &&
+							node.tags.contains("direction")))
+				rotate_bearing_tags(node.tags.mutable_view(), angle_degrees);
 		} else if (element.is_way()) {
 			auto &way = std::get<ProcessedWay>(element);
 			for (auto &node : way.nodes)

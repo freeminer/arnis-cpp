@@ -34,6 +34,9 @@ public:
 	Placement place(int x, int z, std::pair<float, float> direction, bool crosses_roads,
 			const CoordinateBitmap &buildings) const;
 	bool on_road(int x, int z) const;
+	RoadClearance with_settings(const std::vector<ProcessedElement> &elements,
+			const world_editor::WorldEditor &editor, const XZBBox &clip) const;
+	bool in_country(std::uint64_t way, int x, int z) const;
 
 private:
 	struct Impl;

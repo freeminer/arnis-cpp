@@ -69,7 +69,7 @@ void place_crossarm(WorldEditor &editor, int x, int top, int z, int ux, int uz)
 std::vector<int> wire_heights(
 		int start_y, int end_y, int max_sag, const std::vector<int> &need)
 {
-	const std::size_t last = std::max<std::size_t>(need.size() - 1, 1);
+	const std::size_t last = need.size() > 1 ? need.size() - 1 : 1;
 	const double rise = static_cast<double>(end_y) - start_y;
 	auto hung = [&](int sag) {
 		std::vector<int> result;
@@ -249,9 +249,9 @@ void generate_power(WorldEditor &editor, const ProcessedElement &element,
 					sx += node.x;
 					sz += node.z;
 				}
-				structures::windturbine::place(editor,
-						static_cast<int>(sx / element.nodes().size()),
-						static_cast<int>(sz / element.nodes().size()));
+				const auto count = static_cast<std::int64_t>(element.nodes().size());
+				structures::windturbine::place(editor, static_cast<int>(sx / count),
+						static_cast<int>(sz / count));
 			} else if (source != element.tags().end() && source->second == "solar" &&
 					   element.is_way() &&
 					   (element.tags().find("location") == element.tags().end() ||
@@ -466,11 +466,20 @@ void generate_power_tower_impl(WorldEditor &editor, int x, int z, int height)
 	editor.set_block_absolute(
 			LIGHTNING_ROD, x, base + height + 1, z, std::nullopt, std::nullopt);
 
+	// Extend the four feet to the terrain below the centre's elevation.
+	for (int dx : {-base_width, base_width}) {
+		for (int dz : {-base_width, base_width}) {
+			const int cx = x + dx, cz = z + dz;
+			for (int y = editor.get_ground_level(cx, cz) + 1; y <= base; ++y)
+				editor.set_block_absolute(
+						IRON_BLOCK, cx, y, cz, std::nullopt, std::nullopt);
+		}
+	}
+
 	// Concrete foundation at base
 	for (int dx = -3; dx <= 3; ++dx) {
 		for (int dz = -3; dz <= 3; ++dz) {
-			editor.set_block_absolute(
-					GRAY_CONCRETE, x + dx, base, z + dz, std::nullopt, std::nullopt);
+			editor.set_block(GRAY_CONCRETE, x + dx, 0, z + dz);
 		}
 	}
 }
@@ -532,17 +541,10 @@ void generate_power_pole_impl(
 		editor.set_block(pole_block, x, y, z, std::nullopt, std::nullopt);
 	}
 
-	// Cross-arm at top (perpendicular beam for wires)
-	int arm_length = 2;
-	for (int dx = -arm_length; dx <= arm_length; ++dx) {
-		editor.set_block(OAK_FENCE, x + dx, height, z, std::nullopt, std::nullopt);
-	}
-
-	// Insulators at arm ends
-	editor.set_block(END_ROD, x - arm_length, height + 1, z, std::nullopt, std::nullopt);
-	editor.set_block(END_ROD, x + arm_length, height + 1, z, std::nullopt, std::nullopt);
-	editor.set_block(
-			END_ROD, x, height + 1, z, std::nullopt, std::nullopt); // Center insulator
+	// Keep the connected crossarm level with the pole even on sloping terrain.
+	const int top = editor.get_ground_level(x, z) + height;
+	place_crossarm(editor, x, top, z, 1, 0);
+	editor.set_block_absolute(END_ROD, x, top + 1, z, std::nullopt, std::nullopt);
 }
 
 void generate_power_line(WorldEditor &editor, const ProcessedWay &way,
@@ -653,11 +655,12 @@ void generate_power_line(WorldEditor &editor, const ProcessedWay &way,
 		need.reserve(cells.size());
 		decks.reserve(cells.size());
 		for (const auto &bundle : cells) {
-			int highest = start_y;
+			std::optional<int> highest;
 			std::vector<int> deck_heights;
 			for (const auto &[x, z] : bundle) {
-				highest = std::max(highest, editor.terrain_level(x, z).value_or(
-													editor.get_ground_level(x, z)));
+				const int terrain = editor.terrain_level(x, z).value_or(
+						editor.get_ground_level(x, z));
+				highest = highest ? std::max(*highest, terrain) : terrain;
 				if (const auto span = bridges.lane_span_at(x, z)) {
 					deck_heights.push_back(span->first);
 					deck_heights.push_back(span->second);
@@ -667,7 +670,7 @@ void generate_power_line(WorldEditor &editor, const ProcessedWay &way,
 				if (const auto deck = bridges.rail_deck_at(x, z))
 					deck_heights.push_back(*deck);
 			}
-			need.push_back(highest + clearance);
+			need.push_back(highest.value_or(start_y) + clearance);
 			std::sort(deck_heights.begin(), deck_heights.end());
 			deck_heights.erase(std::unique(deck_heights.begin(), deck_heights.end()),
 					deck_heights.end());

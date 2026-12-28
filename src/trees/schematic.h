@@ -56,6 +56,8 @@ bool low_wood_clear(const world_editor::WorldEditor &, const Schematic &,
 		unsigned rotation, int anchor_x, int anchor_z,
 		const std::function<bool(int, int)> &keep_off,
 		const std::function<int()> &base_y);
+bool wood_in(const Schematic &, unsigned rotation, int anchor_x, int anchor_z,
+		const std::function<bool(int, int)> &held);
 // True when any non-air voxel in the rotated tree occupies a kept-clear column.
 bool covers_any(const Schematic &, unsigned rotation, int anchor_x, int anchor_z,
 		const CoordinateBitmap &kept);

@@ -2150,9 +2150,11 @@ std::vector<vehicle_models::Look> java_looks()
 std::optional<vehicle_models::Look> parked_look(std::uint64_t seed, double headroom)
 {
 	std::vector<ParkKind> fitting;
-	for (const auto &kind : PARK_KINDS)
-		if (vehicle_models::model(kind.model).top_m() <= headroom)
+	for (const auto &kind : PARK_KINDS) {
+		const auto &model = vehicle_models::model(kind.model);
+		if (!model.id.empty() && model.parked && model.top_m() <= headroom)
 			fitting.push_back(kind);
+	}
 	if (fitting.empty())
 		return std::nullopt;
 	const auto kind = weighted_pick(fitting, seed);

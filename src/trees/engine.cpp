@@ -80,18 +80,8 @@ bool fits_tree_wood(world_editor::WorldEditor &editor, const Schematic &schem, i
 bool wood_in_drawn(const world_editor::WorldEditor &editor, const Schematic &schem, int x,
 		int z, unsigned rotation)
 {
-	const bool quarter = (rotation & 1u) != 0;
-	const int width = quarter ? schem.length : schem.width;
-	const int length = quarter ? schem.width : schem.length;
-	const int cx = (width - 1) / 2;
-	const int cz = (length - 1) / 2;
-	for (const auto &[vx, vz, vy] : schem.wood_columns) {
-		(void)vy;
-		const auto [rx, rz] = rotate_xz(vx, vz, schem.width, schem.length, rotation);
-		if (editor.in_drawn(x + rx - cx, z + rz - cz))
-			return true;
-	}
-	return false;
+	return wood_in(schem, rotation, x, z,
+			[&](int wx, int wz) { return editor.in_drawn(wx, wz); });
 }
 
 bool place_selected_schematic(world_editor::WorldEditor &editor,

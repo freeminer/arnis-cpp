@@ -41,6 +41,8 @@ namespace arnis::highways
 /// Physical radius used by the OSM `aeroway=helipad` node renderer and tile
 /// assignment; kept shared so tile ownership covers the exact rendered disc.
 inline constexpr double HELIPAD_NODE_RADIUS_M = 8.0;
+std::span<const Block> square_paving(const std::string &surface);
+Block paving_block(int x, int z, std::span<const Block> blocks);
 
 // Default total lane count for a highway when OSM does not provide `lanes`.
 // Kept public within the generator module to match Rust's pre-scan API.

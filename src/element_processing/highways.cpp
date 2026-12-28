@@ -78,12 +78,29 @@ static bool is_sidewalk_paving(std::span<const crate::block_definitions::Block> 
 		   std::equal(blocks.begin(), blocks.end(), sidewalk.begin());
 }
 
-static crate::block_definitions::Block paving_block(
+crate::block_definitions::Block paving_block(
 		int x, int z, std::span<const crate::block_definitions::Block> block_types)
 {
 	if (is_sidewalk_paving(block_types))
 		return crate::surfaces::pavement_block(x, z);
 	return crate::surfaces::semirandom_surface(x, z, block_types);
+}
+
+std::span<const Block> square_paving(const std::string &surface)
+{
+	using namespace block_definitions;
+	static const std::vector<Block> sett{STONE_BRICKS};
+	static const std::vector<Block> paving{SMOOTH_STONE};
+	static const std::vector<Block> asphalt{ANDESITE};
+	if (surface == "sett")
+		return sett;
+	if (surface == "asphalt" || surface == "chipseal" || surface == "bitmac")
+		return asphalt;
+	if (surface == "concrete" || surface == "concrete:plates" ||
+			surface == "concrete:lanes" || surface == "paving_stones" ||
+			surface == "paved" || surface == "cement")
+		return paving;
+	return surfaces::get_blocks_for_surface(surface);
 }
 
 std::optional<double> parse_width_tag_m(
@@ -672,6 +689,24 @@ std::span<const crate::block_definitions::Block> pedestrian_paving_palette(
 	const auto surface = tags.get("surface");
 	static const std::vector<crate::block_definitions::Block> gray_concrete{
 			crate::block_definitions::GRAY_CONCRETE};
+	static const std::vector<crate::block_definitions::Block> setts{
+			crate::block_definitions::COBBLED_DEEPSLATE};
+	static const std::vector<crate::block_definitions::Block> wide_paving{
+			crate::block_definitions::SMOOTH_STONE};
+	const bool street = tags.get("highway") == "pedestrian";
+	const bool area = tags.get("area") == "yes";
+	if (tags.contains("surface")) {
+		if (street && !area && surface == "sett")
+			return setts;
+		if (street || area) {
+			const auto paving = square_paving(surface);
+			return !paving.empty() ? paving
+				   : street		   ? std::span<const Block>(wide_paving)
+								   : std::span<const Block>{};
+		}
+	} else if (street) {
+		return wide_paving;
+	}
 	const auto smooth_stone = sidewalk_paving_palette();
 	if (!tags.contains("surface") && tags.get("footway") == "sidewalk")
 		return smooth_stone;
@@ -855,6 +890,11 @@ std::span<const crate::block_definitions::Block> surface_palette_view(
 	if (const auto blocks = pedestrian_paving_palette(tags); !blocks.empty())
 		return blocks;
 	const auto surface = tags.get("surface");
+	if (surface == "sett") {
+		static const std::vector<crate::block_definitions::Block> setts{
+				crate::block_definitions::COBBLED_DEEPSLATE};
+		return setts;
+	}
 	if (const auto blocks = crate::surfaces::get_blocks_for_surface(surface);
 			!blocks.empty())
 		return blocks;

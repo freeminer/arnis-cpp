@@ -287,7 +287,10 @@ void draw_diamond(WorldEditor &editor, const ProcessedWay &way,
 
 std::optional<Block> default_surface_impl(const tags_t &tags)
 {
+	if (!tags.contains("sport"))
+		return std::nullopt;
 	const auto sport = tags.get("sport");
+	bool field_only = true;
 	for (std::size_t begin = 0; begin <= sport.size();) {
 		const auto sep = sport.find(';', begin);
 		const auto end = sep == std::string::npos ? sport.size() : sep;
@@ -305,11 +308,19 @@ std::optional<Block> default_surface_impl(const tags_t &tags)
 			return GRAVEL;
 		if (name == "skateboard")
 			return SMOOTH_STONE;
+		field_only &= name == "soccer" || name == "football" ||
+					  name == "association_football" || name == "american_football" ||
+					  name == "canadian_football" || name == "rugby" ||
+					  name == "rugby_union" || name == "rugby_league" ||
+					  name == "baseball" || name == "softball" ||
+					  name == "australian_football" || name == "gaelic_games" ||
+					  name == "gaelic_football" || name == "hurling" ||
+					  name == "cricket" || name == "archery";
 		if (sep == std::string::npos)
 			break;
 		begin = sep + 1;
 	}
-	return std::nullopt;
+	return field_only ? std::optional<Block>{GRASS_BLOCK} : std::nullopt;
 }
 
 std::optional<std::pair<double, double>> longest_edge_dir_impl(const ProcessedWay &way)

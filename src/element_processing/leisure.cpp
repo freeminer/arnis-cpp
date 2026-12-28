@@ -6,6 +6,7 @@
 
 // Project headers
 #include "../args.h"
+#include "../biome.h"
 #include "../floodfill_cache.h"
 #include "block_definitions.h"
 #include "bresenham.h"
@@ -51,9 +52,18 @@ static void generate_leisure_area(WorldEditor &editor, const ProcessedWay &eleme
 			block_type = GRASS_BLOCK;
 		} else if (leisure_type == "schoolyard") {
 			block_type = BLACK_CONCRETE;
-		} else if (leisure_type == "playground" || leisure_type == "recreation_ground" ||
-				   leisure_type == "pitch" || leisure_type == "beach_resort" ||
-				   leisure_type == "dog_park") {
+		} else if (leisure_type == "playground" || leisure_type == "dog_park") {
+			const bool dry =
+					!element.nodes.empty() &&
+					biome::climate_is_dry(editor.local_climate(element.nodes.front().x,
+														element.nodes.front().z)
+												  .value_or(editor.climate()));
+			block_type = dry ? SAND : GRASS_BLOCK;
+		} else if (leisure_type == "recreation_ground") {
+			block_type = GRASS_BLOCK;
+		} else if (leisure_type == "beach_resort") {
+			block_type = SAND;
+		} else if (leisure_type == "pitch") {
 			block_type = GREEN_STAINED_HARDENED_CLAY;
 		} else if (leisure_type == "swimming_area" || leisure_type == "marina") {
 			block_type = WATER;
@@ -95,6 +105,8 @@ static void generate_leisure_area(WorldEditor &editor, const ProcessedWay &eleme
 			ice_rinks::generate_ice_rink(editor, element, filled_area, holes);
 			return;
 		}
+		const bool turf = leisure_type == "pitch" && block_type == GRASS_BLOCK;
+		const bool repaves = block_type != GRASS_BLOCK;
 
 		for (const ProcessedNode &node : element.nodes) {
 			if (previous_node.has_value()) {
@@ -106,12 +118,13 @@ static void generate_leisure_area(WorldEditor &editor, const ProcessedWay &eleme
 					int bz = std::get<2>(t);
 					// On a mapped road or path only grass is replaceable; other edges
 					// can use the normal paved-surface whitelist.
-					if (edge_in_hole(holes, bx, bz))
+					if (edge_in_hole(holes, bx, bz) ||
+							(repaves && editor.is_turf(bx, bz)))
 						continue;
 					static const std::vector<Block> road_edge_over{GRASS_BLOCK};
 					static const std::vector<Block> normal_edge_over{GRASS_BLOCK,
 							STONE_BRICKS, SMOOTH_STONE, LIGHT_GRAY_CONCRETE, COBBLESTONE,
-							GRAY_CONCRETE};
+							COBBLED_DEEPSLATE, GRAY_CONCRETE};
 					const auto &edge_over = road_mask.contains(bx, bz) ? road_edge_over
 																	   : normal_edge_over;
 					editor.set_block(block_type, bx, 0, bz,
@@ -150,6 +163,10 @@ static void generate_leisure_area(WorldEditor &editor, const ProcessedWay &eleme
 					continue;
 				if (spares_nested_turf && editor.surface_is_sealed(x, z))
 					continue;
+				if (repaves && editor.is_turf(x, z))
+					continue;
+				if (turf)
+					editor.register_turf(x, z);
 				editor.set_block(block_type, x, 0, z,
 						std::optional<std::vector<Block>>({GRASS_BLOCK}), std::nullopt);
 
