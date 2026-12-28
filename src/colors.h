@@ -15,6 +15,11 @@ std::optional<RGBTuple> short_hex_color_to_rgb_tuple(std::string_view text);
 std::optional<RGBTuple> color_name_to_rgb_tuple(std::string_view text);
 
 std::optional<RGBTuple> color_text_to_rgb_tuple(std::string_view text);
+bool is_colour_word(std::string_view text);
+std::optional<RGBTuple> wall_colour_to_rgb_tuple(std::string_view text);
+std::optional<RGBTuple> roof_colour_to_rgb_tuple(std::string_view text);
+inline constexpr RGBTuple GREEN_PAINT{104, 114, 58};
+inline constexpr RGBTuple BLUE_PAINT{102, 100, 138};
 
 std::uint32_t rgb_distance(const RGBTuple &from, const RGBTuple &to);
 // Squared perceptual distance in Oklab; used by 3D model material mapping.

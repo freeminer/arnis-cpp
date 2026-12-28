@@ -85,6 +85,23 @@ std::string_view model(Airframe frame)
 	return "plane_light";
 }
 
+Handling handling(Airframe frame)
+{
+	switch (frame) {
+	case Airframe::Light:
+		return {16.0, 32.0, 4.0, 8.0, 24.0};
+	case Airframe::Bizjet:
+		return {24.0, 46.0, 5.0, 9.0, 20.0};
+	case Airframe::Regional:
+		return {26.0, 42.0, 4.0, 8.0, 18.0};
+	case Airframe::Narrow:
+		return {32.0, 50.0, 4.5, 8.0, 15.0};
+	case Airframe::Wide:
+		return {36.0, 54.0, 4.0, 7.0, 12.0};
+	}
+	return {16.0, 32.0, 4.0, 8.0, 24.0};
+}
+
 std::pair<double, double> size_m(Airframe frame)
 {
 	switch (frame) {

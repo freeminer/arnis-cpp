@@ -19,14 +19,13 @@ struct RoofMembrane
 {
 	Block base;
 	Block patch;
-	Block repair;
 	std::optional<Block> margin;
 	std::uint64_t seed{};
 
 	Block block_at(int x, int z) const;
 	Block block_at_edge(int x, int z, int edge) const;
 	bool is_green() const;
-	static RoofMembrane uniform(Block block) { return {block, block, block, {}, 0}; }
+	static RoofMembrane uniform(Block block) { return {block, block, {}, 0}; }
 };
 
 // Shared roof-layout state: edge distance is computed once, and every rooftop

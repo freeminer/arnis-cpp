@@ -8,6 +8,7 @@
 #include <charconv>
 #include <array>
 #include <cmath>
+#include <numbers>
 #include <string_view>
 
 #include "colors.h"
@@ -121,6 +122,88 @@ std::optional<RGBTuple> color_text_to_rgb_tuple(std::string_view text)
 		return rgb;
 	return std::nullopt;
 }
+
+namespace
+{
+std::optional<std::string_view> vivid_family(std::string_view text)
+{
+	const auto rgb = color_name_to_rgb_tuple(text);
+	if (!rgb)
+		return std::nullopt;
+	const auto lab = oklab_components(*rgb);
+	const double l = lab[0], a = lab[1], b = lab[2];
+	const double chroma = std::hypot(a, b);
+	const double hue =
+			std::fmod(std::atan2(b, a) * 180.0 / std::numbers::pi + 360.0, 360.0);
+	const bool warm = !(hue >= 60.0 && hue < 345.0);
+	const bool cool = hue >= 165.0 && hue < 345.0;
+	const bool pale = (l >= .86 && chroma < .2) || (warm && l >= .7 && chroma < .18);
+	if (pale || (chroma < .135 && !(cool && l < .7 && chroma >= .085)))
+		return std::nullopt;
+	if (hue < 42.0 || hue >= 345.0)
+		return "red";
+	if (hue < 75.0)
+		return l < .6 ? "brown" : "orange";
+	if (hue < 115.0)
+		return "yellow";
+	if (hue < 165.0)
+		return "green";
+	return "blue";
+}
+} // namespace
+
+bool is_colour_word(std::string_view text)
+{
+	return color_name_to_rgb_tuple(trim_unicode_whitespace(text)).has_value();
+}
+
+std::optional<RGBTuple> wall_colour_to_rgb_tuple(std::string_view text)
+{
+	const auto name = normalize_color_name(trim_unicode_whitespace(text));
+	if (name == "yellow" || name == "gold" || name == "goldenrod")
+		return RGBTuple{224, 214, 170};
+	if (name == "orange")
+		return RGBTuple{152, 94, 68};
+	if (name == "red" || name == "maroon" || name == "darkred")
+		return RGBTuple{146, 68, 54};
+	if (name == "brown")
+		return RGBTuple{146, 96, 64};
+	if (name == "green" || name == "olive")
+		return GREEN_PAINT;
+	if (name == "blue" || name == "purple" || name == "violet" || name == "cyan" ||
+			name == "aqua" || name == "turquoise")
+		return BLUE_PAINT;
+	if (name == "beige")
+		return RGBTuple{207, 197, 176};
+	if (name == "cream")
+		return RGBTuple{232, 221, 182};
+	if (const auto family = vivid_family(text))
+		return wall_colour_to_rgb_tuple(*family);
+	return color_text_to_rgb_tuple(text);
+}
+
+std::optional<RGBTuple> roof_colour_to_rgb_tuple(std::string_view text)
+{
+	const auto name = normalize_color_name(trim_unicode_whitespace(text));
+	if (name == "red")
+		return RGBTuple{143, 61, 46};
+	if (name == "orange")
+		return RGBTuple{152, 94, 68};
+	if (name == "brown")
+		return RGBTuple{112, 64, 46};
+	if (name == "yellow")
+		return RGBTuple{250, 225, 150};
+	if (name == "blue")
+		return RGBTuple{80, 86, 98};
+	if (name == "green" || name == "olive" || name == "cyan" || name == "aqua")
+		return RGBTuple{82, 163, 133};
+	if (name == "black")
+		return RGBTuple{34, 31, 36};
+	if (const auto family = vivid_family(text))
+		return roof_colour_to_rgb_tuple(*family);
+	return color_text_to_rgb_tuple(text);
+}
+
 std::uint32_t rgb_distance(const RGBTuple &from, const RGBTuple &to)
 {
 	std::int32_t dr = static_cast<std::int32_t>(std::get<0>(from)) -

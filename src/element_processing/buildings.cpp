@@ -410,7 +410,7 @@ std::pair<Block, Block> glass_palette(const ProcessedWay &element,
 	if (colour_it == element.tags.end())
 		colour_it = element.tags.find("colour");
 	if (colour_it != element.tags.end())
-		colour = color_text_to_rgb_tuple(colour_it->second);
+		colour = wall_colour_to_rgb_tuple(colour_it->second);
 	const auto colour_glass =
 			colour ? std::optional<Block>(glass_for_colour(*colour)) : std::nullopt;
 	const auto tint = glass_tagged ? colour_glass : std::nullopt;
@@ -3320,7 +3320,7 @@ std::optional<Block> roof_block_from_tags(const ProcessedWay &element, ChaCha8Rn
 												  ? building_colour
 												  : element.tags.find("colour"));
 	if (colour != element.tags.end())
-		if (auto rgb = color_text_to_rgb_tuple(colour->second))
+		if (auto rgb = roof_colour_to_rgb_tuple(colour->second))
 			return block_palette::roof_block_for_color(*rgb, rng);
 	return std::nullopt;
 }
@@ -3428,7 +3428,7 @@ std::optional<Block> rust_tagged_roof_block(const ProcessedWay &element, bool pi
 			material_it == element.tags.end() ? nullptr : &material_it->second;
 	const auto colour = colour_it == element.tags.end()
 								? std::optional<RGBTuple>{}
-								: color_text_to_rgb_tuple(colour_it->second);
+								: roof_colour_to_rgb_tuple(colour_it->second);
 	if (!pitched) {
 		if (material)
 			if (auto block = get_roof_block_for_material_cpp(*material, rng))
@@ -8299,7 +8299,7 @@ std::optional<Block> facade_tone_for_material(
 		colour = tags.find("colour");
 	if (colour == tags.end())
 		return std::nullopt;
-	const auto rgb = color_text_to_rgb_tuple(colour->second);
+	const auto rgb = wall_colour_to_rgb_tuple(colour->second);
 	if (!rgb)
 		return std::nullopt;
 	const auto family = facade_family_for_material(material);
@@ -10018,7 +10018,7 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 		const bool mapped_material = it_material != element.tags.end() ||
 									 element.tags.contains("building:cladding");
 		if (it_color != element.tags.end() && (!of_a_castle(element) || !mapped_material))
-			if (const auto rgb = color_text_to_rgb_tuple(it_color->second)) {
+			if (const auto rgb = wall_colour_to_rgb_tuple(it_color->second)) {
 				if (of_a_castle(element))
 					if (const auto block =
 									facade_tone_for_colour(*rgb, FACADE_STONEWORK, rng))
@@ -14084,6 +14084,7 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 									: (before ? before : after);
 			if (!entrance_façade)
 				continue;
+			editor->claim_building_door(node.x, node.z);
 			facade_plan.mark_door_column(node.x, node.z);
 			const auto [door_block, unused_trapdoor] = entrance_door_style(false);
 			(void)unused_trapdoor;

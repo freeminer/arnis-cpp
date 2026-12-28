@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <array>
 #include <functional>
 #include <optional>
 #include <string>
@@ -169,6 +170,7 @@ private:
 	std::vector<Route> routes_;
 	std::vector<Service> services_;
 	double size_{1.0};
+	std::array<double, 4> world_bounds_{};
 };
 
 // Keep the Rust module's public type name available to library consumers;

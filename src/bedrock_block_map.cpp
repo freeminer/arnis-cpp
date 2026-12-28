@@ -79,6 +79,16 @@ static std::string_view renamed(std::string_view name)
 		return "end_brick_stairs";
 	if (name == "stone_slab")
 		return "normal_stone_slab";
+	if (name == "light_gray_glazed_terracotta")
+		return "silver_glazed_terracotta";
+	if (name == "prismarine_brick_stairs")
+		return "prismarine_bricks_stairs";
+	if (name == "rooted_dirt")
+		return "dirt_with_roots";
+	if (name == "azalea_bush")
+		return "azalea";
+	if (name == "tripwire")
+		return "trip_wire";
 	return name;
 }
 
@@ -966,6 +976,15 @@ static BedrockBlock convert_block_with_properties(
 		set("facing_direction", facing_direction("north"));
 		return out;
 	}
+	if (has_suffix(name, "_coral_wall_fan")) {
+		const auto facing = string_prop("facing", "south");
+		const int direction = facing == "west"	  ? 0
+							  : facing == "east"  ? 1
+							  : facing == "north" ? 2
+												  : 3;
+		set("coral_direction", direction);
+		return out;
+	}
 	if (has_suffix(name, "_coral_fan")) {
 		set("coral_fan_direction", 0);
 		return out;
@@ -977,10 +996,18 @@ static BedrockBlock convert_block_with_properties(
 	}
 	if (has_suffix(name, "_hyphae") || name == "crimson_stem" || name == "warped_stem" ||
 			name == "polished_basalt" || name == "deepslate" || name == "quartz_pillar" ||
-			name == "purpur_pillar" || name == "hay_block" || name == "bone_block") {
-		set("pillar_axis", std::string(string_prop("axis", "y")));
+			name == "purpur_pillar" || name == "hay_block" || name == "bone_block" ||
+			name == "bamboo_block" || name == "stripped_bamboo_block" ||
+			name == "ochre_froglight" || name == "pearlescent_froglight" ||
+			name == "verdant_froglight") {
+		const auto axis = string_prop("axis", "y");
+		set("pillar_axis", std::string(axis == "x" || axis == "z" ? axis : "y"));
 		if (name == "hay_block" || name == "bone_block")
 			set("deprecated", 0);
+		return out;
+	}
+	if (name == "bubble_column") {
+		set("drag_down", is_true("drag"));
 		return out;
 	}
 	if (name == "chiseled_quartz_block" || name == "purpur_block" ||
@@ -1141,6 +1168,13 @@ static BedrockBlock convert_block_with_properties(
 		set("attached_bit", is_true("attached"));
 		set("direction", facing_cardinal());
 		set("powered_bit", is_true("powered"));
+		return out;
+	}
+	if (name == "tripwire") {
+		set("attached_bit", false);
+		set("disarmed_bit", false);
+		set("powered_bit", false);
+		set("suspended_bit", false);
 		return out;
 	}
 	if (name == "kelp" || name == "kelp_plant") {

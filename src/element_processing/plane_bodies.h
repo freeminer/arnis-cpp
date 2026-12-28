@@ -20,8 +20,18 @@ struct SeatLayout
 	double eye_height_m = 0.0;
 };
 
+struct Handling
+{
+	double takeoff_mps{};
+	double max_mps{};
+	double accel_mps2{};
+	double brake_mps2{};
+	double turn_dps{};
+};
+
 std::string_view name(Airframe frame);
 std::string_view model(Airframe frame);
+Handling handling(Airframe frame);
 std::pair<double, double> size_m(Airframe frame);
 std::pair<double, double> reach_m(Airframe frame);
 bool retracts(Airframe frame);

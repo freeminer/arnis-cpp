@@ -964,8 +964,8 @@ const std::vector<Block> &window_options_for_building_type(const std::string &ty
 			GRAY_STAINED_GLASS, LIGHT_GRAY_STAINED_GLASS, GLASS};
 	static const std::vector<Block> tower{GRAY_STAINED_GLASS, GRAY_STAINED_GLASS,
 			LIGHT_GRAY_STAINED_GLASS, BLACK_STAINED_GLASS, CYAN_STAINED_GLASS};
-	static const std::vector<Block> religious{BLUE_STAINED_GLASS, CYAN_STAINED_GLASS,
-			LIGHT_BLUE_STAINED_GLASS, BROWN_STAINED_GLASS, WHITE_STAINED_GLASS};
+	static const std::vector<Block> religious{
+			GRAY_STAINED_GLASS, BLACK_STAINED_GLASS, BROWN_STAINED_GLASS};
 	static const std::vector<Block> farm{
 			GLASS, WHITE_STAINED_GLASS, LIGHT_GRAY_STAINED_GLASS};
 	static const std::vector<Block> historic{

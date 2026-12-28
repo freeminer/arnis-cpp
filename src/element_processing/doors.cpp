@@ -17,16 +17,20 @@ void generate_doors(crate::world_editor::WorldEditor &editor,
 		return;
 	if (element.tags.find("door") != element.tags.end() ||
 			element.tags.find("entrance") != element.tags.end()) {
+		const auto door = element.tags.get("door");
+		const auto entrance = element.tags.get("entrance");
+		if (door == "no" || entrance == "no")
+			return;
 		auto it = element.tags.find("level");
 		if (it != element.tags.end()) {
-			const auto level = strict_parse::i32(it->second);
+			const auto level = strict_parse::f64(it->second);
 			if (level && *level != 0)
 				return;
 		}
 
 		int x = element.x;
 		int z = element.z;
-		if (editor.door_stepped_in(x, z))
+		if (editor.building_owns_door(x, z) || editor.door_stepped_in(x, z))
 			return;
 		editor.keep_door_way_around(x, z);
 

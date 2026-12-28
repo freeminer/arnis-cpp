@@ -249,14 +249,16 @@ const Model &model(std::string_view id)
 		throw;
 	} catch (const std::exception &error) {
 		// Vehicle packs are optional. A missing or malformed model must not abort
-		// world generation; return an unavailable model and report each ID once.
-		static const Model unavailable;
+		// world generation; cache the unavailable result as well as reporting it
+		// once, so every chunk does not retry the same absent files.
 		static std::set<std::string> reported;
 		std::lock_guard lock(model_mutex);
 		if (reported.insert(key).second)
 			std::cerr << "Warning: vehicle model " << key
 					  << " unavailable: " << error.what() << '\n';
-		return unavailable;
+		const auto unavailable = std::make_shared<const Model>();
+		const auto [entry, inserted] = models.emplace(key, unavailable);
+		return *(inserted ? unavailable : entry->second);
 	}
 }
 

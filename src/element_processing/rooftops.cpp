@@ -22,7 +22,7 @@ namespace arnis::buildings::rooftops
 {
 namespace
 {
-using Family = std::vector<std::array<Block, 3>>;
+using Family = std::vector<Block>;
 
 bool is_glass_block(const Block &block)
 {
@@ -40,30 +40,16 @@ bool is_glass_block(const Block &block)
 const std::array<Family, 10> &membrane_families()
 {
 	static const std::array<Family, 10> families = {{
-			{{{CALCITE, WHITE_WOOL, SMOOTH_STONE},
-					{WHITE_CONCRETE, DIORITE, LIGHT_GRAY_CONCRETE},
-					{WHITE_WOOL, CALCITE, POLISHED_ANDESITE}}},
-			{{{SMOOTH_STONE, LIGHT_GRAY_CONCRETE, ANDESITE},
-					{LIGHT_GRAY_CONCRETE, SMOOTH_STONE, POLISHED_ANDESITE}}},
-			{{{GRAY_WOOL, GRAY_CONCRETE, POLISHED_BLACKSTONE},
-					{POLISHED_ANDESITE, ANDESITE, GRAY_CONCRETE}}},
-			{{{SMOOTH_BASALT, GRAY_WOOL, BLACK_CONCRETE},
-					{GRAY_WOOL, SMOOTH_BASALT, POLISHED_BLACKSTONE}}},
-			{{{ANDESITE, MOSS_BLOCK, COARSE_DIRT}, {ANDESITE, TUFF, GRAY_CONCRETE},
-					{GRAY_CONCRETE, COARSE_DIRT, MOSS_BLOCK}}},
-			{{{GRAY_CONCRETE, LIGHT_GRAY_CONCRETE, SMOOTH_STONE},
-					{LIGHT_GRAY_CONCRETE, SMOOTH_STONE, GRAY_CONCRETE},
-					{SMOOTH_STONE, GRAY_WOOL, LIGHT_GRAY_CONCRETE}}},
-			{{{MUSHROOM_STEM, SMOOTH_SANDSTONE, LIGHT_GRAY_CONCRETE},
-					{LIGHT_GRAY_CONCRETE, MUSHROOM_STEM, SMOOTH_SANDSTONE},
-					{SMOOTH_SANDSTONE, MUSHROOM_STEM, SMOOTH_STONE}}},
-			{{{LIGHT_GRAY_CONCRETE, GRAY_CONCRETE, BLUE_WOOL},
-					{GRAY_CONCRETE, CYAN_TERRACOTTA, LIGHT_GRAY_CONCRETE},
-					{SMOOTH_STONE, GRAY_CONCRETE, CYAN_TERRACOTTA}}},
-			{{{TERRACOTTA, RED_TERRACOTTA, LIGHT_GRAY_CONCRETE},
-					{RED_TERRACOTTA, TERRACOTTA, SMOOTH_STONE}}},
-			{{{WAXED_OXIDIZED_COPPER, CYAN_TERRACOTTA, LIGHT_GRAY_CONCRETE},
-					{WAXED_OXIDIZED_COPPER, WAXED_OXIDIZED_COPPER, CYAN_TERRACOTTA}}},
+			{CALCITE, WHITE_CONCRETE, WHITE_WOOL},
+			{SMOOTH_STONE, LIGHT_GRAY_CONCRETE},
+			{GRAY_WOOL, POLISHED_ANDESITE},
+			{SMOOTH_BASALT, GRAY_WOOL},
+			{ANDESITE, ANDESITE, GRAY_CONCRETE},
+			{GRAY_CONCRETE, LIGHT_GRAY_CONCRETE, SMOOTH_STONE},
+			{MUSHROOM_STEM, LIGHT_GRAY_CONCRETE, SMOOTH_SANDSTONE},
+			{LIGHT_GRAY_CONCRETE, GRAY_CONCRETE, SMOOTH_STONE},
+			{TERRACOTTA, RED_TERRACOTTA},
+			{WAXED_OXIDIZED_COPPER},
 	}};
 	return families;
 }
@@ -1140,10 +1126,8 @@ void fit_out_terrace(WorldEditor &editor, RoofDeck &deck, const RooftopBrief &br
 
 Block RoofMembrane::block_at(int x, int z) const
 {
-	if (patch == base && repair == base)
+	if (patch == base)
 		return base;
-	if (hash2(seed ^ 0x7E9A12C500000001ULL, div_euclid(x, 4), div_euclid(z, 3)) % 100 < 4)
-		return repair;
 	return value_noise(seed, x, z, 7) > .64 ? patch : base;
 }
 
@@ -1180,7 +1164,7 @@ RoofMembrane pick_membrane(building_style::BuildingRegion region,
 				: era == ArchEra::Unknown || era == ArchEra::PostWarPanel ? .06
 																		  : .03;
 		if (rng.random_bool(green_share))
-			return {MOSS_BLOCK, GRASS_BLOCK, COARSE_DIRT, COARSE_DIRT, style_seed};
+			return {MOSS_BLOCK, GRASS_BLOCK, COARSE_DIRT, style_seed};
 		family = roll < 50 ? 5 : (roll < 80 ? 4 : 2);
 	}
 	if (family < 0) {
@@ -1203,8 +1187,7 @@ RoofMembrane pick_membrane(building_style::BuildingRegion region,
 	const auto &options = membrane_families()[static_cast<std::size_t>(family)];
 	const auto index = static_cast<std::size_t>(
 			rng.uniform(static_cast<std::uint32_t>(options.size())));
-	const auto &selected = options[index];
-	return {selected[0], selected[1], selected[2], std::nullopt, style_seed};
+	return RoofMembrane::uniform(options[index]);
 }
 
 } // namespace arnis::buildings::rooftops

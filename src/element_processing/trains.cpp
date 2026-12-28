@@ -1,6 +1,7 @@
 #include "trains.h"
 
 #include "ship_bodies.h"
+#include "plane_bodies.h"
 
 #include "../coordinate_system/cartesian/xzbbox/xzbbox_enum.h"
 #include "../datapack/mod.h"
@@ -1357,6 +1358,7 @@ TrainRouteNetwork TrainRouteNetwork::build(const std::vector<ProcessedElement> &
 {
 	TrainRouteNetwork result;
 	result.size_ = std::clamp(scale, 0.4, 3.0);
+	result.world_bounds_ = {world.min_x(), world.min_z(), world.max_x(), world.max_z()};
 	const ::XZBBox clipping_world(
 			world.min_x(), world.min_z(), world.max_x(), world.max_z());
 	auto track_pieces =
@@ -1812,6 +1814,7 @@ TrainRouteNetwork::bedrock_data(
 {
 	nlohmann::json routes = nlohmann::json::array();
 	nlohmann::json service_data = nlohmann::json::array();
+	nlohmann::json plane_frames = nlohmann::json::object();
 	std::vector<bedrock_addon::Body> bodies;
 	std::unordered_map<std::string, std::size_t> body_of;
 	std::unordered_map<std::size_t, std::size_t> written_routes;
@@ -1894,9 +1897,14 @@ TrainRouteNetwork::bedrock_data(
 				if (inserted) {
 					bedrock_addon::Body body;
 					body.name = name;
-					body.fleet = std::holds_alternative<train_bodies::Plane>(coach)
-										 ? bedrock_addon::Fleet::Plane
-										 : bedrock_addon::Fleet::Train;
+					if (const auto *plane = std::get_if<train_bodies::Plane>(&coach)) {
+						body.fleet = bedrock_addon::Fleet::Plane;
+						auto [ride, frame] = bedrock_addon::pilot(plane->frame, size_);
+						body.ride = ride;
+						plane_frames["arnis:" + name] = std::move(frame);
+					} else {
+						body.fleet = bedrock_addon::Fleet::Train;
+					}
 					body.look = train_bodies::look(coach, departure.livery);
 					body.size = size_;
 					bodies.push_back(std::move(body));
@@ -1920,9 +1928,12 @@ TrainRouteNetwork::bedrock_data(
 	nlohmann::json names = nlohmann::json::array();
 	for (const auto &body : bodies)
 		names.push_back(body.name);
-	return {{{"routes", std::move(routes)}, {"services", std::move(service_data)},
-					{"bodies", std::move(names)}},
-			std::move(bodies)};
+	nlohmann::json data{{"routes", std::move(routes)},
+			{"services", std::move(service_data)}, {"bodies", std::move(names)}};
+	if (!plane_frames.empty())
+		data["flight"] = {{"frames", std::move(plane_frames)}, {"size", size_},
+				{"bounds", world_bounds_}};
+	return {std::move(data), std::move(bodies)};
 }
 
 } // namespace arnis::trains

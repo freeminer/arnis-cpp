@@ -21,6 +21,10 @@ namespace arnis::trains
 {
 class TrainRouteNetwork;
 }
+namespace arnis::element_processing::plane_bodies
+{
+enum class Airframe : std::uint8_t;
+}
 
 namespace arnis::bedrock_addon
 {
@@ -66,6 +70,15 @@ struct Body
 	Fleet fleet{Fleet::Car};
 	vehicle_models::Look look;
 	double size{1.0};
+	struct Ride
+	{
+		double ahead{};
+		double up{};
+		double width{};
+		double height{};
+		std::optional<double> camera_radius;
+	};
+	std::optional<Ride> ride;
 };
 
 struct Pack
@@ -80,6 +93,9 @@ struct Addon
 	Pack behavior;
 	Pack resources;
 };
+
+std::pair<Body::Ride, nlohmann::json> pilot(
+		element_processing::plane_bodies::Airframe frame, double size);
 
 // Return the complete per-world Bedrock behavior/resource-pack descriptors,
 // or no add-on if there are no cars or scheduled train services. The host

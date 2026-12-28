@@ -2,6 +2,7 @@
 
 #include "assets_root.h"
 #include "element_processing/cars.h"
+#include "element_processing/plane_bodies.h"
 #include "element_processing/trains.h"
 
 #include <array>
@@ -9,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <iostream>
 #include <iterator>
 #include <numbers>
 #include <random>
@@ -24,8 +26,8 @@ namespace
 constexpr std::string_view SERVER_MODULE = "2.3.0";
 constexpr std::array<int, 3> MIN_ENGINE{1, 21, 120};
 constexpr std::string_view ENTITY_FORMAT = "1.21.90";
-constexpr std::array<std::string_view, 4> SCRIPTS{
-		"main.js", "cars.js", "trains.js", "util.js"};
+constexpr std::array<std::string_view, 7> SCRIPTS{"main.js", "cars.js", "trains.js",
+		"flight.js", "util.js", "wheel.js", "police.js"};
 constexpr int SPEED_MAX = 255;
 constexpr int PITCH_MAX = 450;
 constexpr std::string_view PITCH_ANIMATION = "animation.arnis.pitch";
@@ -115,6 +117,9 @@ nlohmann::json behavior_entity(const Body &body)
 															{"client_sync", true}}},
 				{"arnis:pitch", {{"type", "int"}, {"range", {-PITCH_MAX, PITCH_MAX}},
 										{"default", 0}, {"client_sync", true}}}};
+		description["properties"]["arnis:bank"] = {{"type", "int"},
+				{"range", {-PITCH_MAX, PITCH_MAX}}, {"default", 0},
+				{"client_sync", true}};
 	}
 	nlohmann::json components = nlohmann::json::object();
 	components["minecraft:type_family"] = {
@@ -122,8 +127,22 @@ nlohmann::json behavior_entity(const Body &body)
 	components["minecraft:collision_box"] = {{"width", 0.0001}, {"height", 0.0001}};
 	nlohmann::json hitbox{{"width", 0.0}, {"height", 0.0},
 			{"pivot", nlohmann::json::array({0.0, 100.0, 0.0})}};
+	if (body.ride) {
+		hitbox["width"] = body.ride->width;
+		hitbox["height"] = body.ride->height;
+		hitbox["pivot"] = {0.0, body.ride->height / 2.0 - vehicle_models::LIFT, 0.0};
+	}
 	components["minecraft:custom_hit_test"] = {
 			{"hitboxes", nlohmann::json::array({std::move(hitbox)})}};
+	if (body.ride) {
+		nlohmann::json seat{{"position", {0.0, body.ride->up, body.ride->ahead}}};
+		if (body.ride->camera_radius)
+			seat["third_person_camera_radius"] = *body.ride->camera_radius;
+		components["minecraft:rideable"] = {{"seat_count", 1},
+				{"family_types", {"player"}},
+				{"interact_text", "action.interact.ride.minecart"},
+				{"pull_in_entities", false}, {"seats", {std::move(seat)}}};
+	}
 	components["minecraft:physics"] = {{"has_gravity", false}, {"has_collision", false}};
 	components["minecraft:pushable"] = {
 			{"is_pushable", false}, {"is_pushable_by_piston", false}};
@@ -291,26 +310,43 @@ Addon build(const nlohmann::json &data, const std::vector<Body> &bodies)
 	std::unordered_set<std::string> geometries;
 	nlohmann::json animations = nlohmann::json::object();
 	for (const auto &body : bodies) {
-		add_json(
-				addon.behavior, "entities/" + body.name + ".json", behavior_entity(body));
+		const auto &model = vehicle_models::model(body.look.model);
+		if (model.id.empty())
+			continue;
+		auto texture = vehicle_models::texture(body.look, true);
+		if (texture.empty())
+			continue;
 		const std::string geometry = geometry_name(body);
-		if (geometries.insert(geometry).second) {
-			auto geo = vehicle_models::bedrock_geometry(
-					body.look.model, geometry_name(body), body.size, body.look.backward);
-			if (body.fleet == Fleet::Plane)
-				hang_from_pitch_bone(geo);
+		if (!geometries.contains(geometry)) {
+			nlohmann::json geo;
+			try {
+				geo = vehicle_models::bedrock_geometry(
+						body.look.model, geometry, body.size, body.look.backward);
+				if (body.fleet == Fleet::Plane)
+					hang_from_pitch_bone(geo);
+			} catch (const std::exception &error) {
+				std::cerr << "Warning: skipping Bedrock vehicle model " << body.look.model
+						  << ": " << error.what() << '\n';
+				continue;
+			}
+			if (!geo.is_object() || geo.empty())
+				continue;
+			geometries.insert(geometry);
 			const std::string resource_name =
 					geometry_name(body).substr(std::string("geometry.").size());
 			add_json(addon.resources, "models/entity/" + resource_name + ".geo.json", geo,
 					-1);
 		}
-		const auto &model = vehicle_models::model(body.look.model);
+		add_json(
+				addon.behavior, "entities/" + body.name + ".json", behavior_entity(body));
 		if (body.fleet == Fleet::Plane &&
 				!animations.contains(std::string(PITCH_ANIMATION)))
 			animations[std::string(PITCH_ANIMATION)] = {{"loop", true},
-					{"bones", {{std::string(PITCH_BONE),
-									  {{"rotation", {"-0.1 * q.property('arnis:pitch')",
-															0, 0}}}}}}};
+					{"bones",
+							{{std::string(PITCH_BONE),
+									{{"rotation",
+											{"-0.1 * q.property('arnis:pitch')", 0,
+													"-0.1 * q.property('arnis:bank')"}}}}}}};
 		const auto wheels = model.wheels();
 		if (body.fleet == Fleet::Car && !wheels.empty()) {
 			const std::string animation_name = wheel_animation(body.look.model);
@@ -324,10 +360,6 @@ Addon build(const nlohmann::json &data, const std::vector<Body> &bodies)
 						{"loop", true}, {"bones", std::move(bones)}};
 			}
 		}
-		auto texture = vehicle_models::texture(body.look, true);
-		if (texture.empty())
-			throw std::runtime_error(
-					"could not encode Bedrock texture for vehicle " + body.name);
 		addon.resources.files.emplace_back(
 				texture_path(body) + ".png", std::move(texture));
 		add_json(addon.resources, "entity/" + body.name + ".entity.json",
@@ -344,6 +376,26 @@ Addon build(const nlohmann::json &data, const std::vector<Body> &bodies)
 	return addon;
 }
 } // namespace
+
+std::pair<Body::Ride, nlohmann::json> pilot(
+		element_processing::plane_bodies::Airframe frame, double size)
+{
+	using namespace element_processing::plane_bodies;
+	const auto controls = handling(frame);
+	const double height = (seats(frame).eye_height_m + 0.4 * cabin_m(frame)) * size;
+	const auto [length, unused_span] = size_m(frame);
+	(void)unused_span;
+	Body::Ride ride{0.0, height - vehicle_models::LIFT,
+			std::max(cabin_m(frame) * size + 1.0, 2.0), std::max(height, 1.5),
+			std::clamp(length * size * 1.3, 6.0, 64.0)};
+	nlohmann::json data{{"takeoff", controls.takeoff_mps}, {"top", controls.max_mps},
+			{"accel", controls.accel_mps2}, {"brake", controls.brake_mps2},
+			{"turn", controls.turn_dps}, {"fixedGear", !retracts(frame)},
+			{"seat", height}, {"nose", reach_m(frame).first * size},
+			{"tail", reach_m(frame).second * size},
+			{"wing", size_m(frame).second * size * 0.5}};
+	return {ride, std::move(data)};
+}
 
 std::optional<Addon> vehicles(const highways::cars::CarNetwork *cars,
 		const trains::TrainRouteNetwork *trains,

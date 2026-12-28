@@ -384,7 +384,8 @@ void assign_nearest_land(LandCoverData &data, const std::vector<std::size_t> &ce
 		if (bit(pending, i))
 			data.grid[i / width][i % width] = LC_BUILT_UP;
 	for (const auto i : cells) {
-		const auto word = i >> 6, mask = std::uint64_t{1} << (i & 63);
+		const auto word = i >> 6;
+		const std::uint64_t mask = std::uint64_t{1} << (i & 63);
 		if (word < data.inland_water_bits.size())
 			data.inland_water_bits[word] &= ~mask;
 	}
