@@ -103,7 +103,7 @@ fn drawn_name(id: u16) -> Option<&'static str> {
 }
 
 impl Block {
-    /// A block the table lacks by its name in the game: only a Java world writes it.
+    /// A block outside the table, by its validated Java name.
     pub(crate) fn drawn(name: &str) -> Option<Block> {
         let mut drawn = DRAWN.write().unwrap_or_else(|e| e.into_inner());
         let at = match drawn.iter().position(|n| *n == name) {
@@ -2114,14 +2114,9 @@ pub static TOWER_WINDOW_OPTIONS: [Block; 5] = [
     CYAN_STAINED_GLASS,
 ];
 
-// Religious window options (stained glass).
-pub static RELIGIOUS_WINDOW_OPTIONS: [Block; 5] = [
-    BLUE_STAINED_GLASS,
-    CYAN_STAINED_GLASS,
-    LIGHT_BLUE_STAINED_GLASS,
-    BROWN_STAINED_GLASS,
-    WHITE_STAINED_GLASS,
-];
+// Religious window options: leaded glass is dark from outside.
+pub static RELIGIOUS_WINDOW_OPTIONS: [Block; 3] =
+    [GRAY_STAINED_GLASS, BLACK_STAINED_GLASS, BROWN_STAINED_GLASS];
 
 // Farm window options, plain glazing since barns don't get tinted variety.
 pub static FARM_WINDOW_OPTIONS: [Block; 3] = [GLASS, WHITE_STAINED_GLASS, LIGHT_GRAY_STAINED_GLASS];

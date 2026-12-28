@@ -1683,6 +1683,12 @@ pub fn generate_world_with_options(
     );
     // What the world format runs is settled here, so the uses below need no format checks.
     let mut extras = crate::datapack::Extras::from_args(args).for_format(world_format);
+    let ride_map = extras
+        .rides
+        .then(|| Arc::new(crate::datapack::RideMap::new(&xzbbox)));
+    if let Some(map) = &ride_map {
+        editor.set_rides(Arc::clone(map));
+    }
 
     // Collect underground railway centerline points for post-ground-fill air carving (phase 2).
     let mut rail_tunnel_points: Vec<railways::RailTunnelPoint> = Vec::new();
@@ -1695,6 +1701,12 @@ pub fn generate_world_with_options(
         editor.set_tree_pack(Arc::clone(tp));
     }
 
+    // An outline map shows them as any part.
+    let ground_skylights = if args.mode == GenerationMode::Blueprint {
+        Vec::new()
+    } else {
+        skylights::take(&mut elements, |key| outline_suppression.contains(key))
+    };
     cemetery::prepare(&mut elements, sign_region);
     camp_sites::prepare(&mut elements);
     allotments::prepare(&mut elements, args.scale);
@@ -2124,18 +2136,22 @@ pub fn generate_world_with_options(
 
     // Resolved before the 3D archetypes so they never claim a landmark's element.
     let relief = editor.elevation_blocks_per_meter();
-    let mut landmarks = crate::landmarks::prescan(&elements, &xzbbox, llbbox, args, relief);
+    let mut landmarks = skylights::with_taken(&ground_skylights, &mut elements, |elements| {
+        crate::landmarks::prescan(elements, &xzbbox, llbbox, args, relief)
+    });
     // The building entries next: a drawing goes in as a landmark, values leave the building
     // to the generator, and the models below take neither.
-    let entries = crate::models_3d::entries::prescan(
-        &elements,
-        llbbox,
-        &xzbbox,
-        &outline_suppression,
-        args,
-        &mut landmarks,
-        &|x, z| editor.get_ground_level(x, z),
-    );
+    let entries = skylights::with_taken(&ground_skylights, &mut elements, |elements| {
+        crate::models_3d::entries::prescan(
+            elements,
+            llbbox,
+            &xzbbox,
+            &outline_suppression,
+            args,
+            &mut landmarks,
+            &|x, z| editor.get_ground_level(x, z),
+        )
+    });
     let landmarks = landmarks;
     // Trees keep out of a drawing or relief and the block round it: none is cut by it or hides its front.
     let mut drawn = landmarks.drawn_masks(args);
@@ -2147,13 +2163,15 @@ pub fn generate_world_with_options(
     // 3D model pipeline pre-scan: elements rendered as 3D models instead of
     // voxels are recorded here and skipped by the element loop below.
     let models_3d_pipeline = args.use_3d.then(|| {
-        crate::models_3d::Models3dPipeline::prescan(
-            &elements,
-            args,
-            landmarks.suppressed(),
-            entries.held(),
-            llbbox,
-        )
+        skylights::with_taken(&ground_skylights, &mut elements, |elements| {
+            crate::models_3d::Models3dPipeline::prescan(
+                elements,
+                args,
+                landmarks.suppressed(),
+                entries.held(),
+                llbbox,
+            )
+        })
     });
     // What the stations leave alone: landmarks, models and outlines their parts replace.
     let station_taken: HashSet<(&'static str, u64)> = landmarks
@@ -2484,9 +2502,6 @@ pub fn generate_world_with_options(
 
     // Offline, a model the cache lacks stops the run here instead of after the build.
     if crate::net::offline() {
-        if let Some(p) = &models_3d_pipeline {
-            p.prewarm();
-        }
         let missing = crate::net::offline_misses();
         if !missing.is_empty() {
             let what: Vec<String> = missing.into_iter().map(|(what, _)| what).collect();
@@ -2511,6 +2526,29 @@ pub fn generate_world_with_options(
         crate::element_processing::stadiums::prescan(&elements, args, &taken)
     };
     let stadium_suppressed = stadiums.suppressed();
+    let ground_skylights = Arc::new(if ground_skylights.is_empty() {
+        Default::default()
+    } else {
+        let rails = railways::collect_rail_bed(
+            &elements,
+            &xzbbox,
+            railways::BALLAST_REACH,
+            railways::is_at_grade_track,
+        );
+        skylights::columns(
+            &ground_skylights,
+            |key| landmark_suppressed.contains(key) || models_3d_suppressed.contains(key),
+            |x, z| {
+                carriageway.contains(x, z)
+                    || rails.contains(x, z)
+                    || editor.in_drawn(x, z)
+                    || bridge_surface.deck_near(x, z, editor.get_ground_level(x, z) + 1, 2)
+            },
+        )
+    });
+    if !ground_skylights.is_empty() {
+        editor.set_skylights(Arc::clone(&ground_skylights));
+    }
     // Entrances on what a landmark replaces set no door, unless a building still drawn shares them.
     let standing = |key: &(&'static str, u64)| {
         !(landmark_suppressed.contains(key)
@@ -2538,7 +2576,7 @@ pub fn generate_world_with_options(
                 .collect()
         };
         if let Some(p) = models_3d_pipeline.as_ref() {
-            p.place(editor, args, &pick(0, model_count));
+            p.place(editor, &pick(0, model_count));
         }
         crate::structures::plane::place_plane_models(
             editor,
@@ -2795,6 +2833,9 @@ pub fn generate_world_with_options(
             tile_editor.set_water_field(Arc::clone(&big_water_field));
             tile_editor.set_ground_origin(xzbbox.min_x(), xzbbox.min_z());
             tile_editor.set_geo_extent(&xzbbox);
+            if let Some(map) = &ride_map {
+                tile_editor.set_rides(Arc::clone(map));
+            }
             // Ground generation runs on tile editors, so they need the real scale.
             tile_editor.set_projection_info(&args.projection.to_string(), args.scale);
             tile_editor.set_mercator(mercator);
@@ -2827,6 +2868,9 @@ pub fn generate_world_with_options(
             tile_editor.set_playground_clutter(Arc::clone(&playground_clutter));
             tile_editor.set_clear_corridors(Arc::clone(&clear_corridors));
             tile_editor.set_pistes(Arc::clone(&piste_index));
+            if !ground_skylights.is_empty() {
+                tile_editor.set_skylights(Arc::clone(&ground_skylights));
+            }
             if let Some(keep) = &tree_keep_clear {
                 tile_editor.set_tree_keep_clear(Arc::clone(keep));
             }
@@ -3017,6 +3061,7 @@ pub fn generate_world_with_options(
             crate::water_depth::pierce_support_columns(&mut tile_editor);
             highways::drop_lamps_in_water(&mut tile_editor);
             amenities::drop_furniture_in_water(&mut tile_editor);
+            skylights::lay(&mut tile_editor);
 
             // Under eviction the post-merge rail-tunnel carve can't run (regions get freed),
             // so carve in-tile now, after ground/fill so the interior isn't refilled.
@@ -3496,6 +3541,7 @@ pub fn generate_world_with_options(
         crate::water_depth::pierce_support_columns(&mut editor);
         highways::drop_lamps_in_water(&mut editor);
         amenities::drop_furniture_in_water(&mut editor);
+        skylights::lay(&mut editor);
     }
 
     // Free everything the save phase doesn't need; it often sits at the process peak.
@@ -3726,6 +3772,8 @@ pub fn generate_world_with_options(
             return Err(e.to_string());
         }
     };
+    // Release resident regions before rendering maps and packing assets.
+    drop(editor);
     bench.mark("save");
 
     if args.benchmark {
@@ -3762,7 +3810,8 @@ pub fn generate_world_with_options(
 
     if let Some(ctx) = &signage_ctx {
         let t = args.benchmark.then(std::time::Instant::now);
-        match crate::map_item::write_decal_maps(&output_path, &ctx.registry, preview.as_deref()) {
+        let local_map = preview.as_deref().filter(|_| wants_local_maps);
+        match crate::map_item::write_decal_maps(&output_path, &ctx.registry, local_map) {
             Ok(n) => println!("Wrote {n} signage map tiles."),
             Err(e) => eprintln!("Warning: Failed to create signage maps: {e}"),
         }
@@ -3883,6 +3932,14 @@ pub fn generate_world_with_options(
         crate::one_world::apply_world_border(&output_path, &xzbbox);
     }
 
+    // A clipped lift or an obstructed ride can leave a selection with no
+    // moving parts. Decide before installing even the core of the data pack.
+    let mut ride_assets = Vec::new();
+    let ride_functions = ride_map
+        .as_ref()
+        .map(|map| map.finish(&mut ride_assets))
+        .unwrap_or_default();
+    extras.rides = !ride_functions.is_empty();
     if world_format == WorldFormat::JavaAnvil && extras.any() {
         // The save read the water and the pavement of every region it wrote.
         launch_ships(
@@ -3945,6 +4002,7 @@ pub fn generate_world_with_options(
         if extras.police {
             vehicle_pack.extend(crate::element_processing::police::sound_files());
         }
+        vehicle_pack.extend(ride_assets);
         // Where a caught player is brought when the map has no police station or town hall.
         let chase = extras
             .police
@@ -4017,6 +4075,7 @@ pub fn generate_world_with_options(
                 .map(|net| net.pack_functions(rail_y))
                 .unwrap_or_default(),
             crossing_functions,
+            ride_functions,
             disasters,
             vehicle_pack,
             legacy,
