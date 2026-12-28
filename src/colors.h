@@ -4,6 +4,7 @@
 #include <optional>
 #include <string_view>
 #include <array>
+#include <tuple>
 
 using RGBTuple = std::tuple<std::uint8_t, std::uint8_t, std::uint8_t>;
 using RGB = RGBTuple;

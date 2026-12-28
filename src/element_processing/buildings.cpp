@@ -14031,12 +14031,11 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 		}
 	};
 	const auto put_threshold = [&](int x, int z, int nx, int nz) {
-		if (editor->on_sunk_street(x + nx, z + nz))
-			return;
 		const Block threshold =
 				base_course_block != wall_block ? base_course_block : STONE_BRICKS;
-		editor->set_block_absolute(
-				threshold, x + nx, start_y_offset + abs_terrain_offset, z + nz);
+		if (!editor->on_sunk_street(x + nx, z + nz))
+			editor->set_block_absolute(
+					threshold, x + nx, start_y_offset + abs_terrain_offset, z + nz);
 		put_doorstep(x, z, nx, nz);
 	};
 	if (min_level_offset == 0 && condition != BuildingCondition::Construction &&
@@ -14085,6 +14084,21 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 			if (!entrance_façade)
 				continue;
 			editor->claim_building_door(node.x, node.z);
+			// A standalone entrance may have been rendered before its building.
+			// Remove only the unadorned default pair, never another building's
+			// oriented door, before placing this facade's planned entrance.
+			const int mapped_ground = editor->get_ground_level(node.x, node.z);
+			const auto old_lower = editor->get_block_with_properties_absolute(
+					node.x, mapped_ground + 1, node.z);
+			const auto old_upper = editor->get_block_with_properties_absolute(
+					node.x, mapped_ground + 2, node.z);
+			if (old_lower && old_upper && old_lower->block == DARK_OAK_DOOR_LOWER &&
+					old_upper->block == DARK_OAK_DOOR_UPPER && !old_lower->properties &&
+					!old_upper->properties && !old_lower->nbt_properties &&
+					!old_upper->nbt_properties) {
+				editor->clear_block_absolute(node.x, mapped_ground + 1, node.z);
+				editor->clear_block_absolute(node.x, mapped_ground + 2, node.z);
+			}
 			facade_plan.mark_door_column(node.x, node.z);
 			const auto [door_block, unused_trapdoor] = entrance_door_style(false);
 			(void)unused_trapdoor;
