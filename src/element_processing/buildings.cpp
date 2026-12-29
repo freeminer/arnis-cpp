@@ -40,6 +40,7 @@
 #include "../mapillary/facades.h"
 #include "../landmarks.h"
 #include "building_facade.h"
+#include "fm_building_approaches.h"
 #include "rooftops.h"
 #include "../../../fm_model_footprint.h"
 #include "surfaces.h"
@@ -10734,6 +10735,25 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 	const bool has_lobby_base = ground_floor == GroundFloorKind::Lobby;
 	const bool glazed_ground_floor = ground_floor != GroundFloorKind::Plain;
 	const bool storefront = ground_floor == GroundFloorKind::Shopfront;
+	const bool porch_region =
+			mapped_building_region == building_style::BuildingRegion::NorthAmerica ||
+			wall_region == building_style::MaterialRegion::Japan;
+	const double party_share =
+			facade_length == 0 ? 0.0 : static_cast<double>(party_length) / facade_length;
+	const bool porch_fits = category == BuildingCategory::House ||
+							(category == BuildingCategory::Residential &&
+									building_height / scale_factor <= 20.0) ||
+							(category == BuildingCategory::Default && !roof_business &&
+									home && building_height / scale_factor <= 11.0);
+	const bool porch_row =
+			row_run_info &&
+			(row_run_info->frontage == building_facade::RowFrontage::Through ||
+					row_run_info->frontage == building_facade::RowFrontage::Main);
+	const bool porch_joined = wall_region == building_style::MaterialRegion::Japan
+									  ? party_share >= 0.4
+									  : wall_attached;
+	const bool porch_door_step =
+			porch_region && porch_fits && !porch_joined && !porch_row;
 	// Rust keeps an inferred shopfront to the street sides its mapped tenants
 	// actually occupy. A building tagged as a shop, or a commercial/hotel
 	// building, remains storefronted on every classified front.
@@ -14129,6 +14149,24 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 					stair, sx, sy, sz, std::vector<Block>{AIR}, std::nullopt);
 		}
 	};
+	const auto put_garden_walk = [&](int x, int z, int nx, int nz) {
+		if (!porch_door_step || !terrain_enabled || min_level_offset != 0 ||
+				condition != BuildingCondition::Normal ||
+				ground_floor != GroundFloorKind::Plain || is_flat_column(x, z) ||
+				facade_plan.is_party(x, z))
+			return;
+		const auto paved = [&](int px, int pz) {
+			return editor->on_carriageway(px, pz) || editor->on_mapped_path(px, pz) ||
+				   editor->on_pedestrian_street(px, pz) ||
+				   (road_mask && road_mask->contains(px, pz));
+		};
+		const auto foreign_walk = [&](int px, int pz) {
+			return building_footprints && building_footprints->contains(px, pz) &&
+				   !own_entrance_footprint.contains({px, pz});
+		};
+		element_processing::fm_building_approaches::garden_walk(*editor, {x, z}, {nx, nz},
+				start_y_offset + abs_terrain_offset, scale_factor, paved, foreign_walk);
+	};
 	const auto put_threshold = [&](int x, int z, int nx, int nz) {
 		const Block threshold =
 				base_course_block != wall_block ? base_course_block : STONE_BRICKS;
@@ -14242,6 +14280,8 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 						entrance_façade->normal, 0, 0, std::pair{node.x, node.z}};
 			put_threshold(node.x, node.z, entrance_façade->normal.first,
 					entrance_façade->normal.second);
+			put_garden_walk(node.x, node.z, entrance_façade->normal.first,
+					entrance_façade->normal.second);
 			if (second_leaf)
 				put_threshold(node.x + tangent.first, node.z + tangent.second,
 						entrance_façade->normal.first, entrance_façade->normal.second);
@@ -14333,6 +14373,8 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 								lantern_z, std::vector<Block>{AIR}, std::nullopt);
 					}
 					put_threshold(door->first, door->second, segment.normal.first,
+							segment.normal.second);
+					put_garden_walk(door->first, door->second, segment.normal.first,
 							segment.normal.second);
 				}
 			}

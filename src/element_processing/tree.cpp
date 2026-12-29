@@ -620,7 +620,7 @@ void Tree::create_mapped(WorldEditor &editor, const Coord &pos,
 	// region selector still rejects water, footprints and bridge decks.
 	if (building_footprints && building_footprints->contains(pos.x, pos.z))
 		return;
-	if (!editor.owns(pos.x, pos.z) ||
+	if (!editor.owns(pos.x, pos.z) || editor.at_skylight(pos.x, pos.z) ||
 			(bridge_surface && bridge_surface->contains(pos.x, pos.z)) ||
 			editor.check_for_block(
 					pos.x, 0, pos.z, std::optional<std::vector<Block>>({WATER})))
@@ -890,6 +890,8 @@ void Tree::create_of_type(WorldEditor &editor, const Coord &pos, TreeType tree_t
 	if (!editor.owns(pos.x, pos.z))
 		return;
 	if (editor.in_drawn(pos.x, pos.z))
+		return;
+	if (editor.at_skylight(pos.x, pos.z))
 		return;
 
 	// Skip if this coordinate is inside a building

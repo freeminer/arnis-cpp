@@ -827,6 +827,12 @@ std::vector<std::pair<int32_t, int32_t>> fill_ring(const std::vector<ProcessedNo
 }
 } // namespace
 
+std::vector<std::vector<ProcessedNode>> relation_rings(
+		const ProcessedRelation &relation, ProcessedMemberRole role, const XZBBox &bbox)
+{
+	return closed_relation_rings(relation, role, bbox);
+}
+
 std::optional<CoordinateBitmap> collect_tree_keep_clear(
 		const std::vector<ProcessedElement> &elements, const XZBBox &bbox, double scale,
 		std::optional<int> channel_width_cap, int margin,

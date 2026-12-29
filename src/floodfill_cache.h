@@ -217,6 +217,10 @@ bool is_oversized_ring(const ProcessedWay &way);
 /// preserve mapped paved/leisure surfaces from being overwritten.
 bool is_sealed_surface_way(const ProcessedWay &way);
 
+// Closed, clipped relation member rings after joining split way segments.
+std::vector<std::vector<ProcessedNode>> relation_rings(
+		const ProcessedRelation &relation, ProcessedMemberRole role, const XZBBox &bbox);
+
 /// Forward declaration
 class FloodFillCache;
 

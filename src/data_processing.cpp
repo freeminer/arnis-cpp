@@ -16,6 +16,7 @@
 #include "element_processing/fm_pistes.h"
 #include "element_processing/fm_christmas_filter.h"
 #include "element_processing/fm_christmas.h"
+#include "element_processing/fm_skylights.h"
 #include "element_processing/advtrains.h"
 #include "overture.h"
 #include "deterministic_rng.h"
@@ -2991,6 +2992,19 @@ bool generate_world(WorldEditor &editor,
 	// Prepared host input already has Rust priority ordering; direct callers now
 	// retain that ordering through the full and mode-filtered views above.
 	auto &elements = mode_filtered_elements;
+	// Rust tags only building parts that are not owned by a building group or
+	// relation, then temporarily exposes those elements to geometry prescans.
+	// Keep them out of the ordinary element dispatch so they cannot become walls.
+	element_processing::fm_skylights::mark_open(
+			elements, building_data.part_groups, building_data.relation_part_groups);
+	const auto skylight_outline_suppression = mode_filter::outline_suppression_for_mode(
+			building_data.outline_suppression, args.mode);
+	auto ground_skylights = element_processing::fm_skylights::take(
+			elements,
+			[&](std::string_view kind, std::uint64_t id) {
+				return skylight_outline_suppression.contains({std::string(kind), id});
+			},
+			xzbbox);
 	// Like Rust, put eligible streets on their gently drifting grid lines before
 	// deriving any road, building or bridge masks. One World pieces keep mapped
 	// geometry so neighbouring pieces cannot make different seam decisions.
@@ -3291,13 +3305,19 @@ bool generate_world(WorldEditor &editor,
 	}
 	const auto [landmark_min_x, landmark_min_z] = editor.get_min_coords();
 	const auto [landmark_max_x, landmark_max_z] = editor.get_max_coords();
-	auto landmark_plan = landmarks::placed(args)
-								 ? landmarks::prescan(elements, landmark_anchors,
-										   {landmark_min_x, landmark_min_z,
-												   landmark_max_x, landmark_max_z},
-										   args.scale, args.rotation, {},
-										   editor.elevation_blocks_per_meter())
-								 : landmarks::PrescanResult{};
+	auto landmark_plan =
+			landmarks::placed(args)
+					? element_processing::fm_skylights::with_taken(ground_skylights,
+							  elements,
+							  [&](auto &prescan_elements) {
+								  return landmarks::prescan(prescan_elements,
+										  landmark_anchors,
+										  {landmark_min_x, landmark_min_z, landmark_max_x,
+												  landmark_max_z},
+										  args.scale, args.rotation, {},
+										  editor.elevation_blocks_per_meter());
+							  })
+					: landmarks::PrescanResult{};
 	// Building-entry drawings use the same landmark placement plan as bundled
 	// models, so replacement suppression and deferred-region holds are visible
 	// to every later generator pass.
@@ -3331,9 +3351,15 @@ bool generate_world(WorldEditor &editor,
 	// before stadiums decide which remaining OSM geometry they can replace.
 	const auto model_pipeline =
 			args.use_3d ? std::optional<models_3d::Models3dPipeline>(
-								  models_3d::Models3dPipeline::prescan(elements, args,
-										  generation_geographic_bbox, catalogue_provider,
-										  provider_suppression))
+								  element_processing::fm_skylights::with_taken(
+										  ground_skylights, elements,
+										  [&](auto &prescan_elements) {
+											  return models_3d::Models3dPipeline::prescan(
+													  prescan_elements, args,
+													  generation_geographic_bbox,
+													  catalogue_provider,
+													  provider_suppression);
+										  }))
 						: std::nullopt;
 	// Mirror Rust's offline preflight: a missing external 3D model must fail
 	// before the terrain and structures have been partially written.
@@ -4208,6 +4234,30 @@ bool generate_world(WorldEditor &editor,
 	// render duplicate building outlines.
 	auto outline_suppression = mode_filter::outline_suppression_for_mode(
 			building_data.outline_suppression, args.mode);
+	const auto ground_skylight_cells = std::make_shared<
+			const element_processing::fm_skylights::Cells>(
+			element_processing::fm_skylights::columns(
+					ground_skylights,
+					[&](std::string_view kind, std::uint64_t id) {
+						const std::pair<std::string, std::uint64_t> key{
+								std::string(kind), id};
+						return std::find(landmark_plan.suppressed.begin(),
+									   landmark_plan.suppressed.end(),
+									   key) != landmark_plan.suppressed.end() ||
+							   (model_pipeline &&
+									   std::find(model_pipeline->suppressed().begin(),
+											   model_pipeline->suppressed().end(), key) !=
+											   model_pipeline->suppressed().end());
+					},
+					[&](int x, int z) {
+						return carriageway_owner->contains(x, z) ||
+							   rail_mask.contains(x, z) || editor.in_drawn(x, z) ||
+							   bridge_surface.deck_near(
+									   x, z, editor.get_ground_level(x, z) + 1, 2);
+					}));
+	if (!ground_skylight_cells->empty())
+		editor.set_skylights(
+				element_processing::fm_skylights::bitmap(*ground_skylight_cells, xzbbox));
 	const auto element_standing = [&](const auto &key) {
 		if (outline_suppression.contains(key) ||
 				std::find(landmark_plan.suppressed.begin(),
@@ -4729,6 +4779,9 @@ bool generate_world(WorldEditor &editor,
 				max_x, max_z, args.scale);
 		if (editor.piste_index)
 			editor.piste_index->place(editor);
+		if (!ground_skylight_cells->empty())
+			tile_editor.set_skylights(element_processing::fm_skylights::bitmap(
+					*ground_skylight_cells, xzbbox));
 		// Rust reserves underground halls and entrance voids before terrain and
 		// cave generation. Keep the LIGHT placeholders until the final hall pass
 		// below so carving, ores, and decoration cannot claim those cells.
@@ -4779,6 +4832,7 @@ bool generate_world(WorldEditor &editor,
 		water_depth::pierce_support_columns(editor);
 		highways::drop_lamps_in_water(editor);
 		amenities::drop_furniture_in_water(editor);
+		element_processing::fm_skylights::lay(editor, *ground_skylight_cells);
 		// Rust's eviction path cannot run these passes after regions have been
 		// released. Match it by reopening tunnel interiors after the tile's ground,
 		// ore and water writes, then sealing any newly exposed cave fluids before
@@ -5685,6 +5739,8 @@ bool generate_world(WorldEditor &editor,
 		amenities::drop_furniture_in_water(editor);
 	if (!regional_ground_passes)
 		highways::drop_lamps_in_water(editor);
+	if (!regional_ground_passes)
+		element_processing::fm_skylights::lay(editor, *ground_skylight_cells);
 	// Keep the surface mask alive when the post-generation style pass needs to
 	// distinguish roads/paving from natural ground; otherwise release it before
 	// model placement, as Rust does after the ground/ore/water passes.
