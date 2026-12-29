@@ -1358,7 +1358,9 @@ TrainRouteNetwork TrainRouteNetwork::build(const std::vector<ProcessedElement> &
 {
 	TrainRouteNetwork result;
 	result.size_ = std::clamp(scale, 0.4, 3.0);
-	result.world_bounds_ = {world.min_x(), world.min_z(), world.max_x(), world.max_z()};
+	result.world_bounds_ = {static_cast<double>(world.min_x()),
+			static_cast<double>(world.min_z()), static_cast<double>(world.max_x()),
+			static_cast<double>(world.max_z())};
 	const ::XZBBox clipping_world(
 			world.min_x(), world.min_z(), world.max_x(), world.max_z());
 	auto track_pieces =

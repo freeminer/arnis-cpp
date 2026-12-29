@@ -734,7 +734,7 @@ int street_step(
 		WorldEditor &editor, int x, int y, int z, bool street_here, const Args &args)
 {
 	if (!args.lowered_streets || args.one_world_enabled() || args.hytale ||
-			editor.on_sunk_street(x, z))
+			editor.on_sunk_street(x, z) || editor.fixed_step(x, z))
 		return 0;
 	const auto walked = [&](int px, int pz) {
 		return (editor.walks_by_sunk_at(px, pz) && !editor.on_carriageway(px, pz)) ||

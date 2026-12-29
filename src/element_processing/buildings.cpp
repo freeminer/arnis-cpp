@@ -13990,6 +13990,98 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 		editor->set_block_with_properties_absolute(upper, x,
 				start_y_offset + abs_terrain_offset + 2, z, std::nullopt, std::nullopt);
 	};
+	const std::unordered_set<std::pair<int, int>, PairHash> own_entrance_footprint(
+			cached_floor_area.begin(), cached_floor_area.end());
+	const auto put_return_stair = [&](int x, int z, int nx, int nz, int floor,
+										  Block base) {
+		if (std::abs(nx) + std::abs(nz) != 1)
+			return;
+		const int start_x = x + nx, start_z = z + nz;
+		const auto start_ground = editor->terrain_level(start_x, start_z);
+		if (!start_ground || floor - *start_ground < 3 || floor - *start_ground > 6)
+			return;
+		const auto foreign = [&](int px, int pz) {
+			return building_footprints && building_footprints->contains(px, pz) &&
+				   !own_entrance_footprint.contains({px, pz});
+		};
+		const auto obstructed = [&](int px, int pz) {
+			return !editor->in_bounds(px, pz) || editor->on_carriageway(px, pz) ||
+				   editor->on_sunk_street(px, pz) || editor->on_wall_footprint(px, pz) ||
+				   editor->on_rail_bed(px, pz) || editor->is_barrier(px, pz) ||
+				   editor->water_at(px, pz) || editor->mapped_trunk_at(px, pz) ||
+				   foreign(px, pz);
+		};
+		struct ReturnStep
+		{
+			int x, z, ground, top;
+		};
+		std::optional<std::pair<std::pair<int, int>, std::vector<ReturnStep>>> best;
+		for (const auto along : {std::pair{-nz, nx}, std::pair{nz, -nx}}) {
+			std::vector<ReturnStep> run;
+			for (int i = 0; i <= 7; ++i) {
+				const int sx = start_x + i * along.first;
+				const int sz = start_z + i * along.second;
+				const auto sampled_ground = editor->terrain_level(sx, sz);
+				if (!sampled_ground)
+					break;
+				const int ground = *sampled_ground;
+				const int top = floor - std::max(i - 1, 0);
+				const auto air = [&](int ax, int ay, int az) {
+					const auto block = editor->get_block_absolute(ax, ay, az);
+					return !block || *block == AIR;
+				};
+				bool clear_headroom = true;
+				for (int h = ground + 1; h <= top + 2; ++h)
+					clear_headroom = clear_headroom && air(sx, h, sz);
+				if (obstructed(sx, sz) || ground > top || top - ground > 6 ||
+						!clear_headroom)
+					break;
+				if (i >= 2 && ground == top) {
+					if (run.size() >= 3 && (!best || run.size() < best->second.size()))
+						best = std::pair{along, std::move(run)};
+					break;
+				}
+				const int side_x = sx + nx, side_z = sz + nz;
+				const auto side_ground = editor->terrain_level(side_x, side_z);
+				if (ground >= top || editor->on_mapped_path(sx, sz) ||
+						editor->on_pedestrian_street(sx, sz) ||
+						obstructed(side_x, side_z) || !side_ground ||
+						!air(side_x, *side_ground + 1, side_z))
+					break;
+				run.push_back({sx, sz, ground, top});
+			}
+		}
+		if (!best || best->second.empty())
+			return;
+		const auto [dx, dz] = best->first;
+		const StairFacing facing = dx > 0	? StairFacing::West
+								   : dx < 0 ? StairFacing::East
+								   : dz > 0 ? StairFacing::North
+											: StairFacing::South;
+		const auto stair = create_stair_with_properties(
+				get_stair_block_for_material(base), facing, StairShape::Straight);
+		const auto &run = best->second;
+		const auto &last = run.back();
+		const int exit_x = last.x + dx, exit_z = last.z + dz;
+		if (editor->lowers_streets() && !editor->on_mapped_path(exit_x, exit_z) &&
+				!editor->on_pedestrian_street(exit_x, exit_z)) {
+			editor->set_block_with_properties_absolute(stair, exit_x,
+					last.top - 1 + abs_terrain_offset, exit_z, std::vector<Block>{AIR},
+					std::nullopt);
+			editor->fix_step(exit_x, exit_z);
+		}
+		for (std::size_t i = 0; i < run.size(); ++i) {
+			const auto &step = run[i];
+			for (int h = step.ground + 1; h < step.top; ++h)
+				editor->set_block_absolute(base, step.x, h + abs_terrain_offset, step.z,
+						std::vector<Block>{AIR}, std::nullopt);
+			if (i > 0)
+				editor->set_block_with_properties_absolute(stair, step.x,
+						step.top + abs_terrain_offset, step.z, std::vector<Block>{AIR},
+						std::nullopt);
+			editor->fix_step(step.x, step.z);
+		}
+	};
 	const auto put_doorstep = [&](int x, int z, int nx, int nz) {
 		if (!terrain_enabled || min_level_offset != 0)
 			return;
@@ -13998,16 +14090,25 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 		if (!ground)
 			return;
 		const int drop = start_y_offset - *ground;
-		if (drop < 1 || drop > max_steps)
+		const Block threshold_base =
+				base_course_block != wall_block ? base_course_block : STONE_BRICKS;
+		const Block stair_base = get_stair_block_for_material(threshold_base);
+		if (drop < 1)
 			return;
+		if (drop > max_steps) {
+			put_return_stair(x, z, nx, nz, start_y_offset, threshold_base);
+			return;
+		}
 		for (int step = 1; step <= drop; ++step) {
 			const int sx = x + nx * step;
 			const int sz = z + nz * step;
 			const int sy = start_y_offset - step + 1;
 			if (step > 1) {
 				const auto cell_ground = editor->terrain_level(sx, sz);
-				if (!cell_ground || *cell_ground < sy - 1)
+				if (!cell_ground || *cell_ground < sy - 1) {
+					put_return_stair(x, z, nx, nz, start_y_offset, threshold_base);
 					return;
+				}
 			}
 		}
 		const int toward_door_x = -nx;
@@ -14016,8 +14117,6 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 				std::abs(toward_door_x) >= std::abs(toward_door_z)
 						? (toward_door_x >= 0 ? StairFacing::East : StairFacing::West)
 						: (toward_door_z >= 0 ? StairFacing::South : StairFacing::North);
-		const Block stair_base = get_stair_block_for_material(
-				base_course_block != wall_block ? base_course_block : STONE_BRICKS);
 		for (int step = 1; step <= drop; ++step) {
 			const int sx = x + nx * step;
 			const int sz = z + nz * step;
