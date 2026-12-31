@@ -1309,7 +1309,6 @@ void WalkNetwork::untrap()
 				auto &[i, k] = stack.back();
 				if (k < lanes_[i].next.size()) {
 					const auto j = lanes_[i].next[k++];
-					stack.emplace_back(i, k);
 					if (j < n && !seen[j]) {
 						seen[j] = true;
 						stack.emplace_back(j, 0);
