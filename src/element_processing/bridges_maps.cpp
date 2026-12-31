@@ -2215,7 +2215,7 @@ BridgeStructureMap BridgeStructureMap::build(
 				if (!deck_live.back() || deck_profiles.back().empty())
 					continue;
 				const auto &way = *bridge_ways[idx];
-				for (const auto [xz, cell] : {std::pair{std::pair{way.nodes.front().x,
+				for (const auto &[xz, cell] : {std::pair{std::pair{way.nodes.front().x,
 																way.nodes.front().z},
 													  std::size_t{0}},
 							 std::pair{std::pair{way.nodes.back().x, way.nodes.back().z},

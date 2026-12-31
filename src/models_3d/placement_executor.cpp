@@ -10,7 +10,6 @@
 #include "../landmarks.h"
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <bit>
 #include <cctype>
 #include <cmath>
@@ -19,7 +18,6 @@
 #include <map>
 #include <new>
 #include <optional>
-#include <thread>
 #include <unordered_map>
 
 namespace arnis::models_3d
@@ -27,30 +25,6 @@ namespace arnis::models_3d
 namespace
 {
 constexpr int TREE_SWEEP_REACH = 10;
-
-struct ModelOverride
-{
-	std::uint64_t id;
-	double yaw_degrees;
-	double scale;
-	std::vector<std::pair<std::array<float, 3>, Block>> palette;
-};
-
-const ModelOverride *model_override(std::uint64_t id)
-{
-	// Keep per-model corrections as data, matching the Rust 3DMR placement
-	// override table. A model can independently correct orientation, size, and
-	// material matching without adding another branch to placement execution.
-	static const std::array<ModelOverride, 1> overrides{{
-			{4, 44.3, 1.035,
-					{{{77.0f / 255.0f, 51.0f / 255.0f, 36.0f / 255.0f}, BROWN_TERRACOTTA},
-							{{137.0f / 255.0f, 104.0f / 255.0f, 79.0f / 255.0f},
-									MUD_BRICKS}}},
-	}};
-	const auto it = std::find_if(overrides.begin(), overrides.end(),
-			[&](const ModelOverride &entry) { return entry.id == id; });
-	return it == overrides.end() ? nullptr : &*it;
-}
 
 std::uint64_t palette_hash(std::uint64_t seed, const std::array<int, 3> &position)
 {
@@ -531,17 +505,6 @@ bool place_grounded_voxels(world_editor::WorldEditor &editor, std::vector<Voxel>
 	return true;
 }
 
-bool place_grounded(world_editor::WorldEditor &editor, const ModelAsset &asset,
-		const WorldTransform &transform, int ground_y, int elevation,
-		ModelPlacementStats &stats, const std::vector<Block> *fallback_palette = nullptr,
-		const std::optional<wikidata::ResolvedPaletteLayers> *layers = nullptr,
-		std::uint64_t palette_seed = 0, bool wikidata_foundation = false)
-{
-	return place_grounded_voxels(editor, voxelize_asset(asset, transform), ground_y,
-			elevation, stats, fallback_palette, layers, palette_seed,
-			wikidata_foundation);
-}
-
 int ground_for(
 		world_editor::WorldEditor &editor, int min_x, int min_z, int max_x, int max_z)
 {
@@ -555,6 +518,60 @@ bool place_model_voxels_grounded(world_editor::WorldEditor &editor,
 	ModelPlacementStats ignored_stats;
 	return place_grounded_voxels(editor, std::move(voxels), ground_y, 0, ignored_stats,
 			nullptr, nullptr, 0, add_foundation);
+}
+
+std::vector<Voxel> convert_wikidata_model(const ModelAsset &asset,
+		const wikidata::Placement &placement, double blocks_per_meter)
+{
+	if (!std::isfinite(blocks_per_meter) || blocks_per_meter <= 0)
+		return {};
+	if (asset.format == ModelFormat::BinarySTL) {
+		const auto triangles = parse_binary_stl(asset.bytes);
+		const auto bounds = stl_bbox(triangles);
+		if (!bounds)
+			return {};
+		const auto fit = derive_stl_fit(
+				bounds->first, bounds->second, placement, blocks_per_meter);
+		if (!fit)
+			return {};
+		std::array<float, 3> raw{}, extent{};
+		for (std::size_t i = 0; i < raw.size(); ++i)
+			raw[i] = bounds->second[i] - bounds->first[i];
+		for (std::size_t i = 0; i < extent.size(); ++i)
+			extent[i] = std::abs(raw[fit->axes[i].first] * fit->scale[i]) /
+						float(blocks_per_meter);
+		const float largest = std::max({extent[0], extent[1], extent[2]});
+		if (!std::isfinite(largest) || std::max(extent[0], extent[2]) > 225.0f ||
+				extent[1] > 600.0f || largest < 2.0f)
+			return {};
+		const WorldTransform transform(0, 1, {0, 0, 0}, {1, 1, 1}, placement.yaw_degrees,
+				float(placement.anchor_x), 0.0f, float(placement.anchor_z));
+		return voxelize_fitted_stl(asset, placement, blocks_per_meter, transform);
+	}
+	float intrinsic_scale = 1.0f;
+	const float model_y = asset.max[1] - asset.min[1];
+	const float model_xz =
+			std::max(asset.max[0] - asset.min[0], asset.max[2] - asset.min[2]);
+	if (placement.height_m && model_y > 1e-4f)
+		intrinsic_scale = float(*placement.height_m) / model_y;
+	else if (placement.xz_extent_m && model_xz > 1e-4f)
+		intrinsic_scale = float(*placement.xz_extent_m) / model_xz;
+	const float scale = intrinsic_scale * float(blocks_per_meter);
+	if (!std::isfinite(scale) || scale <= 0)
+		return {};
+	const float ex =
+			std::abs(asset.max[0] - asset.min[0]) * scale / float(blocks_per_meter);
+	const float ey =
+			std::abs(asset.max[1] - asset.min[1]) * scale / float(blocks_per_meter);
+	const float ez =
+			std::abs(asset.max[2] - asset.min[2]) * scale / float(blocks_per_meter);
+	const float largest = std::max({ex, ey, ez});
+	if (!std::isfinite(largest) || std::max(ex, ez) > 225.0f || ey > 600.0f ||
+			largest < 2.0f)
+		return {};
+	const WorldTransform transform(0, scale, {0, 0, 0}, {1, 1, 1}, placement.yaw_degrees,
+			float(placement.anchor_x), -asset.min[1] * scale, float(placement.anchor_z));
+	return voxelize_asset(asset, transform);
 }
 
 std::optional<wikidata::ResolvedPaletteLayers> wikidata::resolve_palette_layers(
@@ -629,223 +646,43 @@ ModelPlacementStats place_wikidata_prescan(ModelProvider &provider,
 		// Keep one malformed Commons asset from aborting the remaining
 		// Wikidata placements, matching Rust's per-model error handling.
 		try {
-			const auto *entry = lookup_wikidata(placement.qid);
-			const std::string cache_key =
-					entry && !entry->url.empty() ? entry->url : placement.qid;
-			auto [cached, inserted] = assets_by_url.try_emplace(cache_key);
-			if (inserted)
-				cached->second = provider.fetch(placement.qid);
-			if (!cached->second)
+			std::vector<Voxel> voxels;
+			bool uses_context_palette = placement.uses_context_palette;
+			if (placement.voxels) {
+				voxels = *placement.voxels;
+			} else {
+				const auto *entry = lookup_wikidata(placement.qid);
+				const std::string cache_key =
+						entry && !entry->url.empty() ? entry->url : placement.qid;
+				auto [cached, inserted] = assets_by_url.try_emplace(cache_key);
+				if (inserted)
+					cached->second = provider.fetch(placement.qid);
+				if (!cached->second)
+					continue;
+				uses_context_palette = cached->second->format == ModelFormat::BinarySTL;
+				voxels = convert_wikidata_model(
+						*cached->second, placement, blocks_per_meter);
+			}
+			if (voxels.empty())
 				continue;
-			const auto &asset = *cached->second;
 			const int ground = ground_for(editor, placement.footprint.min_x,
 					placement.footprint.min_z, placement.footprint.max_x,
 					placement.footprint.max_z);
-			if (asset.format == ModelFormat::BinarySTL) {
-				const auto triangles = parse_binary_stl(asset.bytes);
-				const auto bounds = stl_bbox(triangles);
-				if (!bounds)
-					continue;
-				auto fit = derive_stl_fit(
-						bounds->first, bounds->second, placement, blocks_per_meter);
-				if (!fit)
-					continue;
-				std::array<float, 3> raw{};
-				std::array<float, 3> extent{};
-				for (std::size_t i = 0; i < raw.size(); ++i)
-					raw[i] = bounds->second[i] - bounds->first[i];
-				for (std::size_t i = 0; i < extent.size(); ++i)
-					extent[i] = std::abs(raw[fit->axes[i].first] * fit->scale[i]) /
-								float(blocks_per_meter);
-				const float largest = std::max({extent[0], extent[1], extent[2]});
-				if (!std::isfinite(largest) || std::max(extent[0], extent[2]) > 225.0f ||
-						extent[1] > 600.0f || largest < 2.0f)
-					continue;
-				WorldTransform transform(0, 1, {0, 0, 0}, {1, 1, 1},
-						placement.yaw_degrees, float(placement.anchor_x), float(ground),
-						float(placement.anchor_z));
-				std::uint64_t qid_seed = 0xcbf29ce484222325ULL;
-				for (unsigned char c : placement.qid) {
-					qid_seed ^= c;
-					qid_seed *= 0x100000001b3ULL;
-				}
-				place_grounded_voxels(editor,
-						voxelize_fitted_stl(
-								asset, placement, blocks_per_meter, transform),
-						ground, 0, stats, &placement.palette, &placement.palette_layers,
-						qid_seed, true);
-				continue;
+			std::uint64_t qid_seed = 0xcbf29ce484222325ULL;
+			for (unsigned char c : placement.qid) {
+				qid_seed ^= c;
+				qid_seed *= 0x100000001b3ULL;
 			}
-			// Rust derives an intrinsic GLB scale in model/metre units, then applies
-			// Args::scale in WorldTransform. Fold that world scale into `scale` here.
-			// Keep Rust's guarded match order: a valid height wins; otherwise a valid
-			// footprint can still size a model whose vertical bounds are degenerate.
-			float intrinsic_scale = 1.0f;
-			const float model_y = asset.max[1] - asset.min[1];
-			const float model_xz =
-					std::max(asset.max[0] - asset.min[0], asset.max[2] - asset.min[2]);
-			if (placement.height_m && model_y > 1e-4f)
-				intrinsic_scale = float(*placement.height_m) / model_y;
-			else if (placement.xz_extent_m && model_xz > 1e-4f)
-				intrinsic_scale = float(*placement.xz_extent_m) / model_xz;
-			const float scale = intrinsic_scale * float(blocks_per_meter);
-			if (!std::isfinite(scale) || scale <= 0)
-				continue;
-			// Same final-world safety envelope as Rust's GLB/STL placement code.
-			// `scale` is in blocks/model-unit here, so convert the transformed bbox
-			// back to metres before expensive voxelisation.
-			const float ex = std::abs(asset.max[0] - asset.min[0]) * scale /
-							 float(blocks_per_meter);
-			const float ey = std::abs(asset.max[1] - asset.min[1]) * scale /
-							 float(blocks_per_meter);
-			const float ez = std::abs(asset.max[2] - asset.min[2]) * scale /
-							 float(blocks_per_meter);
-			const float largest = std::max({ex, ey, ez});
-			if (!std::isfinite(largest) || std::max(ex, ez) > 225.0f || ey > 600.0f ||
-					largest < 2.0f)
-				continue;
-			// Rust's Wikidata GLB path anchors the transformed model origin at the
-			// OSM coordinate; it does not recenter the model's XZ bounds. Keep the
-			// same origin here so off-center GLB geometry lands at the same place.
-			WorldTransform transform(0, scale, {0, 0, 0}, {1, 1, 1},
-					placement.yaw_degrees, float(placement.anchor_x),
-					float(ground) - asset.min[1] * scale, float(placement.anchor_z));
-			// Rust preserves GLB-authored material and vertex colors. Contextual
-			// Wikidata palettes are only used for STL, whose triangles carry no
-			// reliable material colors; do not recolor the GLB voxelizer's
-			// STONE_BRICKS fallback here.
-			place_grounded(editor, asset, transform, ground, 0, stats, nullptr, nullptr,
-					0, true);
+			place_grounded_voxels(editor, std::move(voxels), ground, 0, stats,
+					uses_context_palette ? &placement.palette : nullptr,
+					uses_context_palette ? &placement.palette_layers : nullptr, qid_seed,
+					true);
 		} catch (const std::bad_alloc &) {
 			throw;
 		} catch (const std::exception &error) {
 			std::cerr << "Warning: Wikidata model voxelization/fetch failed ("
 					  << placement.qid << ", OSM " << placement.osm_kind << ' '
 					  << placement.osm_id << "): " << error.what() << '\n';
-			continue;
-		}
-	}
-	return stats;
-}
-
-ModelPlacementStats place_three_dmr_prescan(three_dmr::Client &provider,
-		world_editor::WorldEditor &editor, const three_dmr::PrescanResult &prescan,
-		double blocks_per_meter, std::optional<std::span<const std::size_t>> indices)
-{
-	ModelPlacementStats stats;
-	const std::size_t placement_count =
-			indices ? indices->size() : prescan.placements.size();
-	if (!std::isfinite(blocks_per_meter) || blocks_per_meter <= 0 || placement_count == 0)
-		return stats;
-
-	// Rust fetches metadata and model bytes once per distinct 3DMR ID, then
-	// reuses that pair for every OSM placement. Apart from avoiding repeated
-	// cache reads and GLB parsing, this keeps duplicate tags from multiplying
-	// memory use during a single generation pass.
-	std::vector<std::uint64_t> model_ids;
-	model_ids.reserve(placement_count);
-	for (std::size_t placement_index = 0; placement_index < placement_count;
-			++placement_index) {
-		const auto &placement = prescan.placements.at(
-				indices ? (*indices)[placement_index] : placement_index);
-		model_ids.push_back(placement.model_id);
-	}
-	std::sort(model_ids.begin(), model_ids.end());
-	model_ids.erase(std::unique(model_ids.begin(), model_ids.end()), model_ids.end());
-	std::unordered_map<std::uint64_t, three_dmr::ModelInfo> infos;
-	std::unordered_map<std::uint64_t, ModelAsset> assets;
-	infos.reserve(model_ids.size());
-	assets.reserve(model_ids.size());
-	struct FetchedModel
-	{
-		three_dmr::ModelInfo info;
-		ModelAsset asset;
-	};
-	std::vector<std::optional<FetchedModel>> fetched(model_ids.size());
-	std::atomic_size_t next{0};
-	const auto available_workers = std::max(1u, std::thread::hardware_concurrency());
-	const auto rayon_like_workers = std::max<std::size_t>(
-			1, static_cast<std::size_t>(static_cast<double>(available_workers) * .9));
-	const auto worker_count = std::min(model_ids.size(), rayon_like_workers);
-	std::vector<std::thread> workers;
-	workers.reserve(worker_count);
-	for (std::size_t worker = 0; worker < worker_count; ++worker) {
-		workers.emplace_back([&] {
-			for (;;) {
-				const auto index = next.fetch_add(1, std::memory_order_relaxed);
-				if (index >= model_ids.size())
-					return;
-				try {
-					const auto id = model_ids[index];
-					auto info = provider.info(id);
-					if (!info)
-						continue;
-					auto asset = provider.fetch(std::to_string(id));
-					if (asset)
-						fetched[index].emplace(
-								FetchedModel{std::move(*info), std::move(*asset)});
-				} catch (...) {
-					// Match Rust's per-ID fetch failure behavior: skip this model while
-					// allowing other independent provider requests to complete.
-				}
-			}
-		});
-	}
-	for (auto &worker : workers)
-		worker.join();
-	for (std::size_t i = 0; i < fetched.size(); ++i) {
-		if (!fetched[i])
-			continue;
-		infos.emplace(model_ids[i], std::move(fetched[i]->info));
-		assets.emplace(model_ids[i], std::move(fetched[i]->asset));
-	}
-
-	for (std::size_t placement_index = 0; placement_index < placement_count;
-			++placement_index) {
-		const auto &placement = prescan.placements.at(
-				indices ? (*indices)[placement_index] : placement_index);
-		++stats.attempted;
-		try {
-			const auto asset = assets.find(placement.model_id);
-			const auto info = infos.find(placement.model_id);
-			if (asset == assets.end() || info == infos.end())
-				continue;
-			const int ground = ground_for(editor, placement.footprint.min_x,
-					placement.footprint.min_z, placement.footprint.max_x,
-					placement.footprint.max_z);
-			const auto *correction = model_override(placement.model_id);
-			const double model_scale =
-					info->second.scale * (correction ? correction->scale : 1.0);
-			const double extra_yaw = correction ? correction->yaw_degrees : 0.0;
-			WorldTransform transform(info->second.rotation, model_scale,
-					info->second.translation,
-					{float(blocks_per_meter), float(blocks_per_meter),
-							float(blocks_per_meter)},
-					placement.world_yaw_degrees + extra_yaw, float(placement.anchor_x),
-					float(ground), float(placement.anchor_z));
-			if (correction && !correction->palette.empty() &&
-					asset->second.format == ModelFormat::GLB) {
-				const float span =
-						std::max({(asset->second.max[0] - asset->second.min[0]) *
-										  float(blocks_per_meter),
-								(asset->second.max[1] - asset->second.min[1]) *
-										float(blocks_per_meter),
-								(asset->second.max[2] - asset->second.min[2]) *
-										float(blocks_per_meter)});
-				const Work work = Work::for_span(span, float(blocks_per_meter));
-				place_grounded_voxels(editor,
-						voxelize_glb_with_palette(asset->second.bytes, transform,
-								correction->palette, &work),
-						ground, 0, stats);
-			} else {
-				place_grounded(editor, asset->second, transform, ground, 0, stats);
-			}
-		} catch (const std::bad_alloc &) {
-			throw;
-		} catch (const std::exception &error) {
-			std::cerr << "Warning: 3DMR model " << placement.model_id << " (OSM "
-					  << placement.osm_id << ") voxelization failed: " << error.what()
-					  << '\n';
 			continue;
 		}
 	}

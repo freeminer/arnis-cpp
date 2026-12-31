@@ -365,8 +365,8 @@ std::size_t take_out_surface(std::vector<std::vector<double>> &heights,
 				for (std::size_t r = first; r < end; ++r) {
 					const auto [start, stop] = buildings.rings[r];
 					for (std::size_t p = start; p < stop; ++p) {
-						const auto [ax, az] = points[p];
-						const auto [bx, bz] = points[p + 1 == stop ? start : p + 1];
+						const auto &[ax, az] = points[p];
+						const auto &[bx, bz] = points[p + 1 == stop ? start : p + 1];
 						if ((az <= yc) != (bz <= yc))
 							xs.push_back(ax + (yc - az) * (bx - ax) / (bz - az));
 					}

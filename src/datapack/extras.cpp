@@ -16,12 +16,18 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
+#include <iterator>
+#include <map>
+#include <sstream>
 #include <string>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -41,6 +47,7 @@ Extras Extras::from_args(const Args &args)
 	out.disasters = args.disasters;
 	out.cars = args.moving_vehicles_enabled();
 	out.pedestrians = args.pedestrians;
+	out.rides = args.rides && is_earth(args.body);
 	return out;
 }
 
@@ -51,6 +58,7 @@ Extras Extras::for_format(WorldFormat format) const
 	if (format == WorldFormat::BedrockMcWorld) {
 		Extras out;
 		out.cars = cars;
+		out.rides = false;
 		return out;
 	}
 	return {};
@@ -59,7 +67,7 @@ Extras Extras::for_format(WorldFormat format) const
 bool Extras::any() const
 {
 	return gravity || traffic_lights || discoveries || pause_menu || outbreak ||
-		   disasters || cars || trains || crossings || pedestrians;
+		   disasters || cars || trains || crossings || pedestrians || rides;
 }
 
 bool Extras::wants_places() const
@@ -84,6 +92,10 @@ bool selected_asset(
 		const std::filesystem::path &relative, const std::vector<Feature> &features)
 {
 	const auto path = relative.generic_string();
+	if (path == "data/arnis/advancement/rides/board.json")
+		return std::any_of(features.begin(), features.end(), [](const Feature &feature) {
+			return feature.enabled && std::string(feature.name) == "rides";
+		});
 	if (path == "data/arnis/function/load.mcfunction" ||
 			path.starts_with("data/arnis/function/util/") ||
 			path == "ov101/data/arnis/function/util/daytime.mcfunction")
@@ -177,6 +189,8 @@ json pack_metadata(const std::vector<Feature> &features)
 			active.emplace_back("level crossings");
 		else if (feature.name == std::string("walk"))
 			active.emplace_back("pedestrians");
+		else if (feature.name == std::string("rides"))
+			active.emplace_back("animated rides");
 		else if (feature.name == std::string("discoveries"))
 			active.emplace_back("discoveries");
 		else if (feature.name == std::string("menu"))
@@ -187,7 +201,7 @@ json pack_metadata(const std::vector<Feature> &features)
 			active.emplace_back("disasters");
 	}
 	json overlays = json::array();
-	for (const auto [format, directory] :
+	for (const auto &[format, directory] :
 			std::array<std::pair<std::uint32_t, const char *>, 6>{
 					{{71, "ov71"}, {80, "ov80"}, {88, "ov88"}, {101, "ov101"},
 							{107, "ov107"}, {121, "ov121"}}}) {
@@ -327,7 +341,8 @@ bool install_runtime_extras(const std::filesystem::path &world, const Args &args
 		std::optional<int> highest_surface, const disasters::Surface *surface,
 		std::optional<int> sea_y,
 		const std::vector<std::pair<std::string, std::string>> *walk_functions,
-		const std::vector<std::pair<std::string, std::string>> *crossing_functions)
+		const std::vector<std::pair<std::string, std::string>> *crossing_functions,
+		const std::vector<std::pair<std::string, std::string>> *ride_functions)
 {
 	if (!args.java() || args.one_world_enabled() || world.empty())
 		return true;
@@ -339,16 +354,18 @@ bool install_runtime_extras(const std::filesystem::path &world, const Args &args
 	const bool moving_crossings =
 			moving_trains && crossing_functions && !crossing_functions->empty();
 	const bool pedestrians = enabled.pedestrians;
+	const bool rides = enabled.rides && ride_functions && !ride_functions->empty();
 	const bool has_discoveries = enabled.discoveries && !places.empty();
 	const bool menu = enabled.pause_menu;
 	const bool outbreak = enabled.outbreak;
 	const bool disasters = enabled.disasters;
 	if (!gravity && !traffic && !moving_cars && !moving_trains && !moving_crossings &&
-			!pedestrians && !enabled.discoveries && !menu && !outbreak && !disasters)
+			!pedestrians && !rides && !enabled.discoveries && !menu && !outbreak &&
+			!disasters)
 		return true;
 	const std::vector<Feature> features{{"gravity", gravity}, {"traffic", traffic},
 			{"cars", moving_cars}, {"trains", moving_trains}, {"walk", pedestrians},
-			{"xing", moving_crossings}, {"disaster", disasters},
+			{"rides", rides}, {"xing", moving_crossings}, {"disaster", disasters},
 			{"discoveries", enabled.discoveries}, {"menu", menu}, {"outbreak", outbreak}};
 	const auto source_root = assets::path("minecraft/datapack_extras");
 	const auto target_root = world / "datapacks" / PACK_NAME;
@@ -667,10 +684,234 @@ bool install_runtime_extras(const std::filesystem::path &world, const Args &args
 		for (const auto &[path, contents] : *walk_functions)
 			if (!write_text(target_root / path, contents, error))
 				return false;
+	if (rides && ride_functions)
+		for (const auto &[path, contents] : *ride_functions) {
+			const auto destination = target_root / path;
+			std::string combined;
+			if (path == "data/arnis/function/rides/load.mcfunction" ||
+					path == "data/arnis/function/rides/tick.mcfunction") {
+				std::ifstream input(destination, std::ios::binary);
+				if (input)
+					combined.assign(std::istreambuf_iterator<char>(input),
+							std::istreambuf_iterator<char>());
+			}
+			combined += contents;
+			if (!write_text(destination, combined, error))
+				return false;
+		}
 	if (!world_utils::enable_datapack_in_level_dat(world, PACK_NAME, error))
 		return false;
 	if ((outbreak || disasters) && !world_utils::start_in_survival(world, error))
 		return false;
 	return true;
+}
+
+std::vector<std::pair<std::string, std::string>> ride_datapack_functions(
+		const std::vector<fm::Ride> &rides)
+{
+	if (rides.empty())
+		return {};
+	constexpr std::int64_t view = 192;
+	constexpr std::size_t poses_per_line = 128;
+	struct Path
+	{
+		std::size_t id{};
+		bool rotating{};
+		double radius{1.0};
+		std::array<double, 3> min{INFINITY, INFINITY, INFINITY};
+		std::array<double, 3> max{-INFINITY, -INFINITY, -INFINITY};
+	};
+	auto coordinate = [](double value) {
+		char buffer[64];
+		std::snprintf(buffer, sizeof(buffer), "%.3f", value);
+		std::string text(buffer);
+		while (text.size() > 1 && text.back() == '0')
+			text.pop_back();
+		if (text.back() == '.')
+			text.push_back('0');
+		return text;
+	};
+	auto quaternion = [](const std::array<double, 4> &q) {
+		char buffer[160];
+		std::snprintf(buffer, sizeof(buffer), "[%.6ff,%.6ff,%.6ff,%.6ff]", q[0], q[1],
+				q[2], q[3]);
+		return std::string(buffer);
+	};
+	auto area = [=](const Path &path) {
+		const auto min_x = static_cast<std::int64_t>(std::floor(path.min[0])) - view;
+		const auto min_y = static_cast<std::int64_t>(std::floor(path.min[1])) - view;
+		const auto min_z = static_cast<std::int64_t>(std::floor(path.min[2])) - view;
+		const auto max_x = static_cast<std::int64_t>(std::ceil(path.max[0])) + view;
+		const auto max_y = static_cast<std::int64_t>(std::ceil(path.max[1])) + view;
+		const auto max_z = static_cast<std::int64_t>(std::ceil(path.max[2])) + view;
+		return "@a[x=" + std::to_string(min_x) + ",y=" + std::to_string(min_y) +
+			   ",z=" + std::to_string(min_z) + ",dx=" + std::to_string(max_x - min_x) +
+			   ",dy=" + std::to_string(max_y - min_y) +
+			   ",dz=" + std::to_string(max_z - min_z) + "]";
+	};
+	std::vector<std::pair<std::string, std::string>> files;
+	std::string load, tick;
+	auto add_file = [&files](std::string name, std::string body) {
+		files.emplace_back("data/arnis/function/rides/" + std::move(name) + ".mcfunction",
+				std::move(body));
+	};
+	add_file("place",
+			"$execute positioned $(x) $(y) $(z) if loaded ~ ~ ~ if entity @a[distance=..192] run function arnis:rides/d$(id) with storage arnis:ride part\n");
+	std::unordered_map<const std::vector<fm::RidePose> *, Path> paths;
+	std::map<std::uint32_t, std::map<std::uint32_t, std::string>> groups;
+	std::size_t next_part = 0;
+	for (std::size_t r = 0; r < rides.size(); ++r) {
+		const auto &ride = rides[r];
+		std::map<std::uint32_t, std::string> runs;
+		std::optional<Path> bounds;
+		for (const auto &part : ride.parts) {
+			if (!part.poses || part.poses->empty())
+				continue;
+			const auto ticks = std::clamp(part.interval, 1U, 20U);
+			const auto *identity = part.poses.get();
+			auto found = paths.find(identity);
+			if (found == paths.end()) {
+				Path path;
+				path.id = paths.size();
+				const auto &poses = *part.poses;
+				auto previous = poses.back();
+				for (const auto &pose : poses) {
+					const std::array<double, 3> values{pose.x, pose.y, pose.z};
+					for (std::size_t axis = 0; axis < values.size(); ++axis) {
+						path.min[axis] = std::min(path.min[axis], values[axis]);
+						path.max[axis] = std::max(path.max[axis], values[axis]);
+					}
+					path.radius = std::max(path.radius,
+							std::hypot(
+									std::hypot(pose.x - previous.x, pose.z - previous.z),
+									pose.y - previous.y) +
+									1.0);
+					path.rotating = path.rotating || pose.rotation != previous.rotation;
+					previous = pose;
+				}
+				load += "scoreboard players set #n" + std::to_string(path.id) +
+						" arnis.ride " + std::to_string(poses.size()) +
+						"\ndata modify storage arnis:rides p" + std::to_string(path.id) +
+						" set value []\n";
+				for (std::size_t start = 0; start < poses.size();
+						start += poses_per_line) {
+					std::ostringstream line;
+					line << "data modify storage arnis:ride tmp set value [";
+					const auto end = std::min(poses.size(), start + poses_per_line);
+					for (auto i = start; i < end; ++i) {
+						if (i != start)
+							line << ',';
+						const auto &pose = poses[i];
+						line << "{x:\"" << coordinate(pose.x) << "\",y:\""
+							 << coordinate(pose.y) << "\",z:\"" << coordinate(pose.z)
+							 << "\"";
+						if (path.rotating)
+							line << ",q:" << quaternion(pose.rotation);
+						line << '}';
+					}
+					line << "]\ndata modify storage arnis:rides p" << path.id
+						 << " append from storage arnis:ride tmp[]\n";
+					load += line.str();
+				}
+				found = paths.emplace(identity, path).first;
+			}
+			const auto &path = found->second;
+			if (!bounds)
+				bounds = path;
+			else
+				for (std::size_t axis = 0; axis < 3; ++axis) {
+					bounds->min[axis] = std::min(bounds->min[axis], path.min[axis]);
+					bounds->max[axis] = std::max(bounds->max[axis], path.max[axis]);
+				}
+			const auto radius = static_cast<std::uint32_t>(std::ceil(path.radius));
+			auto selector = [=](const char *kind) {
+				return "@e[type=" + std::string(kind) + ",tag=arnis.ri" +
+					   std::to_string(next_part) + ",distance=.." +
+					   std::to_string(radius) + ",sort=nearest,limit=1]";
+			};
+			const auto body = selector("item_display");
+			const auto rotation =
+					path.rotating ? "$(q)" : quaternion(part.poses->front().rotation);
+			std::ostringstream draw;
+			draw << (path.rotating ? "$" : "") << "execute unless entity " << body
+				 << " run summon item_display ~ ~ ~ {Tags:[\"arnis.ride\",\"arnis.ri"
+				 << next_part
+				 << "\"],item:{id:\"minecraft:stone\",count:1,components:{\"minecraft:item_model\":\""
+				 << part.model << "\"}},teleport_duration:" << ticks
+				 << ",interpolation_duration:" << ticks
+				 << ",view_range:5f,transformation:{translation:[0f,0f,0f],scale:["
+				 << std::fixed << std::setprecision(5) << part.scale << "f," << part.scale
+				 << "f," << part.scale << "f],left_rotation:" << rotation
+				 << ",right_rotation:[0f,0f,0f,1f]}}}\nexecute as " << body
+				 << " run function arnis:rides/" << (path.rotating ? "rotate" : "move")
+				 << '\n';
+			if (part.seat) {
+				const auto mount = selector("block_display");
+				const auto hit = selector("interaction");
+				draw << "execute positioned ~ ~" << std::fixed << std::setprecision(3)
+					 << part.seat->offset << " ~ unless entity " << mount
+					 << " run summon block_display ~ ~ ~ {Tags:[\"arnis.ride\",\"arnis.ri"
+					 << next_part << "\"],teleport_duration:" << ticks << "}\n"
+					 << "execute positioned ~ ~" << part.seat->offset
+					 << " ~ unless entity " << hit
+					 << " run summon interaction ~ ~ ~ {Tags:[\"arnis.ride\",\"arnis.ri"
+					 << next_part << "\"],width:" << part.seat->width
+					 << "f,height:" << part.seat->height << "f}\nexecute positioned ~ ~"
+					 << part.seat->offset << " ~ as " << mount
+					 << " run function arnis:rides/move\nexecute positioned ~ ~"
+					 << part.seat->offset << " ~ as " << hit
+					 << " run function arnis:rides/box {id:" << next_part << "}\n";
+			}
+			add_file("d" + std::to_string(next_part), draw.str());
+			auto &run = runs[ticks];
+			run += "scoreboard players operation #i arnis.ride = #frame" +
+				   std::to_string(ticks) +
+				   " arnis.ride\nscoreboard players add #i arnis.ride " +
+				   std::to_string(part.phase % part.poses->size()) +
+				   "\nscoreboard players operation #i arnis.ride %= #n" +
+				   std::to_string(path.id) +
+				   " arnis.ride\ndata modify storage arnis:ride part set value {id:" +
+				   std::to_string(next_part) + ",path:" + std::to_string(path.id) +
+				   "}\nexecute store result storage arnis:ride part.i int 1 run scoreboard players get #i arnis.ride\nfunction arnis:rides/sample with storage arnis:ride part\n";
+			++next_part;
+		}
+		if (bounds)
+			for (const auto &[ticks, body] : runs) {
+				const auto name = "r" + std::to_string(r) + "_" + std::to_string(ticks);
+				add_file(name, body);
+				const auto slot = ticks - static_cast<std::uint32_t>(r % ticks);
+				groups[ticks][slot] += "execute if entity " + area(*bounds) +
+									   " run function arnis:rides/" + name + '\n';
+			}
+	}
+	for (auto &[ticks, slots] : groups) {
+		load += "scoreboard players add #frame" + std::to_string(ticks) +
+				" arnis.ride 0\nscoreboard players add #t" + std::to_string(ticks) +
+				" arnis.ride 0\n";
+		tick += "scoreboard players add #t" + std::to_string(ticks) + " arnis.ride 1\n";
+		std::string last;
+		if (const auto end = slots.find(ticks); end != slots.end()) {
+			last = std::move(end->second);
+			slots.erase(end);
+		}
+		for (auto &[slot, body] : slots) {
+			const auto name = "t" + std::to_string(ticks) + "_" + std::to_string(slot);
+			tick += "execute if score #t" + std::to_string(ticks) +
+					" arnis.ride matches " + std::to_string(slot) +
+					" run function arnis:rides/" + name + '\n';
+			add_file(name, std::move(body));
+		}
+		tick += "execute if score #t" + std::to_string(ticks) + " arnis.ride matches " +
+				std::to_string(ticks) + ".. run function arnis:rides/t" +
+				std::to_string(ticks) + '\n';
+		add_file("t" + std::to_string(ticks),
+				"scoreboard players set #t" + std::to_string(ticks) + " arnis.ride 0\n" +
+						last + "scoreboard players add #frame" + std::to_string(ticks) +
+						" arnis.ride 1\n");
+	}
+	load += "data remove storage arnis:ride tmp\n";
+	add_file("load", std::move(load));
+	add_file("tick", std::move(tick));
+	return files;
 }
 } // namespace arnis::datapack

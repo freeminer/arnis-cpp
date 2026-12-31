@@ -714,7 +714,7 @@ std::vector<MappedCover> collect_mapped_covers(
 		if ((!way.tags.contains("building") && !way.tags.contains("building:part")) ||
 				skipped_buildings.contains(way.id))
 			continue;
-		if (way.tags.contains("3dmr") || tag(way.tags, "location") == "underground" ||
+		if (tag(way.tags, "location") == "underground" ||
 				(number(way.tags, "layer").value_or(0.0) < 0.0))
 			continue;
 		auto is = [&](std::string_view value) {

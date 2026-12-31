@@ -776,12 +776,12 @@ void draw_pyramid(WorldEditor &editor, Point at, bool big, std::uint64_t seed)
 			}
 		}
 		const int p = static_cast<int>(std::lround(r * 0.72));
-		for (const auto [dx, dz] : {Point{p, p}, {-p, p}, {p, -p}, {-p, -p}}) {
+		for (const auto &[dx, dz] : {Point{p, p}, {-p, p}, {p, -p}, {-p, -p}}) {
 			for (int y = floor + 1; y < floor + rise; ++y)
 				c.put(SPRUCE_FENCE, dx, dz, y);
 			c.prop(END_ROD, dx, dz, floor + rise, {{"facing", "up"}});
 		}
-		for (const auto [dx, dz] : {Point{r, 0}, {-r, 0}, {0, r}, {0, -r}})
+		for (const auto &[dx, dz] : {Point{r, 0}, {-r, 0}, {0, r}, {0, -r}})
 			c.prop(END_ROD, dx, dz, floor + 1, {{"facing", "up"}});
 		const int n = r >= 4 ? 6 : 4;
 		for (int k = 0; k < n; ++k) {
@@ -816,7 +816,7 @@ void draw_pyramid(WorldEditor &editor, Point at, bool big, std::uint64_t seed)
 		}
 	}
 	const int vane = top + 1, blades = big ? 4 : 2;
-	for (const auto [sx, sz] : {Point{1, 0}, {-1, 0}, {0, 1}, {0, -1}}) {
+	for (const auto &[sx, sz] : {Point{1, 0}, {-1, 0}, {0, 1}, {0, -1}}) {
 		for (int k = 1; k <= blades; ++k)
 			c.prop(SPRUCE_SLAB, sx * k, sz * k, vane,
 					{{"type", sx + sz > 0 ? "top" : "bottom"}});
@@ -839,7 +839,7 @@ void draw_small(WorldEditor &editor, Point at, int kind, std::uint64_t seed)
 		c.prop(DARK_OAK_SLAB, 0, 0, 3, {{"type", "bottom"}});
 		break;
 	case 1: // Snowman.
-		for (const auto [u, v] : {Point{0, 0}, {1, 0}, {-1, 0}, {0, 1}, {0, -1}})
+		for (const auto &[u, v] : {Point{0, 0}, {1, 0}, {-1, 0}, {0, 1}, {0, -1}})
 			c.put(SNOW_BLOCK, u, v, 1);
 		c.put(SNOW_BLOCK, 0, 0, 2);
 		c.put(SNOW_BLOCK, 0, 0, 3);
@@ -952,15 +952,15 @@ void draw_arch(WorldEditor &editor, Point at, Point right, Point back, int half)
 	}
 	for (const int u : {-half, half})
 		c.put(DARK_OAK_PLANKS, u, 0, 2);
-	for (const auto [u, y] : tops)
+	for (const auto &[u, y] : tops)
 		if ((u + half) % 2 == 0)
 			c.candles(u, 0, y + 1, CANDLE, 1);
-	for (const auto [u, y] : {Point{-1, 2}, {0, 2}, {1, 2}, {-1, 3}, {0, 3}, {1, 3},
+	for (const auto &[u, y] : {Point{-1, 2}, {0, 2}, {1, 2}, {-1, 3}, {0, 3}, {1, 3},
 				 Point{0, 4}, {0, 5}, {-3, 2}, {-3, 3}, {3, 2}, {3, 3}})
 		if (std::abs(u) < half - 1 && y < 2 + rise(u) - 1)
 			c.put(BLACK_WOOL, u, 0, y);
 	if (half >= 4)
-		for (const auto [u, y] :
+		for (const auto &[u, y] :
 				{Point{-half + 2, 2}, {half - 2, 2}, Point{-half + 2, 3}, {half - 2, 3}})
 			c.put(SPRUCE_LEAVES, u, 0, y);
 }
@@ -981,7 +981,7 @@ void draw_crib(WorldEditor &editor, Point at, Point right, Point back)
 			c.force(HAY_BALE, u, v, 0);
 		}
 	const int last = width - 1, rear = depth - 1;
-	for (const auto [u, v] : {Point{0, 0}, {last, 0}, {0, rear}, {last, rear}})
+	for (const auto &[u, v] : {Point{0, 0}, {last, 0}, {0, rear}, {last, rear}})
 		for (int y = 1; y <= 3; ++y)
 			c.log(SPRUCE_LOG, u, v, y, 0, 0);
 	for (int u = 1; u < last; ++u)
@@ -999,7 +999,7 @@ void draw_crib(WorldEditor &editor, Point at, Point right, Point back)
 		c.stairs(SPRUCE_STAIRS, u, rear, 4, 0, -1);
 	}
 	for (const int u : {0, last})
-		for (const auto [v, y] : {Point{0, 4}, {1, 4}, {2, 4}, {1, 5}})
+		for (const auto &[v, y] : {Point{0, 4}, {1, 4}, {2, 4}, {1, 5}})
 			c.put(SPRUCE_PLANKS, u, v, y);
 	const int mid = width / 2;
 	c.put(HAY_BALE, mid, 1, 1);
@@ -1137,7 +1137,7 @@ void draw_tree(WorldEditor &editor, int x, int z, int height, std::uint64_t seed
 	put(block_definitions::GOLD_BLOCK, 0, height + 1, 0);
 	put(block_definitions::GLOWSTONE, 0, height + 2, 0);
 	put(block_definitions::GOLD_BLOCK, 0, height + 3, 0);
-	for (const auto [dx, dz] : {std::pair{1, 0}, {-1, 0}, {0, 1}, {0, -1}})
+	for (const auto &[dx, dz] : {std::pair{1, 0}, {-1, 0}, {0, 1}, {0, -1}})
 		put(block_definitions::GOLD_BLOCK, dx, height + 2, dz);
 	put(block_definitions::GOLD_BLOCK, 0, height + 4, 0);
 }
@@ -1295,7 +1295,7 @@ void place_mapped_features(WorldEditor &editor,
 				continue;
 			const int length = std::max(8, static_cast<int>(18.0 * args.scale));
 			const int width = std::max(6, static_cast<int>(11.0 * args.scale));
-			for (const auto [l, w] : {Point{length, width}, {width, length},
+			for (const auto &[l, w] : {Point{length, width}, {width, length},
 						 Point{length * 2 / 3, width * 2 / 3},
 						 Point{width * 2 / 3, length * 2 / 3}}) {
 				std::vector<Point> cells;

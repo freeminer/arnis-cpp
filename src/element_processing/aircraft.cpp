@@ -2607,7 +2607,7 @@ void Field::add_dead_ends(double scale)
 				length > stand_length + 15.0 * scale
 						? cut_taxiway(from, end, 1.0 - stand_length / length, end)
 						: from;
-		for (const auto [a, b] : {std::pair{junction, end}, std::pair{end, junction}})
+		for (const auto &[a, b] : {std::pair{junction, end}, std::pair{end, junction}})
 			if (auto it = std::find_if(next[a].begin(), next[a].end(),
 						[&](const auto &entry) { return entry.first == b; });
 					it != next[a].end())

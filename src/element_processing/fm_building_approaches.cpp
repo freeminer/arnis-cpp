@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <vector>
 
@@ -67,6 +68,39 @@ void garden_walk(WorldEditor &editor, std::pair<int, int> door,
 			path.push_back({x, y, z});
 		}
 		previous = y;
+	}
+}
+
+Block retaining_course(Block base, int depth, int height, int x, int z)
+{
+	if (height < 5)
+		return base;
+	if (depth == 0 || depth == 7 || depth == 14 || depth == 21) {
+		if (base == STONE_BRICKS)
+			return POLISHED_ANDESITE;
+		if (base == COBBLESTONE)
+			return STONE_BRICKS;
+		if (base == POLISHED_BLACKSTONE)
+			return POLISHED_BLACKSTONE_BRICKS;
+	}
+	const std::int64_t pattern =
+			std::int64_t{x} * 37 ^ std::int64_t{z} * 61 ^ std::int64_t{depth} * 29;
+	if (base == STONE_BRICKS && height > 8 && pattern % 19 == 0)
+		return CRACKED_STONE_BRICKS;
+	return base;
+}
+
+void claim_mapped_door(WorldEditor &editor, int x, int z)
+{
+	editor.claim_building_door(x, z);
+	const int y = editor.get_ground_level(x, z);
+	const auto lower = editor.get_block_with_properties_absolute(x, y + 1, z);
+	const auto upper = editor.get_block_with_properties_absolute(x, y + 2, z);
+	if (lower && upper && lower->block == DARK_OAK_DOOR_LOWER &&
+			upper->block == DARK_OAK_DOOR_UPPER && !lower->properties &&
+			!upper->properties && !lower->nbt_properties && !upper->nbt_properties) {
+		editor.clear_block_absolute(x, y + 1, z);
+		editor.clear_block_absolute(x, y + 2, z);
 	}
 }
 

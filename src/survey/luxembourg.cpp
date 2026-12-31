@@ -161,7 +161,7 @@ std::variant<TileUrls, std::string> lookup(const Sheet &, const Rect &rect)
 	const int n1 = static_cast<int>(std::floor((rect[3] - 1e-6) / 1000.0));
 	for (int te = e0; te <= e1; ++te) {
 		for (int tn = n0; tn <= n1; ++tn) {
-			for (const auto [de, dn] : std::array<std::pair<int, int>, 4>{
+			for (const auto &[de, dn] : std::array<std::pair<int, int>, 4>{
 						 {{0, 0}, {500, 0}, {0, 500}, {500, 500}}}) {
 				const int east = te * 1000 + de;
 				const int north = tn * 1000 + dn;

@@ -488,7 +488,7 @@ void generate_picnic_table(WorldEditor &editor, const ProcessedNode &node,
 	};
 	const auto moved = beside_path(
 			editor, road_mask, {node.x, node.z}, std::nullopt, footprint, outside);
-	const auto [x, z] = moved ? moved->first : std::pair{node.x, node.z};
+	const auto &[x, z] = moved ? moved->first : std::pair{node.x, node.z};
 	const int base = editor.get_absolute_y(x, 0, z);
 	const auto cells = footprint({x, z}, {0, 1});
 	for (const auto &[cx, cz] : cells) {

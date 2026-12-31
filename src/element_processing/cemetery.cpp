@@ -85,7 +85,7 @@ Block grave_flower(std::uint64_t hash)
 
 bool clear_around(const WorldEditor &editor, int x, int z)
 {
-	for (const auto [dx, dz] : {std::pair{1, 0}, {-1, 0}, {0, 1}, {0, -1}}) {
+	for (const auto &[dx, dz] : {std::pair{1, 0}, {-1, 0}, {0, 1}, {0, -1}}) {
 		const int nx = x + dx, nz = z + dz;
 		if (editor.block_exists_absolute(nx, editor.get_absolute_y(nx, 1, nz), nz))
 			return false;
@@ -182,7 +182,7 @@ struct RowPlan
 				if (!g)
 					continue;
 				bool overlaps = false;
-				for (const auto [ds, dr] :
+				for (const auto &[ds, dr] :
 						{std::pair{-1, 0}, {-1, -1}, {0, -1}, {1, -1}}) {
 					auto prior = candidate(editor, s + ds, r + dr);
 					if (!prior)

@@ -2,6 +2,7 @@
 #include "wikidata_index.h"
 #include "../../../../arnis_block.h"
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -9,6 +10,10 @@
 namespace arnis
 {
 class ProcessedElement;
+}
+namespace arnis::models_3d
+{
+struct Voxel;
 }
 namespace arnis::models_3d::wikidata
 {
@@ -45,6 +50,11 @@ struct Placement
 	std::vector<Block> palette;
 	// Rust resolves the source index's optional palette layers during prescan.
 	std::optional<ResolvedPaletteLayers> palette_layers;
+	// Rust converts and retains the mesh during prescan, so only a usable model
+	// can suppress its OSM building. Sharing the vector avoids voxelizing the
+	// same remote asset a second time during placement.
+	std::shared_ptr<const std::vector<Voxel>> voxels;
+	bool uses_context_palette = false;
 };
 struct SuppressionClaim
 {
@@ -69,4 +79,5 @@ std::vector<std::pair<int, int>> deferred_regions(const PrescanResult &, double 
 // fetch during discovery can apply this filter before merging suppression IDs.
 void retain_fetchable(
 		PrescanResult &, const std::function<bool(const std::string &qid)> &);
+void retain_convertible(PrescanResult &, const std::function<bool(Placement &)> &);
 }

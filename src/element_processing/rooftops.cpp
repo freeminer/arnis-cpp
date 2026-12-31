@@ -119,7 +119,7 @@ void place_mast(WorldEditor &editor, int x, int y, int z, int height)
 	for (int dy = 0; dy < height - 1; ++dy)
 		arnis::connected_blocks::place_connected(editor, ANDESITE_WALL, x, y + dy, z);
 	const int top = y + height - 1;
-	const auto [dx, dz] = (x ^ z) & 1 ? std::pair{0, 1} : std::pair{1, 0};
+	const auto &[dx, dz] = (x ^ z) & 1 ? std::pair{0, 1} : std::pair{1, 0};
 	for (const int k : {0, -1, 1})
 		arnis::connected_blocks::place_connected(
 				editor, IRON_BARS, x + k * dx, top, z + k * dz);

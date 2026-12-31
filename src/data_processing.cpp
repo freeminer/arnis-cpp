@@ -91,6 +91,7 @@
 #include "element_processing/barriers.h"
 #include "element_processing/way_segments.h"
 #include "element_processing/highways.h"
+#include "element_processing/public_space.h"
 #include "element_processing/landuse.h"
 #include "element_processing/surfaces.h"
 #include "element_processing/highway_tunnels.h"
@@ -170,7 +171,6 @@
 #include "trees/mapped.h"
 #include "models_3d/pipeline.h"
 #include "models_3d/placement_executor.h"
-#include "models_3d/three_dmr/client.h"
 #include "landmarks.h"
 #include "deferred_placement.h"
 #include "trees/engine.h"
@@ -2658,6 +2658,7 @@ bool generate_world(WorldEditor &editor,
 								   : hytale_world  ? WorldFormat::HytaleWorld
 												   : WorldFormat::LuantiWorld;
 	auto extras = datapack::Extras::from_args(args).for_format(generation_format);
+	std::shared_ptr<fm::RideMap> ride_map;
 	// Match Rust's parked-car model path: Java worlds with moving-vehicle extras
 	// use backend-native displays for parked cars; other formats retain schematics.
 	editor.parked_car_models = java_world && extras.cars;
@@ -2906,6 +2907,11 @@ bool generate_world(WorldEditor &editor,
 	auto [min_x, min_z] = editor.get_min_coords();
 	auto [max_x, max_z] = editor.get_max_coords();
 	::XZBBox xzbbox(min_x, min_z, max_x, max_z);
+	if (extras.rides) {
+		ride_map = std::make_shared<fm::RideMap>(fm::RideMap::Bounds{
+				xzbbox.min_x(), xzbbox.min_z(), xzbbox.max_x(), xzbbox.max_z()});
+		editor.set_ride_map(ride_map);
+	}
 	if (args.shapes) {
 		const geographic::LLBBox geographic_bbox(geo[0], geo[2], geo[1], geo[3]);
 		const auto projection_spec = projection::ProjectionSpec::from_args(args);
@@ -3206,7 +3212,6 @@ bool generate_world(WorldEditor &editor,
 	}
 	models_3d::RemoteModelProvider wikidata_provider(
 			cache::provider_cache_root("wikidata"));
-	models_3d::three_dmr::Client three_dmr_provider(cache::provider_cache_root("3dmr"));
 	models_3d::catalogue::Client catalogue_provider(
 			cache::provider_cache_root("model_catalogue"));
 	// Landmarks use their matched OSM feature's projected centre as the world
@@ -3347,24 +3352,31 @@ bool generate_world(WorldEditor &editor,
 	else
 		editor.set_drawn(std::move(drawn_columns));
 	auto provider_suppression = landmark_plan.suppressed;
-	// Match Rust's prescan ordering: 3DMR claims first, then Wikidata claims,
-	// before stadiums decide which remaining OSM geometry they can replace.
+	std::vector<std::pair<std::string, std::uint64_t>> entry_held;
+	for (const auto &element : elements)
+		if (element.tags().contains(std::string(building_values::ENTRY)))
+			entry_held.emplace_back(element.kind(), element.id());
+	std::sort(entry_held.begin(), entry_held.end());
+	entry_held.erase(std::unique(entry_held.begin(), entry_held.end()), entry_held.end());
+	// Match Rust's prescan ordering: Wikidata claims before the catalogue and
+	// stadiums decide which remaining OSM geometry they can replace. Building
+	// entries hold their values-backed elements out of both model providers.
 	const auto model_pipeline =
-			args.use_3d ? std::optional<models_3d::Models3dPipeline>(
-								  element_processing::fm_skylights::with_taken(
-										  ground_skylights, elements,
-										  [&](auto &prescan_elements) {
-											  return models_3d::Models3dPipeline::prescan(
-													  prescan_elements, args,
-													  generation_geographic_bbox,
-													  catalogue_provider,
-													  provider_suppression);
-										  }))
-						: std::nullopt;
+			args.use_3d
+					? std::optional<models_3d::Models3dPipeline>(
+							  element_processing::fm_skylights::with_taken(
+									  ground_skylights, elements,
+									  [&](auto &prescan_elements) {
+										  return models_3d::Models3dPipeline::prescan(
+												  prescan_elements, args,
+												  generation_geographic_bbox,
+												  wikidata_provider, catalogue_provider,
+												  provider_suppression, entry_held);
+									  }))
+					: std::nullopt;
 	// Mirror Rust's offline preflight: a missing external 3D model must fail
 	// before the terrain and structures have been partially written.
 	if (args.offline && model_pipeline) {
-		model_pipeline->prewarm(three_dmr_provider);
 		const auto missing = net::offline_misses();
 		if (!missing.empty()) {
 			std::string message = "offline generation is missing cached network inputs:";
@@ -4468,8 +4480,7 @@ bool generate_world(WorldEditor &editor,
 										(java_format || bedrock_world) &&
 										element_tiles.size() >= 3;
 	const std::size_t model_unit_count =
-			model_pipeline ? model_pipeline->three_dmr().placements.size() +
-									 model_pipeline->wikidata().placements.size() +
+			model_pipeline ? model_pipeline->wikidata().placements.size() +
 									 model_pipeline->catalogue_models().placements.size()
 						   : 0;
 	const std::size_t plane_unit_count = plane_candidates.size();
@@ -4549,8 +4560,8 @@ bool generate_world(WorldEditor &editor,
 				landmark_units.push_back(unit - landmark_unit_begin);
 		}
 		if (model_pipeline && !model_units.empty())
-			model_pipeline->place_selected(three_dmr_provider, wikidata_provider, editor,
-					args.scale, model_units);
+			model_pipeline->place_selected(
+					wikidata_provider, editor, args.scale, model_units);
 		if (!plane_units.empty()) {
 			std::vector<structures::plane::Placement> selected;
 			selected.reserve(plane_units.size());
@@ -5393,6 +5404,10 @@ bool generate_world(WorldEditor &editor,
 									 std::to_string(element.id()) + ": " + error.what());
 		}
 	};
+	// Rust notes plazas and pedestrian areas before any way is laid, so shared
+	// paving grades and footway precedence do not depend on element order.
+	element_processing::public_space::note_squares(
+			editor, elements, flood_fill_cache, args);
 	if (parallel_tile_workers) {
 		using TileWorkerResult = std::pair<WorldEditor, ElementDispatchState>;
 		bool tile_pipeline_ok = true;
@@ -5847,7 +5862,7 @@ bool generate_world(WorldEditor &editor,
 		signage_context->release_placement_masks();
 	editor.set_signage_context(std::move(signage_context));
 	if (model_pipeline && !deferred_placements_active) {
-		model_pipeline->place(three_dmr_provider, wikidata_provider, editor, args.scale);
+		model_pipeline->place(wikidata_provider, editor, args.scale);
 	}
 	// Rust places plane models after the other 3D providers and immediately
 	// before landmarks; preserve that ordering for overlap and suppression.
@@ -5975,6 +5990,7 @@ bool generate_world(WorldEditor &editor,
 		std::cerr << "Arnis generation failed while finalizing backend persistence\n";
 		return false;
 	}
+	std::vector<std::pair<std::string, std::string>> ride_functions;
 	if (java_world && !java_world_path.empty()) {
 		std::string error;
 		std::vector<std::pair<std::string, std::vector<std::uint8_t>>> vehicle_pack;
@@ -5987,6 +6003,12 @@ bool generate_world(WorldEditor &editor,
 			for (auto &file :
 					vehicle_models::java_pack(car_model_looks, parked_model_looks))
 				vehicle_pack.emplace_back(std::move(file.path), std::move(file.bytes));
+		if (ride_map) {
+			auto finished_rides = ride_map->finish();
+			ride_functions = datapack::ride_datapack_functions(finished_rides.rides);
+			for (auto &asset : finished_rides.assets)
+				vehicle_pack.emplace_back(std::move(asset));
+		}
 		if (!mapillary::displays::write_world_resource_pack(
 					editor, java_world_path, extras.pause_menu, &error, vehicle_pack))
 			std::cerr << "Warning: Failed to write facade resource pack: " << error
@@ -6277,7 +6299,8 @@ bool generate_world(WorldEditor &editor,
 					walk_functions ? &*walk_functions : nullptr,
 					crossing_functions && !crossing_functions->empty()
 							? &*crossing_functions
-							: nullptr)) {
+							: nullptr,
+					ride_functions.empty() ? nullptr : &ride_functions)) {
 			const auto message = "failed to install gameplay datapack: " + error;
 			editor.report_generation_error(message);
 			std::cerr << "Arnis generation error: " << message << '\n';

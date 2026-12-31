@@ -2,6 +2,7 @@
 
 #include "ship_bodies.h"
 #include "plane_bodies.h"
+#include "../world_editor/common.h"
 
 #include "../coordinate_system/cartesian/xzbbox/xzbbox_enum.h"
 #include "../datapack/mod.h"
@@ -845,7 +846,7 @@ void keep_right(std::vector<Route> &routes, double scale)
 					const auto it = grid.find({cx + dx, cz + dz});
 					if (it == grid.end())
 						continue;
-					for (const auto [b, j] : it->second) {
+					for (const auto &[b, j] : it->second) {
 						if (b == a || routes[b].mode != route.mode)
 							continue;
 						const auto q = routes[b].points[j];
@@ -1620,6 +1621,7 @@ std::vector<std::pair<std::string, std::string>> TrainRouteNetwork::datapack_fun
 	doors.emplace(train_bodies::NO_DOORS, train_bodies::Doors{});
 	std::unordered_set<std::size_t> written_routes;
 	std::size_t carriage = 0;
+	bool has_planes = false;
 	for (std::size_t service_index = 0; service_index < services_.size();
 			++service_index) {
 		const auto &service = services_[service_index];
@@ -1631,6 +1633,7 @@ std::vector<std::pair<std::string, std::string>> TrainRouteNetwork::datapack_fun
 		const std::size_t n = route.points.size();
 		if (n == 0 || route.ways.size() < n)
 			continue;
+		const bool flies = route.air && route.air->valid_for(n);
 		std::vector<double> heights;
 		if (route.surface_y.size() == n) {
 			heights = route.surface_y;
@@ -1751,6 +1754,16 @@ std::vector<std::pair<std::string, std::string>> TrainRouteNetwork::datapack_fun
 			const auto &departure = service.trains[train_index];
 			const auto name = std::to_string(t) + "_" + std::to_string(train_index);
 			std::ostringstream text;
+			if (flies) {
+				text << "execute if score #f" << carriage
+					 << " arnis.train matches 1 run return run scoreboard players set #f"
+					 << carriage << " arnis.train 2\n"
+					 << "execute if score #f" << carriage
+					 << " arnis.train matches 2 run function arnis:trains/return {c:"
+					 << carriage << "}\n"
+					 << "execute if score #f" << carriage
+					 << " arnis.train matches 2 run return 0\n";
+			}
 			text << "# Train " << train_index << " of service " << t << " on route " << r
 				 << ": position from its timetable.\n"
 				 << "scoreboard players operation #i arnis.train = #now arnis.train\n"
@@ -1777,6 +1790,66 @@ std::vector<std::pair<std::string, std::string>> TrainRouteNetwork::datapack_fun
 						body_key, train_bodies::summon_function(coach, livery, size_));
 				const auto door_key = train_bodies::door_key(coach);
 				doors.try_emplace(door_key, train_bodies::doors(coach));
+				std::string model;
+				if (flies)
+					model = ",m:\"" +
+							vehicle_models::item_model(
+									train_bodies::look(coach, livery)) +
+							"\"";
+				if (const auto *plane = std::get_if<train_bodies::Plane>(&coach)) {
+					has_planes = true;
+					const auto frame = plane->frame;
+					const auto handling =
+							element_processing::plane_bodies::handling(frame);
+					const auto steps = static_cast<std::uint32_t>(std::clamp(
+							std::ceil(handling.max_mps * size_ / 20.0 / 0.95), 1.0,
+							static_cast<double>(
+									std::numeric_limits<std::uint32_t>::max())));
+					const double distance = size_ / (2000.0 * steps);
+					const auto seats = element_processing::plane_bodies::seats(frame);
+					const double seat =
+							seats.positions_m.empty()
+									? 0.0
+									: static_cast<double>(seats.positions_m.front()) *
+											  size_;
+					const double eye = std::max(seats.eye_height_m * size_, 1.62);
+					const auto [unused_length, span] =
+							element_processing::plane_bodies::size_m(frame);
+					(void)unused_length;
+					const auto [unused_nose, tail] =
+							element_processing::plane_bodies::reach_m(frame);
+					(void)unused_nose;
+					network << "data modify storage arnis:flight p" << carriage + i
+							<< " set value {c:" << carriage + i << ",d:\"" << door_key
+							<< "\"" << model << ",takeoff:"
+							<< static_cast<int>(std::lround(handling.takeoff_mps * 100.0))
+							<< ",stall:"
+							<< static_cast<int>(std::lround(handling.takeoff_mps * 75.0))
+							<< ",glide:"
+							<< static_cast<int>(std::lround(handling.takeoff_mps * 50.0))
+							<< ",max:"
+							<< static_cast<int>(std::lround(handling.max_mps * 100.0))
+							<< ",gas:"
+							<< static_cast<int>(std::lround(handling.accel_mps2 * 5.0))
+							<< ",brake:"
+							<< static_cast<int>(std::lround(handling.brake_mps2 * 5.0))
+							<< ",turn:"
+							<< static_cast<int>(std::lround(handling.turn_dps))
+							<< ",steps:" << steps << ",distance:" << std::fixed
+							<< std::setprecision(10) << distance
+							<< "d,scale:" << static_cast<int>(std::lround(size_ * 1000.0))
+							<< ",seat:" << std::setprecision(3) << seat << "d,eye:" << eye
+							<< "d,foot:"
+							<< std::max(seats.eye_height_m * size_ - 1.0, 0.4)
+							<< "d,flare:" << std::max(seat * 0.25, 6.0)
+							<< "d,tail:" << -tail * size_ * 0.9
+							<< "d,wing:" << span * size_ * 0.40 << ",clearance:"
+							<< std::max(3, static_cast<int>(std::ceil(
+												   span * size_ * 0.5 *
+												   std::sin(20.0 * std::numbers::pi /
+															180.0))))
+							<< "}\n";
+				}
 				const double offset =
 						i < service.offsets.size() ? service.offsets[i] : 0.0;
 				text << "scoreboard players operation #sk arnis.train = #s arnis.train\n"
@@ -1784,14 +1857,41 @@ std::vector<std::pair<std::string, std::string>> TrainRouteNetwork::datapack_fun
 					 << static_cast<std::int64_t>(std::llround(offset * 1000.0)) << '\n'
 					 << "data modify storage arnis:trains c set value {r:" << r
 					 << ",c:" << carriage + i << ",b:\"" << body_key << "\",d:\""
-					 << door_key << "\"}\n"
-					 << "function arnis:trains/car\n";
+					 << door_key << "\"" << model << "}\n"
+					 << "function arnis:trains/" << (flies ? "air" : "car") << '\n';
 			}
 			carriage += service.coaches.size();
 			all << "function arnis:trains/t/" << name << '\n';
 			out.emplace_back(
 					"data/arnis/function/trains/t/" + name + ".mcfunction", text.str());
 		}
+	}
+	if (has_planes) {
+		network << "data modify storage arnis:flight roll set value [";
+		for (int bank = -5; bank <= 5; ++bank) {
+			if (bank != -5)
+				network << ',';
+			const double half = bank * 2.0 * std::numbers::pi / 180.0;
+			network << "[0f,0f," << std::fixed << std::setprecision(6) << std::sin(half)
+					<< "f," << std::cos(half) << "f]";
+		}
+		network << "]\nscoreboard players set #planes arnis.train 1\n";
+	}
+	const auto [min_x, min_z, max_x, max_z] = world_bounds_;
+	for (const auto &[overlay, field] :
+			std::array<std::pair<const char *, const char *>, 2>{
+					{{"", "condition"}, {"ov121/", "type"}}}) {
+		nlohmann::json predicate = {{field, "minecraft:location_check"},
+				{"predicate",
+						{{"position",
+								{{"x", {{"min", min_x}, {"max", max_x + 0.999}}},
+										{"y", {{"min", world_editor::min_y() + 1},
+													  {"max", world_editor::world_max_y() -
+																	  1}}},
+										{"z", {{"min", min_z},
+													  {"max", max_z + 0.999}}}}}}}};
+		out.emplace_back(std::string(overlay) + "data/arnis/predicate/flight/inside.json",
+				predicate.dump());
 	}
 	network << "data remove storage arnis:trains tmp\n";
 	out.emplace_back("data/arnis/function/trains/network.mcfunction", network.str());

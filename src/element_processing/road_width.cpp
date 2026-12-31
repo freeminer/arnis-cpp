@@ -182,7 +182,7 @@ std::array<std::pair<double, double>, 2> parking_sides_m(
 	const bool on_bridge = bridge && *bridge != "no";
 	std::array<std::pair<double, double>, 2> result;
 	for (std::size_t i = 0; i < 2; ++i) {
-		const auto [parked, bays] = parking_side_m(tags, i == 0 ? "left" : "right");
+		const auto &[parked, bays] = parking_side_m(tags, i == 0 ? "left" : "right");
 		result[i] = on_bridge ? std::pair{parked - bays, 0.0} : std::pair{parked, bays};
 	}
 	return result;

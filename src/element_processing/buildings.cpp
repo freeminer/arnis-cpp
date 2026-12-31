@@ -5218,20 +5218,12 @@ int scaled_blocks(int value, double scale_factor)
 	return static_cast<int>(std::floor(static_cast<double>(value) * scale_factor));
 }
 
-int terrain_base_level(WorldEditor &editor, const ProcessedWay &element,
-		const std::vector<std::pair<int, int>> &footprint, int fallback)
+int terrain_base_level(WorldEditor &editor, const ProcessedWay &element, int fallback)
 {
 	std::optional<int> highest;
-	const auto include = [&](int x, int z) {
-		if (const auto level = editor.terrain_level(x, z))
-			highest = highest ? std::max(*highest, *level) : *level;
-	};
 	for (const auto &node : element.nodes)
-		include(node.x, node.z);
-	// Include sampled interior cells too: a terrain peak inside a large
-	// building must raise the shell rather than leave it buried.
-	for (const auto &[x, z] : footprint)
-		include(x, z);
+		if (const auto level = editor.terrain_level(node.x, node.z))
+			highest = highest ? std::max(*highest, *level) : *level;
 	return highest.value_or(fallback);
 }
 
@@ -5267,8 +5259,7 @@ void generate_roof_only_structure(WorldEditor &editor, const ProcessedWay &eleme
 
 	int start_y_offset = min_level_offset;
 	if (terrain_enabled) {
-		const int terrain_base =
-				terrain_base_level(editor, element, cached_floor_area, args.ground_level);
+		const int terrain_base = terrain_base_level(editor, element, args.ground_level);
 		start_y_offset = terrain_base + min_level_offset;
 	}
 
@@ -9764,8 +9755,7 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 	}
 	int start_y_offset = 0;
 	if (terrain_enabled) {
-		const int terrain_base = terrain_base_level(
-				*editor, element, cached_floor_area, args.ground_level);
+		const int terrain_base = terrain_base_level(*editor, element, args.ground_level);
 		start_y_offset = terrain_base + min_level_offset;
 	} else {
 		start_y_offset = min_level_offset;
@@ -10636,6 +10626,10 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 				return chance > 0.0 && element_rng(group_seed ^ 0xFA5C4E4000000001ULL)
 											   .random_bool(chance);
 			}();
+	const auto surround_label = element.tags.get("arnis:window_surround");
+	const bool labelled_window_surround = surround_label == "none" ||
+										  surround_label == "frames" ||
+										  surround_label == "shutters";
 	const bool frame_archetype = window_archetype != WindowArchetype::Ribbon &&
 								 window_archetype != WindowArchetype::Piers &&
 								 window_archetype != WindowArchetype::Strips &&
@@ -11131,6 +11125,20 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 			base_course_block != wall_block &&
 			element_rng(group_seed ^ 0xBA5EC0A25E110001ULL).random_bool(.7);
 	const int base_course_rows = building_height >= 3 * floor_cycle ? 2 : 1;
+	const int basement_storeys = [&] {
+		if (const auto mapped =
+						parse_numeric_tag(element.tags, "building:levels:underground");
+				mapped && std::isfinite(*mapped))
+			return static_cast<int>(std::clamp(*mapped, 0.0, 4.0));
+		return element_rng(group_seed ^ 0xBA5E00005EED0001ULL).random_bool(.6) ? 2 : 0;
+	}();
+	Block footing_plinth = is_glass_wall_block(wall_block)
+								   ? POLISHED_BLACKSTONE
+								   : base_course_for_wall(wall_block);
+	if (timber_kit)
+		footing_plinth = timber_kit->base ? timber_kit->base->first
+										  : (is_timber_block(wall_block) ? COBBLESTONE
+																		 : wall_block);
 	// Masonry towers have a larger stone base and attic than ordinary plinths.
 	// Keep this deterministic and tag-aware like Rust's TowerZoning plan.
 	std::optional<int> tower_base_top;
@@ -11456,9 +11464,15 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 		if (inset) {
 			eave_strip = std::move(inset->strip);
 			for (const auto &node : inset_source_nodes) {
-				if (eave_strip.contains({node.x, node.z}) &&
-						(node.tags.contains("door") || node.tags.contains("entrance"))) {
-					editor->step_door_in(node.x, node.z);
+				const auto door = node.tags.get("door");
+				const auto entrance = node.tags.get("entrance");
+				const auto level = parse_numeric_tag(node.tags, "level");
+				const bool ground_entrance =
+						(node.tags.contains("door") || node.tags.contains("entrance")) &&
+						door != "no" && entrance != "no" && (!level || *level == 0.0);
+				if (eave_strip.contains({node.x, node.z}) && ground_entrance) {
+					element_processing::fm_building_approaches::claim_mapped_door(
+							*editor, node.x, node.z);
 					editor->keep_door_way_around(node.x, node.z);
 				}
 			}
@@ -12187,10 +12201,102 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 				if (!door_index)
 					door_index = nearest([](std::size_t) { return true; });
 				if (door_index) {
-					const int x = std::get<0>(points[*door_index]);
-					const int z = std::get<2>(points[*door_index]);
+					int x = std::get<0>(points[*door_index]);
+					int z = std::get<2>(points[*door_index]);
 					const int nx = segment.normal.first;
 					const int nz = segment.normal.second;
+					if (terrain_enabled && !porch_door_step && !double_door &&
+							ground_floor == GroundFloorKind::Plain &&
+							!is_flat_column(x, z)) {
+						const auto landing_reachable = [&](int door_x, int door_z) {
+							const int out_x = door_x + nx, out_z = door_z + nz;
+							if (!editor->in_bounds(out_x, out_z) ||
+									editor->on_carriageway(out_x, out_z) ||
+									editor->on_sunk_street(out_x, out_z) ||
+									editor->on_wall_footprint(out_x, out_z) ||
+									editor->on_rail_bed(out_x, out_z) ||
+									editor->is_barrier(out_x, out_z) ||
+									editor->water_at(out_x, out_z) ||
+									editor->at_skylight(out_x, out_z) ||
+									editor->mapped_trunk_at(out_x, out_z))
+								return false;
+							const auto ground = editor->terrain_level(out_x, out_z);
+							if (!ground)
+								return false;
+							if (*ground == start_y_offset)
+								return true;
+							const int drop = start_y_offset - *ground;
+							if (drop < 1 || drop > 3)
+								return false;
+							for (int step = 1; step <= drop; ++step) {
+								const int sx = door_x + nx * step;
+								const int sz = door_z + nz * step;
+								if (!editor->in_bounds(sx, sz) ||
+										editor->on_carriageway(sx, sz) ||
+										editor->on_sunk_street(sx, sz) ||
+										editor->on_wall_footprint(sx, sz) ||
+										editor->on_rail_bed(sx, sz) ||
+										editor->is_barrier(sx, sz) ||
+										editor->water_at(sx, sz) ||
+										editor->at_skylight(sx, sz) ||
+										editor->mapped_trunk_at(sx, sz))
+									return false;
+								const auto step_ground = editor->terrain_level(sx, sz);
+								const int step_y = start_y_offset - step + 1;
+								if (!step_ground ||
+										(step > 1 && *step_ground < step_y - 1))
+									return false;
+							}
+							return true;
+						};
+						if (!landing_reachable(x, z)) {
+							const auto original = std::find_if(
+									facade_window_columns.begin(),
+									facade_window_columns.end(), [&](const auto &column) {
+										return column.run == static_cast<int>(
+																	 *entrance_segment) &&
+											   column.x == x && column.z == z &&
+											   column.nx == nx && column.nz == nz;
+									});
+							if (original != facade_window_columns.end()) {
+								const FacadeWindowColumn *best = nullptr;
+								int best_distance = 11;
+								for (const auto &candidate : facade_window_columns) {
+									const int distance = std::abs(
+											candidate.position - original->position);
+									if (candidate.run !=
+													static_cast<int>(*entrance_segment) ||
+											candidate.nx != nx || candidate.nz != nz ||
+											distance > 10 || distance >= best_distance ||
+											candidate.position <= 0 ||
+											candidate.position + 1 >=
+													static_cast<int>(points.size()) ||
+											candidate.slot.kind !=
+													BaySlot::Kind::Window ||
+											facade_plan.is_party(
+													candidate.x, candidate.z) ||
+											(party_tops &&
+													party_tops->walls_at(candidate.x,
+															candidate.z, element.id)) ||
+											is_flat_column(candidate.x, candidate.z) ||
+											passage_at(effective_passages, candidate.x,
+													candidate.z) ||
+											(building_footprints &&
+													building_footprints->contains(
+															candidate.x + nx,
+															candidate.z + nz)) ||
+											!landing_reachable(candidate.x, candidate.z))
+										continue;
+									best = &candidate;
+									best_distance = distance;
+								}
+								if (best) {
+									x = best->x;
+									z = best->z;
+								}
+							}
+						}
+					}
 					facade_plan.mark_door_column(x, z);
 					facade_plan.mark_door_column(x + nx, z + nz);
 					if (double_door) {
@@ -12355,6 +12461,29 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 									  window_archetype == WindowArchetype::DecoPiers);
 	const auto lancets = Lancets::for_wall(category, window_archetype, building_height,
 			is_towerish(element, building_type));
+	if (min_level_offset == 0 && condition != BuildingCondition::Construction &&
+			condition != BuildingCondition::Ruined &&
+			category != BuildingCategory::Greenhouse &&
+			category != BuildingCategory::Shed && category != BuildingCategory::Garage) {
+		std::unordered_set<std::pair<int, int>, PairHash> claimed_entrances;
+		for (std::size_t i = 0; i < element.nodes.size(); ++i) {
+			const auto &node = element.nodes[i];
+			const auto door = node.tags.get("door");
+			const auto entrance = node.tags.get("entrance");
+			const auto level = parse_numeric_tag(node.tags, "level");
+			if ((!node.tags.contains("door") && !node.tags.contains("entrance")) ||
+					door == "no" || entrance == "no" || (level && *level != 0.0) ||
+					!claimed_entrances.emplace(node.x, node.z).second)
+				continue;
+			const bool has_before = i > 0 && i - 1 < facade_plan.segments.size() &&
+									facade_plan.segments[i - 1].has_value();
+			const bool has_after = i < facade_plan.segments.size() &&
+								   facade_plan.segments[i].has_value();
+			if (has_before || has_after)
+				element_processing::fm_building_approaches::claim_mapped_door(
+						*editor, node.x, node.z);
+		}
+	}
 	for (std::size_t node_index = 0; node_index < element.nodes.size(); ++node_index) {
 		const auto &node = element.nodes[node_index];
 		int x = node.x;
@@ -12431,6 +12560,11 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 						facade_plan.segments[node_index - 1] &&
 						facade_plan.segments[node_index - 1]->facade_class ==
 								building_facade::FacadeClass::Rear;
+				const int segment_dx = std::abs(x - prev.first);
+				const int segment_dz = std::abs(z - prev.second);
+				const bool stepped_segment = std::min(segment_dx, segment_dz) > 0 &&
+											 std::min(segment_dx, segment_dz) * 6 >
+													 std::max(segment_dx, segment_dz);
 				if (bay_slot.is_window() && !party_wall && !is_passage &&
 						!facade_plan.is_door(bx, bz) && !is_flat_column(bx, bz) &&
 						outward != std::pair<int, int>{0, 0} &&
@@ -12445,12 +12579,113 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 				if (terrain_enabled && min_level_offset == 0 && !is_passage) {
 					const int local_ground_level =
 							editor->terrain_level(bx, bz).value_or(args.ground_level);
-					for (int y = local_ground_level; y <= start_y_offset; ++y) {
-						const Block foundation = apply_block_variety(wall_block, bx, y,
-								bz, wall_block, start_y_offset, element.id, window_block,
-								condition, wall_variety);
-						editor->set_block_absolute(
-								foundation, bx, y + abs_terrain_offset, bz);
+					const int reach = std::max(1, multiply_scale(6, args.scale));
+					const int front_ground =
+							outward == std::pair<int, int>{0, 0}
+									? local_ground_level
+									: editor->terrain_level(bx + outward.first,
+													bz + outward.second)
+											  .value_or(local_ground_level);
+					const int footing_bottom = std::min({local_ground_level,
+							std::max(front_ground, local_ground_level - reach),
+							start_y_offset});
+					const int footing_cycle = std::max(3, floor_cycle);
+					const bool punched_footing =
+							has_windows && !horizontal_windows &&
+							category != BuildingCategory::Tower &&
+							category != BuildingCategory::GridSkyscraper &&
+							condition == BuildingCondition::Normal &&
+							basement_storeys > 0 && !stepped_segment &&
+							outward != std::pair<int, int>{0, 0};
+					auto footing_bottom_at = [&](int pos) {
+						const int px = std::get<0>(bresenham_points[pos]);
+						const int pz = std::get<2>(bresenham_points[pos]);
+						const int ground =
+								editor->terrain_level(px, pz).value_or(args.ground_level);
+						const int front = editor->terrain_level(px + outward.first,
+														pz + outward.second)
+												  .value_or(ground);
+						return std::min({ground, std::max(front, ground - reach),
+								start_y_offset});
+					};
+					auto windows_in_bay = [&](int pos) {
+						const BaySlot slot = facade_bays.slot(pos);
+						if (!punched_footing || !slot.is_window() || slot.width < 2)
+							return 0;
+						int windows = basement_storeys;
+						const int first = pos - slot.k;
+						for (int column = 0; column < slot.width; ++column) {
+							const int at = first + column;
+							if (at < 0 ||
+									at >= static_cast<int>(bresenham_points.size()) ||
+									passage_at(effective_passages,
+											std::get<0>(bresenham_points[at]),
+											std::get<2>(bresenham_points[at])))
+								return 0;
+							windows = std::min(windows,
+									(std::max(0, start_y_offset - footing_bottom_at(at)) /
+											footing_cycle));
+						}
+						return std::clamp(windows, 0, basement_storeys);
+					};
+					const int footing_windows =
+							windows_in_bay(static_cast<int>(point_index));
+					int footing_storeys = footing_windows;
+					if (!bay_slot.is_window()) {
+						auto nearest_windows = [&](int direction) -> std::optional<int> {
+							for (int distance = 1; distance <= 16; ++distance) {
+								const int at = static_cast<int>(point_index) +
+											   direction * distance;
+								if (at < 0 ||
+										at >= static_cast<int>(bresenham_points.size()))
+									break;
+								if (facade_bays.slot(at).is_window())
+									return windows_in_bay(at);
+							}
+							return std::nullopt;
+						};
+						const auto left = nearest_windows(-1);
+						const auto right = nearest_windows(1);
+						footing_storeys = left && right ? std::min(*left, *right)
+										  : left		? *left
+														: right.value_or(0);
+					}
+					const bool stone_plinth = !party_wall &&
+											  condition == BuildingCondition::Normal &&
+											  !photo_shell.contains({bx, bz}) &&
+											  !preset_shell.contains({bx, bz});
+					const Block plinth =
+							has_base_course ? base_course_block : footing_plinth;
+					footing_storeys = stone_plinth ? footing_storeys : 0;
+					const int plinth_top =
+							start_y_offset - footing_storeys * footing_cycle;
+					for (int y = footing_bottom; y <= start_y_offset; ++y) {
+						const int storey =
+								(start_y_offset - y + footing_cycle - 1) / footing_cycle;
+						const int storey_floor = start_y_offset - storey * footing_cycle;
+						const bool basement_window =
+								stone_plinth && footing_windows > 0 &&
+								y < start_y_offset && storey <= footing_windows &&
+								y - storey_floor >= 1 && y - storey_floor <= 2;
+						if (basement_window) {
+							editor->set_block_absolute(
+									window_block, bx, y + abs_terrain_offset, bz);
+							continue;
+						}
+						if (stone_plinth && (y < plinth_top || footing_storeys == 0)) {
+							const Block foundation =
+									element_processing::fm_building_approaches::
+											retaining_course(plinth, plinth_top - y,
+													plinth_top - footing_bottom, bx, bz);
+							editor->set_block_absolute(
+									foundation, bx, y + abs_terrain_offset, bz);
+						} else {
+							const Block foundation = apply_block_variety(wall_block, bx,
+									y, bz, wall_block, start_y_offset, element.id,
+									window_block, condition, wall_variety);
+							editor->set_block_absolute(
+									foundation, bx, y + abs_terrain_offset, bz);
+						}
 					}
 				}
 
@@ -12692,6 +12927,9 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 									window_archetype == WindowArchetype::DecoPiers) &&
 							chosen == accent_block && h > ground_top &&
 							h < start_y_offset + building_height && bay_slot.is_window();
+					const bool shallow_diagonal_window =
+							stepped_segment && bay_slot.is_window() &&
+							bay_slot.width <= 3 && !labelled_window_surround;
 					const bool recessed_window =
 							has_windows && !args.interior &&
 							condition == BuildingCondition::Normal && !is_tall_building &&
@@ -12699,6 +12937,7 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 							(!facade_plan.is_door(bx, bz) || h > ground_top) &&
 							outward != std::pair<int, int>{0, 0} &&
 							(is_glass_wall_block(chosen) || recessed_spandrel) &&
+							!shallow_diagonal_window &&
 							current_footprint.contains({inset_x, inset_z});
 					if (recessed_window) {
 						editor->set_block_absolute(
@@ -13651,6 +13890,89 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 		}
 	}
 
+	// Frame the inner edges of wide, recessed windows. Rust runs this after
+	// wall glass is known, so a detail can never replace a flush pane or a door.
+	if (window_reveal && condition == BuildingCondition::Normal && has_windows &&
+			!horizontal_windows && !is_tall_building && !lancets &&
+			category != BuildingCategory::Tower &&
+			category != BuildingCategory::GridSkyscraper &&
+			(detail != DetailTier::Minimal || category == BuildingCategory::House)) {
+		std::unordered_map<std::pair<int, int>, const FacadeWindowColumn *, PairHash>
+				columns_by_position;
+		for (const auto &column : facade_window_columns)
+			columns_by_position.emplace(std::pair{column.run, column.position}, &column);
+		const int ground_top = start_y_offset + grammar_anchor + floor_cycle - 1;
+		const int reveal_top = start_y_offset + building_height;
+		const int lobby_top = has_lobby_base && is_tall_building &&
+											  building_height >= 15 * floor_cycle &&
+											  finned_curtain
+									  ? ground_top + floor_cycle
+									  : ground_top;
+		for (const auto &column : facade_window_columns) {
+			const BaySlot slot = column.slot;
+			if (!slot.is_window() || slot.width < 2 ||
+					(column.stepped && slot.width <= 3 && !labelled_window_surround) ||
+					(slot.k != 0 && slot.k != slot.width - 1) ||
+					facade_plan.is_door(column.x, column.z) ||
+					facade_plan.is_door_bay(column.x, column.z, column.nx, column.nz) ||
+					passage_at(effective_passages, column.x, column.z) ||
+					facade_plan.is_party(column.x, column.z) ||
+					is_flat_column(column.x, column.z))
+				continue;
+			if (element.tags.contains("building:part") && building_footprints) {
+				const auto foreign = [&](int distance) {
+					const int x = column.x + distance * column.nx;
+					const int z = column.z + distance * column.nz;
+					return building_footprints->contains(x, z) &&
+						   !current_footprint.contains({x, z});
+				};
+				if (foreign(1) || foreign(2))
+					continue;
+			}
+			const auto next = columns_by_position.find({column.run, column.position + 1});
+			const auto previous =
+					columns_by_position.find({column.run, column.position - 1});
+			const int along_x = -column.nz, along_z = column.nx;
+			const auto direction_along_run = [&](const FacadeWindowColumn &other) {
+				const int dot =
+						(other.x - column.x) * along_x + (other.z - column.z) * along_z;
+				return (dot > 0) - (dot < 0);
+			};
+			int forward = 0;
+			if (next != columns_by_position.end())
+				forward = direction_along_run(*next->second);
+			if (forward == 0 && previous != columns_by_position.end())
+				forward = -direction_along_run(*previous->second);
+			if (forward == 0)
+				continue;
+			const int side = slot.k == 0 ? forward : -forward;
+			const int facing_x = side * along_x, facing_z = side * along_z;
+			const char *facing = std::abs(facing_x) >= std::abs(facing_z)
+										 ? (facing_x >= 0 ? "east" : "west")
+										 : (facing_z >= 0 ? "south" : "north");
+			const auto frame = cached_prop_block(*window_reveal,
+					{{"facing", facing}, {"open", "true"}, {"half", "top"}});
+			const bool shopfront =
+					storefront && facade_plan.is_street(column.x, column.z);
+			const int from = shopfront ? lobby_top + 1 : start_y_offset + 1;
+			for (int h = from; h < reveal_top; ++h) {
+				const int x = column.x - column.nx, z = column.z - column.nz;
+				const auto pane =
+						editor->get_block_absolute(x, h + abs_terrain_offset, z);
+				const auto face = editor->get_block_absolute(
+						column.x, h + abs_terrain_offset, column.z);
+				if (!pane ||
+						(*pane != window_block && *pane != GLASS &&
+								*pane != shop_display_glass) ||
+						(face && *face != AIR))
+					continue;
+				editor->set_block_with_properties_absolute(frame, column.x,
+						h + abs_terrain_offset, column.z, std::vector<Block>{AIR},
+						std::nullopt);
+			}
+		}
+	}
+
 	// Port Rust's French window railings after all facade panes and balconies
 	// exist, so glass recesses and balcony occupancy can be tested accurately.
 	if (french_windows && condition == BuildingCondition::Normal && has_windows &&
@@ -13999,19 +14321,88 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 		return nz >= 0 ? "south" : "north";
 	};
 	const auto put_entrance_door = [&](Block base, int x, int z, int nx, int nz,
-										   const char *hinge) {
+										   const char *hinge,
+										   std::optional<int> floor_override =
+												   std::nullopt) {
 		const std::string facing = facing_name(nx, nz);
+		const int door_floor = floor_override.value_or(start_y_offset);
 		const auto lower = cached_prop_block(
 				base, {{"half", "lower"}, {"facing", facing}, {"hinge", hinge}});
 		const auto upper = cached_prop_block(
 				base, {{"half", "upper"}, {"facing", facing}, {"hinge", hinge}});
 		editor->set_block_with_properties_absolute(lower, x,
-				start_y_offset + abs_terrain_offset + 1, z, std::nullopt, std::nullopt);
+				door_floor + abs_terrain_offset + 1, z, std::nullopt, std::nullopt);
 		editor->set_block_with_properties_absolute(upper, x,
-				start_y_offset + abs_terrain_offset + 2, z, std::nullopt, std::nullopt);
+				door_floor + abs_terrain_offset + 2, z, std::nullopt, std::nullopt);
 	};
 	const std::unordered_set<std::pair<int, int>, PairHash> own_entrance_footprint(
 			cached_floor_area.begin(), cached_floor_area.end());
+	const auto lower_entry_floor = [&](int x, int z, int nx, int nz,
+										   bool double_door) -> std::optional<int> {
+		if (double_door || std::abs(nx) + std::abs(nz) != 1 || is_flat_column(x, z) ||
+				condition != BuildingCondition::Normal || !terrain_enabled ||
+				args.interior || min_level_offset != 0 || facade_plan.is_party(x, z) ||
+				passage_at(effective_passages, x, z) ||
+				element.tags.contains("building:part"))
+			return std::nullopt;
+		if (const auto it = element.tags.find("building:levels:underground");
+				it != element.tags.end()) {
+			const auto [first, last] = unicode_text::trim_whitespace(it->second);
+			const auto underground = strict_parse::f64(
+					std::string_view(it->second).substr(first, last - first));
+			if (underground && *underground <= 0.0)
+				return std::nullopt;
+		}
+		const int outside_x = x + nx, outside_z = z + nz;
+		const int ground = editor->get_ground_level(outside_x, outside_z);
+		const int drop = start_y_offset - ground;
+		if (drop < 4 || drop > 2 * std::max(floor_cycle, 3) + 2 ||
+				!editor->in_bounds(outside_x, outside_z) ||
+				editor->on_carriageway(outside_x, outside_z) ||
+				editor->on_sunk_street(outside_x, outside_z) ||
+				editor->on_wall_footprint(outside_x, outside_z) ||
+				editor->on_rail_bed(outside_x, outside_z) ||
+				editor->is_barrier(outside_x, outside_z) ||
+				editor->water_at(outside_x, outside_z) ||
+				editor->at_skylight(outside_x, outside_z) ||
+				editor->mapped_trunk_at(outside_x, outside_z) ||
+				std::abs(editor->get_ground_level(x, z) - ground) > 1)
+			return std::nullopt;
+		const auto is_door_at = [&](int px, int py, int pz) {
+			const auto block = editor->get_block_absolute(px, py, pz);
+			if (!block)
+				return false;
+			const auto name = editor->block_name(*block);
+			return name && name->ends_with("_door");
+		};
+		if (is_door_at(x, start_y_offset + 1, z))
+			return std::nullopt;
+		for (int h = 1; h <= 3; ++h) {
+			const auto block = editor->get_block_absolute(x, ground + h, z);
+			if (!block || *block == AIR || *block == window_block ||
+					is_door_at(x, ground + h, z))
+				return std::nullopt;
+		}
+		int previous = ground;
+		for (const int i : {-1, 1, 2}) {
+			const int px = x - nx * i, pz = z - nz * i;
+			if ((i > 0 && !own_entrance_footprint.contains({px, pz})) ||
+					(building_footprints && building_footprints->contains(px, pz) &&
+							!own_entrance_footprint.contains({px, pz})) ||
+					!editor->in_bounds(px, pz) || editor->water_at(px, pz))
+				return std::nullopt;
+			const int y = editor->get_ground_level(px, pz);
+			if (std::abs(y - previous) > 1 || std::abs(y - ground) > 1)
+				return std::nullopt;
+			for (int h = y + 1; h <= std::max(y, previous) + 2; ++h) {
+				const auto block = editor->get_block_absolute(px, h, pz);
+				if (block && *block != AIR)
+					return std::nullopt;
+			}
+			previous = y;
+		}
+		return ground;
+	};
 	const auto put_return_stair = [&](int x, int z, int nx, int nz, int floor,
 										  Block base) {
 		if (std::abs(nx) + std::abs(nz) != 1)
@@ -14028,8 +14419,8 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 			return !editor->in_bounds(px, pz) || editor->on_carriageway(px, pz) ||
 				   editor->on_sunk_street(px, pz) || editor->on_wall_footprint(px, pz) ||
 				   editor->on_rail_bed(px, pz) || editor->is_barrier(px, pz) ||
-				   editor->water_at(px, pz) || editor->mapped_trunk_at(px, pz) ||
-				   foreign(px, pz);
+				   editor->water_at(px, pz) || editor->at_skylight(px, pz) ||
+				   editor->mapped_trunk_at(px, pz) || foreign(px, pz);
 		};
 		struct ReturnStep
 		{
@@ -14167,9 +14558,17 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 		element_processing::fm_building_approaches::garden_walk(*editor, {x, z}, {nx, nz},
 				start_y_offset + abs_terrain_offset, scale_factor, paved, foreign_walk);
 	};
-	const auto put_threshold = [&](int x, int z, int nx, int nz) {
+	const auto put_threshold = [&](int x, int z, int nx, int nz,
+									   std::optional<int> lower_floor = std::nullopt) {
 		const Block threshold =
 				base_course_block != wall_block ? base_course_block : STONE_BRICKS;
+		if (lower_floor) {
+			editor->set_block_absolute(
+					threshold, x, *lower_floor + abs_terrain_offset, z);
+			editor->set_block_absolute(
+					window_trim, x, *lower_floor + abs_terrain_offset + 3, z);
+			return;
+		}
 		if (!editor->on_sunk_street(x + nx, z + nz))
 			editor->set_block_absolute(
 					threshold, x + nx, start_y_offset + abs_terrain_offset, z + nz);
@@ -14220,22 +14619,8 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 									: (before ? before : after);
 			if (!entrance_façade)
 				continue;
-			editor->claim_building_door(node.x, node.z);
-			// A standalone entrance may have been rendered before its building.
-			// Remove only the unadorned default pair, never another building's
-			// oriented door, before placing this facade's planned entrance.
-			const int mapped_ground = editor->get_ground_level(node.x, node.z);
-			const auto old_lower = editor->get_block_with_properties_absolute(
-					node.x, mapped_ground + 1, node.z);
-			const auto old_upper = editor->get_block_with_properties_absolute(
-					node.x, mapped_ground + 2, node.z);
-			if (old_lower && old_upper && old_lower->block == DARK_OAK_DOOR_LOWER &&
-					old_upper->block == DARK_OAK_DOOR_UPPER && !old_lower->properties &&
-					!old_upper->properties && !old_lower->nbt_properties &&
-					!old_upper->nbt_properties) {
-				editor->clear_block_absolute(node.x, mapped_ground + 1, node.z);
-				editor->clear_block_absolute(node.x, mapped_ground + 2, node.z);
-			}
+			element_processing::fm_building_approaches::claim_mapped_door(
+					*editor, node.x, node.z);
 			facade_plan.mark_door_column(node.x, node.z);
 			const auto [door_block, unused_trapdoor] = entrance_door_style(false);
 			(void)unused_trapdoor;
@@ -14255,9 +14640,15 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 									 entrance_façade->len >= 8 &&
 									 (entrance_façade->tangent.first == 0 ||
 											 entrance_façade->tangent.second == 0);
+			const auto lower_floor =
+					porch_door_step
+							? std::nullopt
+							: lower_entry_floor(node.x, node.z,
+									  entrance_façade->normal.first,
+									  entrance_façade->normal.second, double_door);
 			bool second_leaf = false;
 			put_entrance_door(door_block, node.x, node.z, entrance_façade->normal.first,
-					entrance_façade->normal.second, "left");
+					entrance_façade->normal.second, "left", lower_floor);
 			if (double_door &&
 					!passage_at(effective_passages, node.x + tangent.first,
 							node.z + tangent.second) &&
@@ -14279,9 +14670,10 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 				signage_anchor = building_facade::FacadeAnchor{node.x, node.z,
 						entrance_façade->normal, 0, 0, std::pair{node.x, node.z}};
 			put_threshold(node.x, node.z, entrance_façade->normal.first,
-					entrance_façade->normal.second);
-			put_garden_walk(node.x, node.z, entrance_façade->normal.first,
-					entrance_façade->normal.second);
+					entrance_façade->normal.second, lower_floor);
+			if (!lower_floor)
+				put_garden_walk(node.x, node.z, entrance_façade->normal.first,
+						entrance_façade->normal.second);
 			if (second_leaf)
 				put_threshold(node.x + tangent.first, node.z + tangent.second,
 						entrance_façade->normal.first, entrance_façade->normal.second);
@@ -14303,6 +14695,11 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 						signage_anchor = building_facade::FacadeAnchor{
 								door->first, door->second, segment.normal, 0, 0, *door};
 					const auto [door_block, trapdoor_block] = entrance_door_style(true);
+					const auto lower_floor =
+							porch_door_step ? std::nullopt
+											: lower_entry_floor(door->first, door->second,
+													  segment.normal.first,
+													  segment.normal.second, double_door);
 					facade_plan.mark_door_column(door->first, door->second);
 					if (min_level_offset == 0)
 						editor->keep_door_approach(door->first, door->second,
@@ -14312,7 +14709,8 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 					facade_plan.mark_door_column(door->first + segment.normal.first,
 							door->second + segment.normal.second);
 					put_entrance_door(door_block, door->first, door->second,
-							segment.normal.first, segment.normal.second, "left");
+							segment.normal.first, segment.normal.second, "left",
+							lower_floor);
 					if (double_door &&
 							!passage_at(effective_passages,
 									door->first + segment.tangent.first,
@@ -14334,12 +14732,13 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 					}
 					auto dress_rng = element_rng(group_seed ^ 0xD00E57E900000013ULL);
 					const bool canopy =
+							!lower_floor &&
 							(double_door || category == BuildingCategory::Commercial ||
 									category == BuildingCategory::Hotel) &&
 							ground_floor != GroundFloorKind::Shopfront &&
 							dress_rng.random_bool(.6);
 					const bool lantern =
-							!canopy &&
+							!lower_floor && !canopy &&
 							(category == BuildingCategory::House ||
 									category == BuildingCategory::Residential ||
 									category == BuildingCategory::Historic) &&
@@ -14373,9 +14772,10 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 								lantern_z, std::vector<Block>{AIR}, std::nullopt);
 					}
 					put_threshold(door->first, door->second, segment.normal.first,
-							segment.normal.second);
-					put_garden_walk(door->first, door->second, segment.normal.first,
-							segment.normal.second);
+							segment.normal.second, lower_floor);
+					if (!lower_floor)
+						put_garden_walk(door->first, door->second, segment.normal.first,
+								segment.normal.second);
 				}
 			}
 		}
@@ -14635,8 +15035,9 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 							if (!free_column(x, z))
 								return false;
 							const int ax = std::abs(nz), az = std::abs(nx);
-							for (const auto [dx, dz] : std::array<std::pair<int, int>, 3>{
-										 {{0, 0}, {ax, az}, {-ax, -az}}}) {
+							for (const auto &[dx, dz] :
+									std::array<std::pair<int, int>, 3>{
+											{{0, 0}, {ax, az}, {-ax, -az}}}) {
 								const auto adjacent = std::find_if(
 										facade_window_columns.begin(),
 										facade_window_columns.end(),
@@ -14826,7 +15227,7 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 					if (!free_column(x, z))
 						return false;
 					const int ax = std::abs(nz), az = std::abs(nx);
-					for (const auto [dx, dz] : std::array<std::pair<int, int>, 3>{
+					for (const auto &[dx, dz] : std::array<std::pair<int, int>, 3>{
 								 {{0, 0}, {ax, az}, {-ax, -az}}})
 						if (std::none_of(facade_window_columns.begin(),
 									facade_window_columns.end(), [&](const auto &column) {

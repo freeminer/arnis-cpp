@@ -48,7 +48,7 @@ std::vector<Part> hull(
 	constexpr std::array<std::pair<float, float>, 3> steps{
 			{{0.4f, 0.82f}, {0.75f, 0.55f}, {1.0f, 0.28f}}};
 	float from = 0.0f;
-	for (const auto [to, width] : steps) {
+	for (const auto &[to, width] : steps) {
 		const float z0 = half - taper * (1.0f - from);
 		const float z1 = half - taper * (1.0f - to);
 		const float w = hw * width;

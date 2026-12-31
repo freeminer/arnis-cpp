@@ -473,6 +473,7 @@ struct Args
 		moving_cars = false;
 		moving_vehicles = false;
 		pedestrians = false;
+		rides = false;
 		mob_spawning = MobSpawning::Off;
 		// Body defaults replace the requested generation mode, so refresh the
 		// compatibility cache after that normalization as well.
@@ -660,6 +661,8 @@ struct Args
 	// Java-only autonomous footway pedestrians; they share the moving-vehicle
 	// data pack and are disabled for airless bodies by body defaults.
 	bool pedestrians{false};
+	// Java item-display animations for cable cars, lifts and fairground rides.
+	bool rides{false};
 
 	// Enable filling ground (optional)
 	bool fillground{false};
@@ -760,6 +763,7 @@ struct Args
 				{body_gravity, "--body-gravity"},
 				{moving_vehicles_enabled(), "--moving-vehicles"},
 				{pedestrians, "--pedestrians"},
+				{rides, "--rides"},
 		};
 		if (!java()) {
 			for (const auto &[enabled, flag] : java_pack_extras) {
@@ -872,6 +876,27 @@ struct Args
 		if (cave_datum_y && (*cave_datum_y % 16 != 0 || *cave_datum_y < -2032 ||
 									*cave_datum_y > 2016))
 			return "--cave-datum-y must be a multiple of 16 from -2032 to 2016.";
+		if (cave_datum_y) {
+			// Rust validates the datum against the dimension this run will use,
+			// including a Java range that may be extended automatically. Do not
+			// accept a datum that is in the tall-pack range but outside a vanilla,
+			// Bedrock, Luanti, or Hytale world's actual vertical bounds.
+			const bool auto_height = !vanilla_height && !disable_height_limit &&
+									 !sandbox() && is_earth(body) && !one_world_enabled();
+			const bool extended =
+					disable_height_limit || one_world_enabled() || auto_height;
+			const auto [pack_min, pack_max] =
+					(tall_range ? *tall_range : world_utils::TALL_DATAPACK_FULL_RANGE);
+			const int bottom = extended && java() ? pack_min : -64;
+			const int top = hytale					? 255
+							: (!extended || luanti) ? 319
+							: bedrock				? 511
+													: pack_max;
+			if (*cave_datum_y < bottom || *cave_datum_y > top)
+				return "--cave-datum-y must lie inside this world's height, " +
+					   std::to_string(bottom) + " to " + std::to_string(top) + " (got " +
+					   std::to_string(*cave_datum_y) + ").";
+		}
 		if (cave_biomes && !caves && !cave_preview)
 			return "cave biome weights require cave generation or a cave-zone preview";
 		if (cave_biomes) {

@@ -9,7 +9,7 @@ std::filesystem::path cache_root(const std::filesystem::path &b)
 {
 	if (!b.empty())
 		return b;
-	return arnis::cache::provider_cache_root("wikidata");
+	return arnis::cache::base_directory() / "wikidata_models";
 }
 std::string url_hash(const std::string &u)
 {

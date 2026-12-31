@@ -5,6 +5,7 @@
 #include "../clipping.h"
 #include "connected_blocks.h"
 #include "structure_kit.h"
+#include "../world_editor/floor_state.h"
 
 #include "../../../arnis_world_editor.h"
 #include "../unicode_text.h"
@@ -16,10 +17,14 @@
 #include <cmath>
 #include <iterator>
 #include <limits>
+#include <memory>
+#include <nlohmann/json.hpp>
 #include <optional>
 #include <set>
 #include <sstream>
+#include <string>
 #include <string_view>
+#include <tuple>
 #include <variant>
 
 namespace arnis::aerialways
@@ -377,8 +382,8 @@ double rope_at(const Support &a, const Support &b, double t, double sag)
 	return a.rope_y + (b.rope_y - a.rope_y) * t - 4.0 * sag * len * t * (1.0 - t);
 }
 
-std::vector<Support> supports_for(
-		const ProcessedWay &way, const WorldEditor &editor, Kind kind)
+std::vector<Support> supports_for(const ProcessedWay &way, const WorldEditor &editor,
+		Kind kind, bool passenger_clearance = false)
 {
 	struct Point
 	{
@@ -387,7 +392,9 @@ std::vector<Support> supports_for(
 		bool skip;
 	};
 	std::vector<Point> points;
-	const Spec spec = spec_for(kind, way.tags);
+	Spec spec = spec_for(kind, way.tags);
+	if (passenger_clearance)
+		spec.hang = spec.station_rope;
 	for (std::size_t i = 0; i < way.nodes.size(); ++i) {
 		const auto &node = way.nodes[i];
 		const bool endpoint = i == 0 || i + 1 == way.nodes.size();
@@ -617,6 +624,572 @@ Block bubble_glass(Block colour)
 	if (colour == GREEN_CONCRETE || colour == LIME_CONCRETE)
 		return LIME_STAINED_GLASS;
 	return LIGHT_BLUE_STAINED_GLASS;
+}
+
+using RideJson = nlohmann::json;
+using RidePoint = std::array<double, 3>;
+constexpr double LIFT_MODEL_SCALE = 6.0;
+constexpr double LIFT_MODEL_FLOOR = 1.5;
+constexpr double LIFT_PI = 3.14159265358979323846;
+
+struct LiftMesh
+{
+	RideJson elements = RideJson::array();
+
+	static RidePoint coords(const RidePoint &point)
+	{
+		RidePoint out{8.0 - point[0] * 16.0 / LIFT_MODEL_SCALE,
+				8.0 + (point[1] - LIFT_MODEL_FLOOR) * 16.0 / LIFT_MODEL_SCALE,
+				8.0 - point[2] * 16.0 / LIFT_MODEL_SCALE};
+		for (auto &value : out)
+			value = std::round(value * 1000.0) / 1000.0;
+		return out;
+	}
+
+	void box(std::string_view texture, RidePoint a, RidePoint b)
+	{
+		a = coords(a);
+		b = coords(b);
+		RidePoint from{}, to{};
+		for (std::size_t i = 0; i < 3; ++i) {
+			from[i] = std::min(a[i], b[i]);
+			to[i] = std::max(a[i], b[i]);
+		}
+		const RideJson face = {
+				{"texture", "#" + std::string(texture)}, {"uv", {0, 0, 16, 16}}};
+		elements.push_back({{"from", from}, {"to", to},
+				{"faces", {{"down", face}, {"up", face}, {"north", face}, {"south", face},
+								  {"east", face}, {"west", face}}}});
+	}
+
+	void tilt(const RidePoint &pivot, double angle)
+	{
+		const RidePoint origin = coords(pivot);
+		elements.back()["rotation"] = {
+				{"axis", "x"}, {"angle", angle}, {"origin", origin}};
+	}
+
+	void grip(double h)
+	{
+		box("dark", {-0.17, h - 0.26, -0.5}, {0.17, h - 0.08, 0.5});
+		for (const double side : {-1.0, 1.0})
+			for (const double z : {-0.3, 0.3}) {
+				box("steel", {side * 0.07, h - 0.14, z - 0.12},
+						{side * 0.19, h + 0.1, z + 0.12});
+				box("dark", {side * 0.19, h - 0.08, z - 0.06},
+						{side * 0.21, h + 0.04, z + 0.06});
+			}
+		box("paint", {-0.16, h - 0.4, -0.2}, {0.16, h - 0.26, 0.2});
+	}
+
+	void cabin(double w, double l, bool tram, double h)
+	{
+		box("dark", {0.2 - w, 0.12, 0.2 - l}, {w - 0.2, 0.26, l - 0.2});
+		box("paint", {0.08 - w, 0.26, 0.08 - l}, {w - 0.08, 0.41, l - 0.08});
+		box("floor", {0.09 - w, 0.41, 0.09 - l}, {w - 0.09, 0.45, l - 0.09});
+		for (const double side : {-1.0, 1.0}) {
+			const auto [x, z] = std::pair{side * w, side * l};
+			for (const auto &[material, low, high, lip] :
+					std::array<std::tuple<std::string_view, double, double, double>, 7>{
+							{{"dark", 0.39, 0.47, 0.03}, {"paint", 0.47, 0.91, 0.0},
+									{"white", 0.91, 1.02, 0.01}, {"seal", 1.02, 1.1, 0.0},
+									{"glass", 1.1, 1.42, -0.03},
+									{"glass", 2.27, 2.49, -0.03},
+									{"seal", 2.49, 2.58, 0.0}}}) {
+				box(material, {x - side * 0.1, low, -l + 0.1},
+						{x + side * lip, high, l - 0.1});
+				box(material, {-w + 0.1, low, z - side * 0.1},
+						{w - 0.1, high, z + side * lip});
+			}
+			box("seat", {0.14 - w, 0.61, z - side * 0.6},
+					{w - 0.14, 0.81, z - side * 0.12});
+			box("seat", {0.14 - w, 0.81, z - side * 0.23},
+					{w - 0.14, 1.29, z - side * 0.12});
+			for (const double end : {-1.0, 1.0}) {
+				const double edge = l * end;
+				box("paint", {x - side * 0.13, 0.42, edge - end * 0.13}, {x, 2.58, edge});
+				box("lamp", {x - side * 0.43, 0.57, edge},
+						{x - side * 0.18, 0.73, edge + end * 0.04});
+				if (tram) {
+					box("seal", {x - side * 0.08, 1.1, edge * 0.63 - 0.046},
+							{x, 2.49, edge * 0.63 + 0.046});
+					box("seal", {x * 0.48 - 0.05, 1.1, edge - end * 0.08},
+							{x * 0.48 + 0.05, 2.49, edge});
+				}
+				box("steel", {x, 0.42, end * 0.57}, {x + side * 0.046, 2.58, end * 0.64});
+				box("dark", {x, 0.63, end * 0.08}, {x + side * 0.06, 0.86, end * 0.15});
+			}
+			box("dark", {x, 0.31, -0.65}, {x + side * 0.14, 0.4, 0.65});
+		}
+		box("paint", {-w - 0.06, 2.58, -l - 0.06}, {w + 0.06, 2.72, l + 0.06});
+		box("white", {0.02 - w, 2.72, 0.02 - l}, {w - 0.02, 2.82, l - 0.02});
+		box("lamp", {-0.16, 2.53, -0.48}, {0.16, 2.58, 0.48});
+		for (const double side : {-1.0, 1.0})
+			box("metal", {w * side * 0.49, 2.82, -0.46}, {w * side * 0.71, 2.92, 0.46});
+		const double pivot = h - 0.38;
+		const double run = (pivot - 2.88) * std::tan(22.5 * LIFT_PI / 180.0);
+		box("dark", {-0.23, 2.82, -run - 0.08}, {0.23, 2.97, run + 0.08});
+		box("metal", {-0.09, 2.97, -0.09}, {0.09, pivot, 0.09});
+		const double len = std::hypot(pivot - 2.88, run);
+		for (const double side : {-1.0, 1.0}) {
+			box("steel", {-0.065, pivot - len, -0.065}, {0.065, pivot, 0.065});
+			tilt({0.0, pivot, 0.0}, 22.5 * side);
+		}
+	}
+
+	void chair(int count, double w, bool bubble, double h)
+	{
+		const double pitch = 2.0 * w / count;
+		box("metal", {-w, 0.58, -0.48}, {w, 0.68, 0.32});
+		box("paint", {-w, 0.7, -0.59}, {w, 1.6, -0.48});
+		for (int n = 0; n < count; ++n) {
+			const double x = (n + 0.5) * pitch - w;
+			const double r = pitch * 0.47;
+			box("seat", {x - r, 0.68, -0.42}, {x + r, 0.81, 0.36});
+			box("seal", {x - r, 0.81, -0.47}, {x + r, 1.53, -0.31});
+			box("paint", {x - r, 1.53, -0.47}, {x + r, 1.62, -0.31});
+		}
+		box("metal", {-w - 0.09, 1.12, 0.5}, {w + 0.09, 1.22, 0.59});
+		box("dark", {-w, 0.11, 0.52}, {w, 0.18, 0.73});
+		box("metal", {-0.06, 2.52, -0.06}, {0.06, h - 0.36, 0.06});
+		box("steel", {-w, 2.5, -0.07}, {w, 2.62, 0.07});
+		for (const double side : {-1.0, 1.0}) {
+			const double x = w * side;
+			box("steel", {x - 0.055, 0.62, -0.06}, {x + 0.055, 2.62, 0.06});
+			box("metal", {x - 0.045, 1.13, -0.35}, {x + 0.045, 1.21, 0.5});
+			box("metal", {x * 0.75 - 0.04, 0.18, 0.51}, {x * 0.75 + 0.04, 1.12, 0.58});
+		}
+		if (bubble) {
+			box("paint", {-w - 0.1, 2.38, -0.65}, {w + 0.1, 2.49, 0.59});
+			box("glass", {-w, 1.6, -0.67}, {w, 2.38, -0.61});
+			box("glass", {-w, 2.06, 0.55}, {w, 2.38, 0.63});
+			tilt({0.0, 2.38, 0.59}, 22.5);
+			for (const double side : {-1.0, 1.0})
+				box("glass", {side * w, 1.6, -0.62}, {side * (w + 0.07), 2.38, 0.55});
+		}
+	}
+
+	void tow(const Carrier &carrier, double h)
+	{
+		box("metal", {-0.07, h - 0.58, -0.1}, {0.07, h - 0.4, 0.56});
+		box("steel", {-0.07, h - 0.58, 0.46}, {0.37, h - 0.48, 0.56});
+		box("steel", {0.27, 0.8, 0.46}, {0.37, h - 0.48, 0.56});
+		box("paint", {0.235, 0.76, 0.43}, {0.405, 1.42, 0.59});
+		box("metal", {0.26, 0.74, -0.05}, {0.38, 0.84, 0.46});
+		box("metal", {0.0, 0.74, -0.05}, {0.26, 0.84, 0.05});
+		if (std::holds_alternative<BarCarrier>(carrier))
+			box("seat", {-0.8, 0.72, -0.085}, {0.8, 0.88, 0.085});
+		else if (std::holds_alternative<JBarCarrier>(carrier))
+			box("seat", {-0.52, 0.72, -0.1}, {0.12, 0.88, 0.1});
+		else
+			box("paint", {-0.29, 0.74, -0.29}, {0.29, 0.84, 0.29});
+	}
+};
+
+struct LiftRideModel
+{
+	std::string id;
+	double width = 1.4;
+	double offset = 0.84;
+};
+
+std::string lift_texture(Block block)
+{
+	if (block == RED_CONCRETE)
+		return "red_concrete";
+	if (block == ORANGE_CONCRETE)
+		return "orange_concrete";
+	if (block == YELLOW_CONCRETE)
+		return "yellow_concrete";
+	if (block == BLUE_CONCRETE)
+		return "blue_concrete";
+	if (block == LIGHT_BLUE_CONCRETE)
+		return "light_blue_concrete";
+	if (block == BLACK_CONCRETE)
+		return "black_concrete";
+	if (block == LIGHT_GRAY_CONCRETE)
+		return "light_gray_concrete";
+	if (block == GREEN_CONCRETE)
+		return "green_concrete";
+	if (block == LIME_CONCRETE)
+		return "lime_concrete";
+	return "white_concrete";
+}
+
+LiftRideModel lift_ride_model(const ProcessedWay &way, const Spec &spec,
+		const Carrier &carrier,
+		std::vector<std::pair<std::string, std::vector<std::uint8_t>>> &assets)
+{
+	const double h = spec.station_rope - 1.0;
+	const Block colour = lift_colour(way);
+	const std::string paint = lift_texture(colour);
+	LiftMesh mesh;
+	mesh.grip(h);
+	std::string style;
+	double seat_width = 1.4;
+	double seat_offset = 0.84;
+	if (const auto *cabin = std::get_if<CabinCarrier>(&carrier)) {
+		const double w = 1.18 + 0.35 * (cabin->half_w - 1);
+		const double l = 1.15 + 0.48 * (cabin->half_l - 1);
+		mesh.cabin(w, l, false, h);
+		style = "cabin_" + std::to_string(cabin->half_w) + "_" +
+				std::to_string(cabin->half_l);
+		seat_width = 2.0 * w;
+		seat_offset = 1.0;
+	} else if (const auto *tram = std::get_if<TramCarrier>(&carrier)) {
+		const double w = 2.0 + 0.3 * (tram->half_w - 2);
+		const double l = 2.1 + 0.66 * (tram->half_l - 2);
+		mesh.cabin(w, l, true, h);
+		style = "cabin_" + std::to_string(tram->half_w) + "_" +
+				std::to_string(tram->half_l);
+		seat_width = 2.0 * w;
+		seat_offset = 1.0;
+	} else if (const auto *chair = std::get_if<ChairCarrier>(&carrier)) {
+		const int fallback = chair->half == 2 ? 6 : 4;
+		const int tagged_count = occupancy(way.tags, fallback);
+		const int count =
+				tagged_count >= 1 && tagged_count <= 8 ? tagged_count : fallback;
+		const double w = std::clamp(0.33 * count, 0.47, 2.0);
+		mesh.chair(count, w, chair->bubble, h);
+		style = "chair_" + std::to_string(count) + (chair->bubble ? "_yes" : "_no");
+		seat_width = std::max(1.3, 2.0 * w + 0.12);
+		seat_offset = 0.82;
+	} else {
+		mesh.tow(carrier, h);
+		style = std::holds_alternative<BarCarrier>(carrier)	   ? "t_bar"
+				: std::holds_alternative<JBarCarrier>(carrier) ? "j_bar"
+															   : "platter";
+	}
+	const std::string name = "lift_" + style + "_" + paint + "_" +
+							 std::to_string(static_cast<int>(10.0 * h));
+	const RideJson model = {
+			{"textures", {{"particle", "minecraft:block/iron_block"},
+								 {"paint", "minecraft:block/" + paint},
+								 {"steel", "minecraft:block/iron_block"},
+								 {"metal", "minecraft:block/gray_concrete"},
+								 {"seal", "minecraft:block/black_concrete"},
+								 {"dark", "minecraft:block/polished_blackstone"},
+								 {"glass", "minecraft:block/light_blue_stained_glass"},
+								 {"seat", "minecraft:block/gray_wool"},
+								 {"white", "minecraft:block/white_concrete"},
+								 {"floor", "minecraft:block/oak_planks"},
+								 {"lamp", "minecraft:block/sea_lantern"}}},
+			{"elements", std::move(mesh.elements)}};
+	const RideJson item = {
+			{"model", {{"type", "minecraft:model"}, {"model", "arnis:item/" + name}}}};
+	const auto model_bytes = model.dump();
+	const auto item_bytes = item.dump();
+	assets.emplace_back("assets/arnis/models/item/" + name + ".json",
+			std::vector<std::uint8_t>(model_bytes.begin(), model_bytes.end()));
+	assets.emplace_back("assets/arnis/items/" + name + ".json",
+			std::vector<std::uint8_t>(item_bytes.begin(), item_bytes.end()));
+	return {"arnis:" + name, seat_width, seat_offset - LIFT_MODEL_FLOOR};
+}
+
+using LiftPoint = std::array<double, 3>;
+constexpr double LIFT_DT = 0.2;
+
+double point_length(const LiftPoint &a, const LiftPoint &b)
+{
+	return std::hypot(distance(a[0] - b[0], a[2] - b[2]), b[1] - a[1]);
+}
+
+LiftPoint lerp(const LiftPoint &a, const LiftPoint &b, double t)
+{
+	return {a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t};
+}
+
+std::pair<double, double> support_heading(
+		const std::vector<Support> &supports, std::size_t i)
+{
+	const auto previous = i == 0 ? 0 : i - 1;
+	const auto next = std::min(i + 1, supports.size() - 1);
+	double dx = supports[next].x - supports[previous].x;
+	double dz = supports[next].z - supports[previous].z;
+	const double len = std::max(1e-6, distance(dx, dz));
+	return {dx / len, dz / len};
+}
+
+structure_kit::Frame terminal_frame(const std::vector<Support> &supports, std::size_t i)
+{
+	auto [dx, dz] = support_heading(supports, i);
+	if (i + 1 == supports.size()) {
+		dx = -dx;
+		dz = -dz;
+	}
+	return structure_kit::Frame::from_heading(supports[i].x, supports[i].z, dx, dz);
+}
+
+LiftPoint support_anchor(const std::vector<Support> &supports, const Spec &spec,
+		std::size_t i, double side)
+{
+	const auto [dx, dz] = support_heading(supports, i);
+	const double rx = -dz, rz = dx;
+	const auto &support = supports[i];
+	const double lateral = spec.gauge * 0.5 * side;
+	double x = support.x + rx * lateral, z = support.z + rz * lateral;
+	if (support.role == Support::Role::Pylon) {
+		x = std::floor(x) + 0.5;
+		z = std::floor(z) + 0.5;
+	} else if (support.role == Support::Role::Station &&
+			   (spec.terminal == Terminal::Housing || spec.terminal == Terminal::Hall)) {
+		const double inward = i == 0 ? 1.0 : -1.0;
+		x += dx * inward * spec.mouth();
+		z += dz * inward * spec.mouth();
+	}
+	return {x, support.rope_y, z};
+}
+
+struct LiftTrack
+{
+	std::vector<std::pair<double, LiftPoint>> knots;
+	double seconds = 0.0;
+
+	LiftPoint at(double t) const
+	{
+		t = std::clamp(t, 0.0, seconds);
+		auto it = std::lower_bound(knots.begin(), knots.end(), t,
+				[](const auto &knot, double value) { return knot.first < value; });
+		if (it == knots.begin())
+			return it->second;
+		if (it == knots.end())
+			return knots.back().second;
+		const auto &b = *it;
+		const auto &a = *(it - 1);
+		const double span = std::max(1e-9, b.first - a.first);
+		return lerp(a.second, b.second, (t - a.first) / span);
+	}
+
+	fm::RidePose pose(double fraction, double from_rope) const
+	{
+		const double t = fraction * seconds;
+		const auto p = at(t);
+		const auto a = at(t - 0.35), b = at(t + 0.35);
+		const double yaw = std::atan2(b[0] - a[0], b[2] - a[2]);
+		return {p[0], p[1] - from_rope, p[2],
+				{0.0, std::sin(yaw * 0.5), 0.0, std::cos(yaw * 0.5)}};
+	}
+};
+
+std::optional<LiftTrack> make_lift_track(const std::vector<Support> &supports,
+		const Spec &spec, bool up, double cruise, double loading,
+		const std::function<bool(const LiftPoint &)> &clear)
+{
+	const std::size_t end = supports.size() - 1;
+	const double side = up ? 1.0 : -1.0;
+	const auto idx = [&](std::size_t i) { return up ? i : end - i; };
+	const auto boarding = [&](std::size_t i, double lane) {
+		const double along = spec.terminal == Terminal::Housing ? 2.0 : 0.0;
+		const auto [x, z] =
+				terminal_frame(supports, i).world(along, lane * spec.gauge * 0.5);
+		return LiftPoint{x, supports[i].rope_y, z};
+	};
+	std::vector<LiftPoint> path{boarding(idx(0), side)};
+	for (std::size_t i = 0; i < end; ++i) {
+		const auto a = support_anchor(supports, spec, idx(i), side);
+		const auto b = support_anchor(supports, spec, idx(i + 1), side);
+		const double run = distance(a[0] - b[0], a[2] - b[2]);
+		if (run < 1.0 || std::abs(b[1] - a[1]) > 1.5 * run)
+			return std::nullopt;
+		const int chords = std::max(1, static_cast<int>(std::ceil(run / 12.0)));
+		for (int chord = 0; chord <= chords; ++chord) {
+			const double t = static_cast<double>(chord) / chords;
+			const LiftPoint point{a[0] + (b[0] - a[0]) * t,
+					a[1] + (b[1] - a[1]) * t - 4.0 * spec.sag * run * t * (1.0 - t),
+					a[2] + (b[2] - a[2]) * t};
+			if (path.empty() || point != path.back())
+				path.push_back(point);
+		}
+	}
+	const std::size_t arrival = path.size() - 1;
+	if (spec.kind == Kind::CableCar) {
+		path.push_back(boarding(idx(end), side));
+	} else {
+		const auto i = idx(end);
+		const auto frame = terminal_frame(supports, i);
+		const double radius = spec.gauge * 0.5;
+		const double half = spec.terminal_len * 0.5;
+		const double wheel = -(half - radius - 1.5);
+		for (int k = 0; k <= 12; ++k) {
+			const double angle = LIFT_PI * k / 12.0;
+			const auto [x, z] = frame.world(
+					wheel - radius * std::sin(angle), side * radius * std::cos(angle));
+			path.push_back({x, supports[i].rope_y, z});
+		}
+		path.push_back(boarding(i, -side));
+	}
+	if (path.size() < 2)
+		return std::nullopt;
+	double total = 0.0, finish = 0.0;
+	for (std::size_t i = 1; i < path.size(); ++i) {
+		total += point_length(path[i - 1], path[i]);
+		if (i <= arrival)
+			finish += point_length(path[i - 1], path[i]);
+	}
+	const double start =
+			spec.kind == Kind::CableCar ? 0.0 : point_length(path[0], path[1]);
+	if (spec.kind == Kind::CableCar)
+		finish = total;
+	LiftTrack track;
+	track.knots.emplace_back(0.0, path.front());
+	double along = 0.0;
+	for (std::size_t i = 1; i < path.size(); ++i) {
+		const double len = point_length(path[i - 1], path[i]);
+		if (len < 1e-6)
+			continue;
+		const int steps = std::max(1, static_cast<int>(std::ceil(len * 2.0)));
+		const double ds = len / steps;
+		for (int step = 1; step <= steps; ++step) {
+			const double mid = along + ds * 0.5;
+			const double run = std::max(0.0, std::min(mid - start, finish - mid));
+			const double speed =
+					std::min(cruise, std::sqrt(loading * loading + 2.5 * run));
+			const LiftPoint p =
+					lerp(path[i - 1], path[i], static_cast<double>(step) / steps);
+			if (!clear(p))
+				return std::nullopt;
+			track.seconds += ds / std::max(0.05, speed);
+			along += ds;
+			track.knots.emplace_back(track.seconds, p);
+		}
+	}
+	return track;
+}
+
+std::optional<fm::Ride> make_aerialway_ride(WorldEditor &editor, const ProcessedWay &way,
+		Kind kind, const std::vector<Support> &supports,
+		const CoordinateBitmap &footprints)
+{
+	if (supports.size() < 2 || supports.front().role != Support::Role::Station ||
+			supports.back().role != Support::Role::Station)
+		return std::nullopt;
+	Spec spec = spec_for(kind, way.tags);
+	if (spec.terminal != Terminal::Housing && spec.terminal != Terminal::Hall &&
+			spec.terminal != Terminal::Open)
+		return std::nullopt;
+	double cruise = 0.0, loading = 0.0;
+	switch (kind) {
+	case Kind::CableCar:
+		cruise = 7.5;
+		break;
+	case Kind::Gondola:
+	case Kind::Mixed:
+		cruise = 5.0;
+		loading = 1.1;
+		break;
+	case Kind::Chair:
+		cruise = spec.terminal == Terminal::Housing ? 4.5 : 2.4;
+		loading = spec.terminal == Terminal::Housing ? 1.2 : 1.6;
+		break;
+	case Kind::TBar:
+	case Kind::JBar:
+	case Kind::Platter:
+		cruise = 2.1;
+		loading = 1.4;
+		break;
+	default:
+		return std::nullopt;
+	}
+	double length = 0.0;
+	for (std::size_t i = 1; i < supports.size(); ++i) {
+		const double dx = supports[i].x - supports[i - 1].x;
+		const double dz = supports[i].z - supports[i - 1].z;
+		const double run = distance(dx, dz);
+		const auto [tx, tz] = support_heading(supports, i - 1);
+		if (dx * tx + dz * tz < run * 0.75)
+			return std::nullopt;
+		length += run;
+	}
+	if (length < 40.0 || length > cruise * LIFT_DT * 10'000.0 / 2.0)
+		return std::nullopt;
+	for (const std::size_t i : {std::size_t{0}, supports.size() - 1})
+		if (footprints.contains(static_cast<int>(std::floor(supports[i].x)),
+					static_cast<int>(std::floor(supports[i].z))))
+			return std::nullopt;
+	const std::array<std::pair<structure_kit::Frame, double>, 2> on_deck{{
+			{terminal_frame(supports, 0), supports.front().ground},
+			{terminal_frame(supports, supports.size() - 1), supports.back().ground},
+	}};
+	const double deck =
+			spec.terminal == Terminal::Housing || spec.terminal == Terminal::Hall
+					? spec.mouth() + 1.0
+					: spec.gauge * 0.5 + 1.5;
+	const auto clear = [&](const LiftPoint &p) {
+		const int x = static_cast<int>(std::floor(p[0]));
+		const int z = static_cast<int>(std::floor(p[2]));
+		if (!editor.ride_in_bounds(x, z) || footprints.contains(x, z) ||
+				p[1] > world_editor::world_max_y() - 1 ||
+				p[1] - spec.station_rope < world_editor::min_y())
+			return false;
+		double ground = ground_at(editor, p[0], p[2]);
+		for (const auto &[frame, deck_ground] : on_deck) {
+			const auto [along, side] = frame.local(p[0], p[2]);
+			if (std::abs(along) <= deck && side <= spec.gauge * 0.5 + 1.0 &&
+					side >= -spec.gauge * 0.5 - 1.0) {
+				ground = deck_ground;
+				break;
+			}
+		}
+		return p[1] - spec.station_rope >= ground - 0.25;
+	};
+	const auto up = make_lift_track(supports, spec, true, cruise, loading, clear);
+	const auto down = make_lift_track(supports, spec, false, cruise, loading, clear);
+	if (!up || !down)
+		return std::nullopt;
+	fm::Ride ride;
+	const auto primary = lift_ride_model(way, spec, *spec.carrier, ride.assets);
+	const double from_rope = spec.station_rope - 2.5;
+	const auto add_part = [&](std::shared_ptr<const std::vector<fm::RidePose>> poses,
+								  std::size_t phase, const LiftRideModel &model) {
+		ride.parts.push_back({model.id, 6.0, 4, std::move(poses), phase,
+				fm::RideSeat{model.offset, model.width, 1.6}});
+	};
+	if (kind == Kind::CableCar) {
+		const auto steps = static_cast<std::size_t>(
+				std::ceil(std::max(up->seconds, down->seconds) / LIFT_DT));
+		const std::size_t dwell = 35;
+		if (2 * (steps + dwell) > 10'000)
+			return std::nullopt;
+		for (const auto *track : {&*up, &*down}) {
+			const std::size_t frames = 2 * (steps + dwell);
+			auto poses = std::make_shared<std::vector<fm::RidePose>>();
+			poses->reserve(frames);
+			for (std::size_t step = 0; step < steps + dwell; ++step) {
+				const double t = static_cast<double>(step > dwell ? step - dwell : 0) /
+								 static_cast<double>(std::max<std::size_t>(1, steps));
+				poses->push_back(track->pose(t, from_rope));
+			}
+			for (std::size_t step = 0; step < steps + dwell; ++step) {
+				const double t = static_cast<double>(step > dwell ? step - dwell : 0) /
+								 static_cast<double>(std::max<std::size_t>(1, steps));
+				poses->push_back(track->pose(1.0 - t, from_rope));
+			}
+			add_part(poses, 0, primary);
+		}
+		return ride;
+	}
+	const std::size_t up_steps =
+			static_cast<std::size_t>(std::ceil(up->seconds / LIFT_DT));
+	const std::size_t down_steps =
+			static_cast<std::size_t>(std::ceil(down->seconds / LIFT_DT));
+	if (up_steps + down_steps > 10'000 || spec.gap <= 0.0)
+		return std::nullopt;
+	auto poses = std::make_shared<std::vector<fm::RidePose>>();
+	poses->reserve(up_steps + down_steps);
+	for (std::size_t step = 0; step < up_steps; ++step)
+		poses->push_back(up->pose(static_cast<double>(step) / up_steps, from_rope));
+	for (std::size_t step = 0; step < down_steps; ++step)
+		poses->push_back(down->pose(static_cast<double>(step) / down_steps, from_rope));
+	const std::size_t count =
+			2 * std::clamp<std::size_t>(
+						static_cast<std::size_t>(std::lround(length / spec.gap)), 1, 18);
+	std::optional<LiftRideModel> alternate;
+	if (spec.alternate)
+		alternate = lift_ride_model(way, spec, *spec.alternate, ride.assets);
+	for (std::size_t i = 0; i < count; ++i)
+		add_part(poses, i * poses->size() / count,
+				i % 3 == 1 && alternate ? *alternate : primary);
+	return ride;
 }
 
 int occupancy(const tags_t &tags, int fallback)
@@ -1486,7 +2059,7 @@ CoordinateBitmap clear_corridors(
 
 static void generate_aerialway_section(WorldEditor &editor, const ProcessedWay &way,
 		std::uint64_t section_id, const CoordinateBitmap &building_footprints,
-		const RoadMaskBitmap &road_mask)
+		const RoadMaskBitmap &road_mask, bool allow_moving)
 {
 	const auto kind = kind_of(way.tags);
 	if (!kind || way.nodes.size() < 2)
@@ -1503,6 +2076,39 @@ static void generate_aerialway_section(WorldEditor &editor, const ProcessedWay &
 	}
 	if (supports.size() < 2)
 		return;
+	std::optional<fm::Ride> animated_ride;
+	if (allow_moving && editor.rides_enabled()) {
+		const bool extra_clearance = *kind == Kind::Chair || *kind == Kind::TBar ||
+									 *kind == Kind::JBar || *kind == Kind::Platter;
+		auto moving_supports =
+				extra_clearance ? supports_for(way, editor, *kind, true) : supports;
+		if (moving_supports.size() >= 2 &&
+				moving_supports.front().role == Support::Role::Station &&
+				moving_supports.back().role == Support::Role::Station) {
+			const Spec spec = spec_for(*kind, way.tags);
+			const auto level_approach = [&](std::size_t i) {
+				auto &station = moving_supports[i];
+				const auto frame = terminal_frame(moving_supports, i);
+				double height = station.ground;
+				const double half = spec.gauge * 0.5;
+				for (const double side : {-half, 0.0, half}) {
+					const auto [x, z] = frame.world(spec.mouth() + 2.0, side);
+					height = std::max(height, ground_at(editor, x, z));
+				}
+				station.ground = std::min(height, station.ground + 5.0);
+				station.rope_y = station.ground + spec.station_rope;
+			};
+			if (spec.terminal == Terminal::Housing || spec.terminal == Terminal::Hall ||
+					spec.terminal == Terminal::Open) {
+				level_approach(0);
+				level_approach(moving_supports.size() - 1);
+			}
+			animated_ride = make_aerialway_ride(
+					editor, way, *kind, moving_supports, building_footprints);
+			if (animated_ride)
+				supports = std::move(moving_supports);
+		}
+	}
 	std::vector<structure_kit::Point3> anchors;
 	anchors.reserve(supports.size());
 	std::vector<double> support_along(supports.size(), 0.0);
@@ -1679,7 +2285,10 @@ static void generate_aerialway_section(WorldEditor &editor, const ProcessedWay &
 	for (std::size_t i = 0; i < supports.size(); ++i) {
 		support_roles.push_back(supports[i].role);
 	}
-	place_carriers_segment(editor, way, *kind, anchors, support_roles, section_id);
+	if (animated_ride)
+		editor.add_ride(0, way.id, std::move(*animated_ride));
+	else
+		place_carriers_segment(editor, way, *kind, anchors, support_roles, section_id);
 }
 
 void generate_aerialway(WorldEditor &editor, const ProcessedWay &way,
@@ -1764,8 +2373,9 @@ void generate_aerialway(WorldEditor &editor, const ProcessedWay &way,
 		segment.nodes.reserve(i - start + 1);
 		for (std::size_t p = start; p <= i; ++p)
 			segment.nodes.push_back(way.nodes[points[p].node_index]);
-		generate_aerialway_section(
-				editor, segment, section_id, building_footprints, road_mask);
+		const bool allow_moving = section == 0 && i == last_point;
+		generate_aerialway_section(editor, segment, section_id, building_footprints,
+				road_mask, allow_moving);
 		++section;
 		start = i;
 	}

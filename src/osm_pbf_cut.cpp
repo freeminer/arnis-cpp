@@ -88,7 +88,7 @@ bool wanted(const tags_t &tags, int kind)
 	static constexpr const char *any[] = {"building", "building:part", "highway",
 			"leisure", "amenity", "tourism", "bridge", "railway", "roller_coaster",
 			"aerialway", "attraction", "barrier", "entrance", "door", "power", "historic",
-			"emergency", "advertising", "man_made", "aeroway", "3dmr", "shop", "office",
+			"emergency", "advertising", "man_made", "aeroway", "shop", "office",
 			"xmas:feature", "landuse", "natural", "water", "waterway"};
 	if (excluded(tags))
 		return false;
@@ -127,7 +127,7 @@ std::string filter_fingerprint_impl()
 	// must participate in the cache identity.
 	return "any=building,building:part,highway,leisure,amenity,tourism,bridge,railway,"
 		   "roller_coaster,aerialway,attraction,barrier,entrance,door,power,historic,"
-		   "emergency,advertising,man_made,aeroway,3dmr,shop,office,xmas:feature,landuse,"
+		   "emergency,advertising,man_made,aeroway,shop,office,xmas:feature,landuse,"
 		   "natural,water,waterway;exclude=landuse:salt_pond,natural:coastline|bay|strait,"
 		   "water:bay|ocean|sea,tidal:yes,waterway:tidal_channel,place:ocean|sea|bay|strait|"
 		   "sound|fjord;node-place=city|town|borough|suburb|village|quarter|neighbourhood|"

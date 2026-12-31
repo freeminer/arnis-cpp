@@ -50,6 +50,13 @@
 
 namespace arnis::building_values
 {
+std::filesystem::path entries_cache_root()
+{
+	const char *dev = std::getenv("ARNIS_BUILDING_ENTRIES_AT");
+	return cache::base_directory() /
+		   (dev && *dev ? "building_entries_dev" : "building_entries");
+}
+
 namespace
 {
 using Json = nlohmann::json;
@@ -1159,7 +1166,7 @@ std::filesystem::path entries_list_path(const std::filesystem::path &seed_path,
 		return std::filesystem::path(held);
 	static std::mutex refresh_mutex;
 	const std::lock_guard lock(refresh_mutex);
-	const auto cache = cache::provider_cache_root("building_entries");
+	const auto cache = entries_cache_root();
 	const auto pinned =
 			pinned_dir ? *pinned_dir / "area-v1.json" : std::filesystem::path{};
 	const auto empty_area_list = [&]() {
@@ -3698,7 +3705,7 @@ std::optional<std::filesystem::path> fetch_entry_drawing(
 	if (drawing.sha256.size() != 64 || drawing.bytes == 0 ||
 			drawing.bytes > 8ULL * 1024 * 1024)
 		return fail("entry drawing manifest has invalid checksum or size");
-	const auto cache = cache::provider_cache_root("building_entries");
+	const auto cache = entries_cache_root();
 	const auto path = cache / (drawing.sha256 + ".schem");
 	const auto matches = [&](const std::vector<char> &bytes) {
 		if (bytes.size() != drawing.bytes || bytes.size() < 18 ||
@@ -3777,7 +3784,7 @@ std::optional<std::filesystem::path> fetch_entry_relief(
 	};
 	if (variant.sha256.size() != 64 || variant.bytes == 0 || variant.bytes > 1024 * 1024)
 		return fail("entry relief manifest has invalid checksum or size");
-	const auto cache = cache::provider_cache_root("building_entries");
+	const auto cache = entries_cache_root();
 	const auto path = cache / (variant.sha256 + ".relief");
 	const auto matches = [&](const std::vector<char> &bytes) {
 		if (bytes.size() != variant.bytes || bytes.size() < 18 ||

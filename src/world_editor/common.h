@@ -573,6 +573,12 @@ public:
 		}
 		return Block{};
 	}
+	bool paletted() const { return mode_ == Mode::Paletted; }
+	std::uint8_t palette_slot(std::size_t i) const { return indices_[i]; }
+	Block palette_block(std::size_t slot) const
+	{
+		return Block(static_cast<content_t>(palette_[slot]));
+	}
 	// A section palette may retain a block after its final cell was changed.
 	// This deliberately answers whether the block could occur, not whether it
 	// currently occurs in a cell; callers can use it to skip expensive scans.
@@ -3636,8 +3642,8 @@ inline PackedPalette pack_palette(const BlockStorage &storage)
 	PackedPalette out;
 	std::array<std::uint16_t, MAX_BLOCK_ID> lookup{};
 	lookup.fill(UINT16_MAX);
-	const auto blocks = storage.materialize();
-	for (const auto &block : blocks) {
+	for (std::size_t i = 0; i < SECTION_VOLUME; ++i) {
+		const auto block = storage.get(i);
 		auto id = static_cast<std::size_t>(block.id());
 		if (id >= MAX_BLOCK_ID)
 			continue;
@@ -3655,10 +3661,24 @@ inline PackedPalette pack_palette(const BlockStorage &storage)
 									: static_cast<std::size_t>(std::ceil(std::log2(
 											  static_cast<double>(out.palette.size())))));
 	out.bits_per_block = bits;
+	if (bits == 4) {
+		out.data.reserve(SECTION_VOLUME / 16);
+		for (std::size_t base = 0; base < SECTION_VOLUME; base += 16) {
+			std::uint64_t word = 0;
+			for (std::size_t col = 0; col < 16; ++col) {
+				const auto id = static_cast<std::size_t>(storage.get(base + col).id());
+				const std::uint64_t index =
+						(id < MAX_BLOCK_ID && lookup[id] != UINT16_MAX) ? lookup[id] : 0;
+				word |= index << (col * 4);
+			}
+			out.data.push_back(word);
+		}
+		return out;
+	}
 	std::uint64_t word = 0;
 	std::size_t used = 0;
-	for (const auto &block : blocks) {
-		auto id = static_cast<std::size_t>(block.id());
+	for (std::size_t i = 0; i < SECTION_VOLUME; ++i) {
+		auto id = static_cast<std::size_t>(storage.get(i).id());
 		std::uint64_t p =
 				(id < MAX_BLOCK_ID && lookup[id] != UINT16_MAX) ? lookup[id] : 0;
 		if (used + bits > 64) {
@@ -3676,18 +3696,79 @@ inline PackedPalette pack_palette(const BlockStorage &storage)
 inline PackedPalette pack_palette(const SectionToModify &section)
 {
 	PackedPalette out;
-	const auto blocks = section.storage.materialize();
+	if (section.properties.empty() && section.nbt_properties.empty() &&
+			section.storage.paletted()) {
+		const auto &storage = section.storage;
+		std::array<std::uint16_t, 256> slot_to_palette{};
+		slot_to_palette.fill(UINT16_MAX);
+		for (std::size_t i = 0; i < SECTION_VOLUME; ++i) {
+			const auto slot = storage.palette_slot(i);
+			if (slot_to_palette[slot] != UINT16_MAX)
+				continue;
+			const auto block = storage.palette_block(slot);
+			const auto defaults = block.properties();
+			const auto properties =
+					defaults ? *defaults : BlockWithProperties::Properties{};
+			slot_to_palette[slot] = static_cast<std::uint16_t>(out.palette.size());
+			out.palette.push_back({std::to_string(block.id()), properties,
+					property_value_json(properties)});
+		}
+		const std::size_t bits = std::max<std::size_t>(4,
+				out.palette.size() <= 1
+						? 4
+						: static_cast<std::size_t>(std::ceil(
+								  std::log2(static_cast<double>(out.palette.size())))));
+		out.bits_per_block = bits;
+		if (bits == 4) {
+			out.data.reserve(SECTION_VOLUME / 16);
+			std::array<std::uint8_t, 16> previous_row{};
+			bool have_previous = false;
+			std::uint64_t previous_packed = 0;
+			for (std::size_t base = 0; base < SECTION_VOLUME; base += 16) {
+				std::array<std::uint8_t, 16> row{};
+				for (std::size_t col = 0; col < row.size(); ++col)
+					row[col] = storage.palette_slot(base + col);
+				if (!have_previous || row != previous_row) {
+					previous_row = row;
+					previous_packed = 0;
+					for (std::size_t col = 0; col < row.size(); ++col)
+						previous_packed |=
+								static_cast<std::uint64_t>(slot_to_palette[row[col]])
+								<< (col * 4);
+					have_previous = true;
+				}
+				out.data.push_back(previous_packed);
+			}
+			return out;
+		}
+		std::uint64_t word = 0;
+		std::size_t used = 0;
+		for (std::size_t i = 0; i < SECTION_VOLUME; ++i) {
+			const auto index = slot_to_palette[storage.palette_slot(i)];
+			if (used + bits > 64) {
+				out.data.push_back(word);
+				word = 0;
+				used = 0;
+			}
+			word |= static_cast<std::uint64_t>(index) << used;
+			used += bits;
+		}
+		if (used)
+			out.data.push_back(word);
+		return out;
+	}
 	std::vector<std::uint16_t> indices(SECTION_VOLUME, 0);
 	std::unordered_map<std::string, std::uint16_t> palette_lookup;
-	for (std::size_t i = 0; i < blocks.size(); ++i) {
-		const auto id = static_cast<std::size_t>(blocks[i].id());
+	for (std::size_t i = 0; i < SECTION_VOLUME; ++i) {
+		const auto block = section.storage.get(i);
+		const auto id = static_cast<std::size_t>(block.id());
 		if (id >= MAX_BLOCK_ID)
 			continue;
 		BlockWithProperties::Properties state;
 		if (const auto it = section.properties.find(i);
 				it != section.properties.end() && it->second)
 			state = *it->second;
-		else if (const auto defaults = blocks[i].properties())
+		else if (const auto defaults = block.properties())
 			state = *defaults;
 		auto value = property_value_json(state);
 		if (const auto it = section.nbt_properties.find(i);
@@ -3707,6 +3788,16 @@ inline PackedPalette pack_palette(const SectionToModify &section)
 									: static_cast<std::size_t>(std::ceil(std::log2(
 											  static_cast<double>(out.palette.size())))));
 	out.bits_per_block = bits;
+	if (bits == 4) {
+		out.data.reserve(SECTION_VOLUME / 16);
+		for (std::size_t base = 0; base < SECTION_VOLUME; base += 16) {
+			std::uint64_t word = 0;
+			for (std::size_t col = 0; col < 16; ++col)
+				word |= static_cast<std::uint64_t>(indices[base + col]) << (col * 4);
+			out.data.push_back(word);
+		}
+		return out;
+	}
 	std::uint64_t word = 0;
 	std::size_t used = 0;
 	for (const auto index : indices) {

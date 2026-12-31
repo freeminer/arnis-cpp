@@ -382,7 +382,7 @@ RoadBores plan_road_tunnels(const std::vector<ProcessedElement> &elements,
 		const std::array<bool, 2> portal{
 				!internal.contains(path.front()), !internal.contains(path.back())};
 		std::vector<std::optional<int>> pins(n);
-		for (const auto [i, open] : {std::pair<std::size_t, bool>{0, portal[0]},
+		for (const auto &[i, open] : {std::pair<std::size_t, bool>{0, portal[0]},
 					 std::pair<std::size_t, bool>{n - 1, portal[1]}})
 			if (open)
 				pins[i] = std::max(terrain[i] - portals.drop_at(path[i]), floor);

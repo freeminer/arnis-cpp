@@ -8,6 +8,8 @@
 #include "../element_processing/waterways.h"
 #include "../element_processing/swimming_pools.h"
 #include "../overture.h"
+#include "../strict_parse.h"
+#include "../unicode_text.h"
 
 #include <algorithm>
 #include <array>
@@ -18,6 +20,7 @@
 #include <iterator>
 #include <limits>
 #include <numbers>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 
@@ -25,6 +28,7 @@ namespace arnis::highways
 {
 int highway_block_range(const std::string &highway_type,
 		const std::unordered_map<std::string, std::string> &tags, double scale);
+bool area_under_ground(const tags_t &tags);
 }
 
 namespace arnis::land_cover
@@ -94,15 +98,18 @@ bool is_dry_pitch(const tags_t &tags)
 	if (tags.get("surface") == "water")
 		return false;
 	const auto sport = tags.get("sport");
+	const std::string_view sport_view(sport);
 	for (const auto *wet : {"swimming", "water_polo", "diving", "canoe", "rowing",
 				 "surfing", "water_ski", "scuba_diving"}) {
-		for (std::size_t start = 0; start <= sport.size();) {
-			const auto end = sport.find(';', start);
-			const auto token = sport.substr(
-					start, end == std::string::npos ? std::string::npos : end - start);
+		for (std::size_t start = 0; start <= sport_view.size();) {
+			const auto end = sport_view.find(';', start);
+			auto token = sport_view.substr(start,
+					end == std::string_view::npos ? std::string_view::npos : end - start);
+			const auto [first, last] = unicode_text::trim_whitespace(token);
+			token = token.substr(first, last - first);
 			if (token == wet)
 				return false;
-			if (end == std::string::npos)
+			if (end == std::string_view::npos)
 				break;
 			start = end + 1;
 		}
@@ -113,22 +120,23 @@ bool is_dry_pitch(const tags_t &tags)
 bool is_unmapped_land_area(const tags_t &tags)
 {
 	if (tags.contains("bridge") || tags.contains("man_made") ||
-			tags.get("location") == "underground")
+			highways::area_under_ground(tags))
 		return false;
 	const auto kind = tags.get("building");
 	if (!kind.empty() && building(tags)) {
 		const auto above_ground = [&](const char *key) {
-			const auto text = tags.get(key);
-			if (text.empty())
+			const auto it = tags.find(key);
+			if (it == tags.end())
 				return false;
-			try {
-				std::string value = text;
-				if (!value.empty() && value.back() == 'm')
-					value.pop_back();
-				return std::stod(value) > 0.0;
-			} catch (...) {
-				return false;
-			}
+			std::string_view value(it->second);
+			const auto [trim_begin, trim_end] = unicode_text::trim_whitespace(value);
+			value = value.substr(trim_begin, trim_end - trim_begin);
+			while (!value.empty() && value.back() == 'm')
+				value.remove_suffix(1);
+			const auto [number_begin, number_end] = unicode_text::trim_whitespace(value);
+			value = value.substr(number_begin, number_end - number_begin);
+			const auto parsed = strict_parse::f64(value);
+			return parsed && std::isfinite(*parsed) && *parsed > 0.0;
 		};
 		if (above_ground("min_level") || above_ground("building:min_level") ||
 				above_ground("min_height"))
@@ -138,11 +146,22 @@ bool is_unmapped_land_area(const tags_t &tags)
 	}
 	if (tags.contains("building:part"))
 		return false;
-	const bool road = tags.contains("area:highway") ||
-					  (tags.contains("highway") && tags.get("area") == "yes");
+	const auto highway = tags.get("highway");
+	const bool highway_area =
+			tags.contains("highway") && highway != "construction" &&
+			highway != "proposed" &&
+			(tags.get("area") == "yes" || tags.get("type") == "multipolygon");
+	const bool road = tags.contains("area:highway") || highway_area;
 	const bool parking =
 			tags.get("amenity") == "parking" && tags.get("parking") != "underground";
 	return road || parking || tags.get("place") == "square" || is_dry_pitch(tags);
+}
+
+bool is_deck_structure(const tags_t &tags)
+{
+	// Quays are solid land in the Rust mapped-land pass; other over-water
+	// structures (including floating features) must not prove that water is land.
+	return is_over_water_structure(tags) && tags.get("man_made") != "quay";
 }
 
 bool building(const tags_t &tags)
@@ -384,7 +403,7 @@ void assign_nearest_land(LandCoverData &data, const std::vector<std::size_t> &ce
 		if (bit(pending, i))
 			data.grid[i / width][i % width] = LC_BUILT_UP;
 	for (const auto i : cells) {
-		const auto word = i >> 6;
+		const std::size_t word = i >> 6;
 		const std::uint64_t mask = std::uint64_t{1} << (i & 63);
 		if (word < data.inland_water_bits.size())
 			data.inland_water_bits[word] &= ~mask;
@@ -394,6 +413,105 @@ void assign_nearest_land(LandCoverData &data, const std::vector<std::size_t> &ce
 struct BasinBounds
 {
 	std::size_t x0, z0, x1, z1;
+};
+
+class PatchTiles
+{
+public:
+	explicit PatchTiles(const std::vector<BasinBounds> &patches, std::size_t width,
+			std::size_t height) :
+			cols_((width + TILE - 1) / TILE), rows_((height + TILE - 1) / TILE),
+			sums_((cols_ + 1) * (rows_ + 1))
+	{
+		for (const auto &patch : patches)
+			for (auto tz = patch.z0 / TILE; tz <= patch.z1 / TILE; ++tz)
+				for (auto tx = patch.x0 / TILE; tx <= patch.x1 / TILE; ++tx)
+					sums_[(tz + 1) * (cols_ + 1) + tx + 1] = 1;
+		for (std::size_t tz = 1; tz <= rows_; ++tz)
+			for (std::size_t tx = 1; tx <= cols_; ++tx) {
+				const auto i = tz * (cols_ + 1) + tx;
+				sums_[i] += sums_[i - 1] + sums_[i - cols_ - 1] - sums_[i - cols_ - 2];
+			}
+	}
+
+	bool near(const GridMap &map, const std::vector<ProcessedNode> &nodes, int half) const
+	{
+		if (nodes.empty() || cols_ == 0 || rows_ == 0)
+			return false;
+		int min_x = nodes.front().x, max_x = min_x;
+		int min_z = nodes.front().z, max_z = min_z;
+		for (const auto &node : nodes) {
+			min_x = std::min(min_x, node.x);
+			max_x = std::max(max_x, node.x);
+			min_z = std::min(min_z, node.z);
+			max_z = std::max(max_z, node.z);
+		}
+		return near_bounds(map, min_x, min_z, max_x, max_z, half);
+	}
+
+	bool near_bounds(const GridMap &map, int min_x, int min_z, int max_x, int max_z,
+			int half) const
+	{
+		if (cols_ == 0 || rows_ == 0)
+			return false;
+		half = std::max(0, half);
+		const auto saturating = [half](int value, bool subtract) {
+			const auto v = static_cast<std::int64_t>(value) +
+						   (subtract ? -static_cast<std::int64_t>(half)
+									 : static_cast<std::int64_t>(half));
+			return static_cast<int>(std::clamp<std::int64_t>(
+					v, std::numeric_limits<int>::min(), std::numeric_limits<int>::max()));
+		};
+		const double lo_x = std::floor(map.gx(saturating(min_x, true))) - 1.0;
+		const double lo_z = std::floor(map.gz(saturating(min_z, true))) - 1.0;
+		const double hi_x = std::ceil(map.gx(saturating(max_x, false))) + 1.0;
+		const double hi_z = std::ceil(map.gz(saturating(max_z, false))) + 1.0;
+		const double tx0_raw = std::floor(lo_x / static_cast<double>(TILE));
+		const double tz0_raw = std::floor(lo_z / static_cast<double>(TILE));
+		const double tx1_raw = std::floor(hi_x / static_cast<double>(TILE));
+		const double tz1_raw = std::floor(hi_z / static_cast<double>(TILE));
+		if (tx0_raw > static_cast<double>(cols_ - 1) ||
+				tz0_raw > static_cast<double>(rows_ - 1) || tx1_raw < 0.0 ||
+				tz1_raw < 0.0)
+			return false;
+		const auto tx0 = static_cast<std::size_t>(std::max(0.0, tx0_raw));
+		const auto tz0 = static_cast<std::size_t>(std::max(0.0, tz0_raw));
+		const auto tx1 = static_cast<std::size_t>(
+				std::min(static_cast<double>(cols_ - 1), tx1_raw));
+		const auto tz1 = static_cast<std::size_t>(
+				std::min(static_cast<double>(rows_ - 1), tz1_raw));
+		if (tx0 > tx1 || tz0 > tz1)
+			return false;
+		const auto at = [&](std::size_t x, std::size_t z) {
+			return sums_[z * (cols_ + 1) + x];
+		};
+		return at(tx1 + 1, tz1 + 1) + at(tx0, tz0) > at(tx0, tz1 + 1) + at(tx1 + 1, tz0);
+	}
+
+	bool near(const GridMap &map,
+			const std::vector<std::vector<ProcessedNode>> &rings) const
+	{
+		int min_x = std::numeric_limits<int>::max();
+		int min_z = min_x;
+		int max_x = std::numeric_limits<int>::min();
+		int max_z = max_x;
+		for (const auto &ring : rings)
+			for (const auto &node : ring) {
+				min_x = std::min(min_x, node.x);
+				min_z = std::min(min_z, node.z);
+				max_x = std::max(max_x, node.x);
+				max_z = std::max(max_z, node.z);
+			}
+		if (min_x > max_x)
+			return false;
+		return near_bounds(map, min_x, min_z, max_x, max_z, 0);
+	}
+
+private:
+	static constexpr std::size_t TILE = 64;
+	std::size_t cols_;
+	std::size_t rows_;
+	std::vector<std::uint32_t> sums_;
 };
 
 void refill_basin_heights(std::vector<std::vector<float>> &heights,
@@ -962,8 +1080,6 @@ std::size_t drop_unmapped_water(LandCoverData &data,
 			if (is_water_area_relation(relation.tags) ||
 					is_extra_water_area(relation.tags))
 				fill_rings(areas, relation_rings(relation, bbox), map);
-			else if (is_unmapped_land_area(relation.tags))
-				fill_rings(land, relation_rings(relation, bbox), map);
 			continue;
 		}
 		if (!element.is_way())
@@ -999,14 +1115,7 @@ std::size_t drop_unmapped_water(LandCoverData &data,
 			}
 			continue;
 		}
-		if (const auto half = land_line_half_width(way, scale))
-			stamp_line(land, way.nodes, *half, map, bbox);
-		if (is_unmapped_land_area(way.tags) && closed(way.nodes))
-			if (auto ring = clipping::clip_water_ring_to_bbox(way.nodes, bbox))
-				fill_ring(land, *ring, map);
 	}
-	for (std::size_t i = 0; i < land.size(); ++i)
-		land[i] &= ~over_water[i];
 	const int band = band_cells(data.cells_per_meter);
 	const auto near_area = dilate(areas, data.grid, width, height, band, true);
 	const auto near_channel = dilate(channels, data.grid, width, height, band, true);
@@ -1087,6 +1196,46 @@ std::size_t drop_unmapped_water(LandCoverData &data,
 		if (keep)
 			candidates.push_back({start, bounds});
 	}
+	if (candidates.empty())
+		return 0;
+	std::vector<BasinBounds> patch_bounds;
+	patch_bounds.reserve(candidates.size());
+	for (const auto &candidate : candidates)
+		patch_bounds.push_back(candidate.bounds);
+	const PatchTiles near(patch_bounds, width, height);
+	for (const auto &element : elements) {
+		if (overture::OVERTURE_ID_HIGH_BIT & element.id())
+			continue;
+		if (element.is_relation()) {
+			const auto &relation = element.as_relation();
+			if (!is_deck_structure(relation.tags) &&
+					!is_unmapped_land_area(relation.tags))
+				continue;
+			auto rings = relation_rings(relation, bbox);
+			if (!near.near(map, rings))
+				continue;
+			fill_rings(is_deck_structure(relation.tags) ? over_water : land, rings, map);
+			continue;
+		}
+		if (!element.is_way())
+			continue;
+		const auto &way = element.as_way();
+		if (way.nodes.size() < 2 || over_water_half_width(way, scale))
+			continue;
+		const auto half = land_line_half_width(way, scale);
+		if (half) {
+			if (!near.near(map, way.nodes, *half))
+				continue;
+			stamp_line(land, way.nodes, *half, map, bbox);
+		} else if (!is_unmapped_land_area(way.tags) || !near.near(map, way.nodes, 0)) {
+			continue;
+		}
+		if (is_unmapped_land_area(way.tags) && closed(way.nodes))
+			if (auto ring = clipping::clip_water_ring_to_bbox(way.nodes, bbox))
+				fill_ring(land, *ring, map);
+	}
+	for (std::size_t i = 0; i < land.size(); ++i)
+		land[i] &= ~over_water[i];
 	std::vector<std::size_t> dropped, queue;
 	std::vector<BasinBounds> regions;
 	for (const auto &candidate : candidates) {

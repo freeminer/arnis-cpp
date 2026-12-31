@@ -43,6 +43,7 @@
 #include "fm_highway_connectivity.h"
 #include "fm_traffic_signals.h"
 #include "traffic_lights.h"
+#include "public_space.h"
 #include "cars.h"
 #include "../strict_parse.h"
 #include "../unicode_text.h"
@@ -292,6 +293,8 @@ std::vector<int> road_profile(const crate::world_editor::WorldEditor &editor,
 			smooth[i] += ROAD_SMOOTHING[k] * across[static_cast<std::size_t>(sample)] /
 						 smoothing_weight;
 		}
+	crate::element_processing::public_space::pond_walk(
+			editor, way, cells, block_range, smooth);
 	std::vector<std::optional<int>> pins(n);
 	struct HeldPin
 	{
@@ -1788,6 +1791,11 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 		return;
 	const bool is_bridge_member = bridge_member != nullptr;
 	const bool is_bridge_ramp = bridge_ramp != nullptr;
+	const bool on_ground_way = !is_bridge_member && !is_bridge_ramp && layer_value == 0;
+	const bool soft_verge = on_ground_way && highway_type == "path" && block_range >= 1 &&
+							!way.tags.contains("width") &&
+							!way.tags.contains("surface") &&
+							crate::element_processing::public_space::at_grade(way);
 	const auto tunnel_approach = (is_bridge_member || is_bridge_ramp)
 										 ? std::nullopt
 										 : tunnel_portals.approach(way.id);
@@ -2552,8 +2560,17 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 											? sidewalk_paving_palette()
 											: (crossed_road ? crossed_road->palette()
 															: block_types);
-							const auto road_block = race_mark.value_or(
+							auto road_block = race_mark.value_or(
 									paving_block(set_x, set_z, palette));
+							if (soft_verge &&
+									road_block == crate::block_definitions::DIRT_PATH &&
+									!on_street && surface_absolute &&
+									segment_norm > 0.0f &&
+									std::abs(perp_x * dz - perp_z * dx) >=
+											static_cast<float>(block_range) - 0.25f &&
+									crate::element_processing::public_space::bank_edge(
+											editor, set_x, set_z, road_y))
+								road_block = crate::block_definitions::GRASS_BLOCK;
 							if (surface_absolute) {
 								editor.set_block_absolute(road_block, set_x, road_y,
 										set_z,

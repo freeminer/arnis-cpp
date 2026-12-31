@@ -750,7 +750,7 @@ void apart(std::vector<Part> &parts)
 		bool moved = false;
 		for (std::size_t j = 1; j < parts.size(); ++j)
 			for (std::size_t i = 0; i < j; ++i)
-				for (const auto [axis, far] : shared_faces(parts[i], parts[j])) {
+				for (const auto &[axis, far] : shared_faces(parts[i], parts[j])) {
 					const std::size_t fixed = volume(parts[i]) < volume(parts[j]) ? j : i;
 					const std::size_t pushed = fixed == i ? j : i;
 					const auto &f = parts[fixed];

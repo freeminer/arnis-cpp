@@ -23,6 +23,10 @@ namespace building_values
 {
 inline constexpr std::string_view ENTRY = "arnis:entry";
 
+/// Shared cache for the entries manifest, per-area shards, drawings and reliefs.
+/// Development feeds use their own root, matching the entries reader's source.
+std::filesystem::path entries_cache_root();
+
 struct EntryDrawing
 {
 	std::string id;

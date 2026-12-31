@@ -1,8 +1,6 @@
 #pragma once
 
 #include "provider.h"
-#include "three_dmr/client.h"
-#include "three_dmr/prescan.h"
 #include "wikidata/prescan.h"
 #include "voxelize.h"
 #include <cstddef>
@@ -34,10 +32,11 @@ struct ModelPlacementStats
 ModelPlacementStats place_wikidata_prescan(ModelProvider &, world_editor::WorldEditor &,
 		const wikidata::PrescanResult &, double blocks_per_meter,
 		std::optional<std::span<const std::size_t>> indices = std::nullopt);
-ModelPlacementStats place_three_dmr_prescan(three_dmr::Client &,
-		world_editor::WorldEditor &, const three_dmr::PrescanResult &,
-		double blocks_per_meter,
-		std::optional<std::span<const std::size_t>> indices = std::nullopt);
+// Converts a Wikidata mesh at its absolute X/Z anchor and Y=0, without writing
+// to a world. Prescan stores the result and only claims the source building if
+// this conversion produces voxels.
+std::vector<Voxel> convert_wikidata_model(
+		const ModelAsset &, const wikidata::Placement &, double blocks_per_meter);
 // Catalogue meshes use the same terrain grounding, foundation and tree-clear
 // behavior as other remote model providers.
 bool place_model_voxels_grounded(world_editor::WorldEditor &, std::vector<Voxel>,

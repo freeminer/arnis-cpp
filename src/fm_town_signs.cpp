@@ -428,7 +428,7 @@ Plan plan(const std::vector<ProcessedElement> &elements, decals::SignRegion regi
 		std::vector<std::pair<std::size_t, bool>> run{{start, true}};
 		for (const bool tail : {true, false}) {
 			for (;;) {
-				const auto [r, fwd] = tail ? run.back() : run.front();
+				const auto &[r, fwd] = tail ? run.back() : run.front();
 				const auto &nodes = roads[r].way->nodes;
 				const bool at_end = fwd == tail;
 				const auto node = at_end ? nodes.back().id : nodes.front().id;
@@ -456,7 +456,7 @@ Plan plan(const std::vector<ProcessedElement> &elements, decals::SignRegion regi
 	for (const auto &run : runs) {
 		std::vector<Sample> samples;
 		double carry = 0.0;
-		for (const auto [r, fwd] : run) {
+		for (const auto &[r, fwd] : run) {
 			const auto &road = roads[r];
 			const bool along = fwd ? road.forward : road.backward;
 			const bool against = fwd ? road.backward : road.forward;
@@ -498,7 +498,7 @@ Plan plan(const std::vector<ProcessedElement> &elements, decals::SignRegion regi
 	for (const auto *node : mapped)
 		mapped_ids.insert(node->id);
 	for (std::size_t s = 0; s < runs.size(); ++s)
-		for (const auto [r, fwd] : runs[s])
+		for (const auto &[r, fwd] : runs[s])
 			for (const auto &node : roads[r].way->nodes)
 				if (mapped_ids.contains(node.id))
 					node_run[node.id] = {s, fwd};

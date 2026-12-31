@@ -1671,7 +1671,7 @@ void generate_guide_signage(world_editor::WorldEditor &editor, const ProcessedWa
 		for (int c = 0; c < cols && clear; ++c) {
 			const int x = ax + rx * c;
 			const int z = az + rz * c;
-			for (const auto [px, pz] :
+			for (const auto &[px, pz] :
 					{Point{x, z}, Point{x + (facing == 2		  ? 0
 													: facing == 3 ? 0
 													: facing == 4 ? -1
@@ -1698,7 +1698,7 @@ void generate_guide_signage(world_editor::WorldEditor &editor, const ProcessedWa
 			continue;
 		const auto [left_x, left_z] = Point{ax - rx, az - rz};
 		const auto [right_xp, right_zp] = Point{ax + rx * cols, az + rz * cols};
-		for (const auto [px, pz] : {Point{left_x, left_z}, Point{right_xp, right_zp}})
+		for (const auto &[px, pz] : {Point{left_x, left_z}, Point{right_xp, right_zp}})
 			for (int y = ground + 1; y <= top; ++y)
 				editor.set_block_absolute(block_definitions::ANDESITE_WALL, px, y, pz);
 		for (int c = 0; c < cols; ++c)

@@ -213,7 +213,7 @@ bool marker_holds(const std::filesystem::path &path)
 
 std::filesystem::path cache_root()
 {
-	return arnis::cache::provider_cache_root("model_catalogue");
+	return arnis::cache::base_directory() / "model_catalogue";
 }
 
 std::filesystem::path cache_path(const std::filesystem::path &root, const Entry &entry)

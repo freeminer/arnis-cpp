@@ -8,6 +8,7 @@
 #include "../floodfill_cache.h"
 #include "buildings.h"
 #include "../ground_decoration.h"
+#include "../unicode_text.h"
 #include "../../arnis_world_editor.h"
 
 #include <algorithm>
@@ -24,8 +25,6 @@ namespace
 {
 
 using Ring = std::vector<std::pair<int, int>>;
-constexpr std::array<std::pair<int, int>, 4> NEIGHBOURS{
-		{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}};
 
 bool has_tag(const tags_t &tags, std::string_view key)
 {
@@ -131,6 +130,11 @@ std::optional<std::pair<Cells, XZBBox>> pane(const ProcessedElement &element)
 bool is_building(const ProcessedElement &element)
 {
 	const auto &tags = element.tags();
+	// Rust's building index excludes skylights that still carry the ground-pane
+	// marker. A marker removed after overlap settlement makes the part a building
+	// again, but a pane kept for another renderer must not suppress a neighbour.
+	if (has_tag(tags, TAG))
+		return false;
 	auto named = [&](std::string_view key) {
 		const auto it = tags.find(std::string(key));
 		return it != tags.end() && it->second != "no";
@@ -144,37 +148,6 @@ bool near(const XZBBox &box, const std::array<int, 4> &bounds_)
 {
 	return bounds_[0] <= box.max_x() && bounds_[2] >= box.min_x() &&
 		   bounds_[1] <= box.max_z() && bounds_[3] >= box.min_z();
-}
-
-bool covered(const ProcessedElement &element,
-		const std::vector<const ProcessedElement *> &standing)
-{
-	auto shape = pane(element);
-	if (!shape)
-		return false;
-	auto &[cells, clip] = *shape;
-	Cells interior;
-	for (const auto &cell : cells) {
-		if (std::all_of(NEIGHBOURS.begin(), NEIGHBOURS.end(), [&](const auto &d) {
-				return cells.contains({cell.first + d.first, cell.second + d.second});
-			}))
-			interior.insert(cell);
-	}
-	if (interior.empty())
-		interior = cells;
-	for (const auto *building : standing) {
-		const auto b = bounds(*building);
-		if (!b || !near(clip, *b))
-			continue;
-		const auto ground = filled(rings(*building,
-				{ProcessedMemberRole::Outer, ProcessedMemberRole::Inner,
-						ProcessedMemberRole::Part},
-				clip));
-		for (const auto &cell : interior)
-			if (ground.contains(cell))
-				return true;
-	}
-	return false;
 }
 
 } // namespace
@@ -192,7 +165,8 @@ bool is_skylight(const tags_t &tags)
 		const auto it = tags.find(std::string(key));
 		if (it == tags.end())
 			return std::nullopt;
-		return std::string_view(it->second);
+		const auto [first, last] = unicode_text::trim_whitespace(it->second);
+		return std::string_view(it->second).substr(first, last - first);
 	};
 	const auto window = value("window");
 	const auto part = value("building:part");
@@ -258,36 +232,16 @@ std::vector<Skylight> take(std::vector<ProcessedElement> &elements,
 	if (candidates.empty())
 		return {};
 
-	std::vector<bool> open(elements.size(), false);
+	std::vector<bool> candidate(elements.size(), false);
 	for (const auto i : candidates)
-		open[i] = true;
-	// An unroofed pane is not a building to its neighbours. If another building
-	// covers it, restore that part as a building and repeat so nested panes settle.
-	for (;;) {
-		std::vector<const ProcessedElement *> standing;
-		for (std::size_t i = 0; i < elements.size(); ++i)
-			if (!open[i] && is_building(elements[i]))
-				standing.push_back(&elements[i]);
-		std::vector<std::size_t> lost;
-		for (const auto i : candidates)
-			if (open[i] &&
-					(!is_skylight(elements[i].tags()) || covered(elements[i], standing)))
-				lost.push_back(i);
-		if (lost.empty())
-			break;
-		for (const auto i : lost)
-			open[i] = false;
-	}
+		candidate[i] = true;
 
 	std::vector<ProcessedElement> retained;
 	std::vector<Skylight> result;
 	retained.reserve(elements.size());
 	result.reserve(candidates.size());
-	std::vector<bool> candidate(elements.size(), false);
-	for (const auto i : candidates)
-		candidate[i] = true;
 	for (std::size_t i = 0; i < elements.size(); ++i) {
-		if (!candidate[i] || !open[i]) {
+		if (!candidate[i]) {
 			retained.push_back(std::move(elements[i]));
 			continue;
 		}
@@ -305,7 +259,7 @@ std::vector<Skylight> take(std::vector<ProcessedElement> &elements,
 							 nearby.push_back(&other);
 					 }
 				 for (std::size_t j = i + 1; j < elements.size(); ++j)
-					 if ((!candidate[j] || !open[j]) && is_building(elements[j])) {
+					 if (!candidate[j] && is_building(elements[j])) {
 						 const auto b = bounds(elements[j]);
 						 if (b && near(clip_box, *b))
 							 nearby.push_back(&elements[j]);

@@ -50,23 +50,6 @@ bool place_wikidata_model_height(ModelProvider &p, world_editor::WorldEditor &e,
 	return a && scale > 0.0f &&
 		   place_model_asset(e, *a, x, y, z, scale, normalize_yaw(yaw));
 }
-bool place_wikidata_model_with_info(ModelProvider &p, world_editor::WorldEditor &e,
-		const std::string &k, const three_dmr::ModelInfo &i, float x, float y, float z,
-		float scale, float yaw)
-{
-	if (!finite_position(x, y, z) || !std::isfinite(scale) || scale <= 0 ||
-			scale > MAX_XZ_EXTENT_M || !std::isfinite(i.scale) || i.scale <= 0.0)
-		return false;
-	auto a = p.fetch(k);
-	if (!a)
-		return false;
-	const float combined = scale * float(i.scale);
-	const float tx = x + float(i.translation[0] * scale),
-				ty = y + float(i.translation[1] * scale),
-				tz = z + float(i.translation[2] * scale);
-	return place_model_asset(
-			e, *a, tx, ty, tz, combined, normalize_yaw(yaw + float(i.rotation)));
-}
 PlacementAttribution place_wikidata_attributed(ModelProvider &p,
 		world_editor::WorldEditor &e, const std::string &q, float x, float y, float z,
 		float scale, float yaw)

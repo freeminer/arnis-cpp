@@ -385,7 +385,7 @@ RailJoins RailJoins::build(
 	for (std::size_t t = 0; t < tracks.size(); ++t) {
 		const auto last = tracks[t].way->nodes.size() - 1;
 		std::array<TrackEnd, 2> pair{};
-		for (const auto [e, k] : {std::pair{0, std::size_t{0}}, std::pair{1, last}}) {
+		for (const auto &[e, k] : {std::pair{0, std::size_t{0}}, std::pair{1, last}}) {
 			const auto &others = at_node.at(tracks[t].way->nodes[k].id);
 			std::vector<Point> connected;
 			for (const auto &p : others)

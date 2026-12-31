@@ -1,7 +1,9 @@
 #include <string>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include "../strict_parse.h"
+#include "../unicode_text.h"
 
 #include "../../../arnis_adapter.h"
 namespace arnis
@@ -23,14 +25,16 @@ void generate_doors(crate::world_editor::WorldEditor &editor,
 			return;
 		auto it = element.tags.find("level");
 		if (it != element.tags.end()) {
-			const auto level = strict_parse::f64(it->second);
+			const auto [first, last] = unicode_text::trim_whitespace(it->second);
+			const auto level = strict_parse::f64(
+					std::string_view(it->second).substr(first, last - first));
 			if (level && *level != 0)
 				return;
 		}
 
 		int x = element.x;
 		int z = element.z;
-		if (editor.building_owns_door(x, z) || editor.door_stepped_in(x, z))
+		if (editor.building_owns_door(x, z))
 			return;
 		editor.keep_door_way_around(x, z);
 

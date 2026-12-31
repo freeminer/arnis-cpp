@@ -490,7 +490,7 @@ bool plan_auto_units(const projection::WebMercatorProjection &projection,
 			failure = "auto work-unit subdivision reached an invalid size";
 			return false;
 		}
-		for (const auto [dx, dz] :
+		for (const auto &[dx, dz] :
 				{std::pair{0, 0}, std::pair{1, 0}, std::pair{0, 1}, std::pair{1, 1}}) {
 			if (!self(self, gx * 2 + dx, gz * 2 + dz, child_size))
 				return false;

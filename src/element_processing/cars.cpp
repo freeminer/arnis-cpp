@@ -728,7 +728,7 @@ CarNetwork CarNetwork::build(const std::vector<ProcessedElement> &elements, doub
 		const auto [along, against] =
 				lanes_each_way(*piece.way, piece.lanes, piece.oneway);
 		const std::size_t first = lanes.size();
-		for (const auto [count, backward] :
+		for (const auto &[count, backward] :
 				{std::pair{along, false}, std::pair{against, true}}) {
 			auto nodes = piece.nodes;
 			if (backward)
@@ -2311,7 +2311,7 @@ std::vector<std::pair<std::string, std::string>> CarNetwork::datapack_functions(
 				 << distance(radius) << ",y_rotation=" << range.str() << ']';
 			return line.str();
 		};
-		for (const auto [name, own] : {std::pair{'h', 0.0}, std::pair{'l', LONG_EXTRA}}) {
+		for (const auto &[name, own] : {std::pair{'h', 0.0}, std::pair{'l', LONG_EXTRA}}) {
 			double reach = 0;
 			for (const auto &[at, radius, close] : LOOK)
 				reach = std::max(reach, at + own + LONG_EXTRA + radius);

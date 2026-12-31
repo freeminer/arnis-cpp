@@ -547,7 +547,7 @@ std::vector<LeisureLoop> leisure_loops(const cartesian::XZBBox &world, double sc
 			const auto cz = static_cast<std::int64_t>(i / w);
 			const std::int64_t sign = pass == 0 ? -1 : 1;
 			std::uint16_t best = distance[i];
-			for (const auto [dx, dz, cost] : std::array<std::array<int, 3>, 4>{
+			for (const auto &[dx, dz, cost] : std::array<std::array<int, 3>, 4>{
 						 {{static_cast<int>(sign), 0, 3}, {0, static_cast<int>(sign), 3},
 								 {static_cast<int>(sign), static_cast<int>(sign), 4},
 								 {-static_cast<int>(sign), static_cast<int>(sign), 4}}}) {

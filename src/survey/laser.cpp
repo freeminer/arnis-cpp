@@ -265,7 +265,7 @@ std::vector<float> fill_ground(
 			const auto col = static_cast<std::int64_t>(cell % TILE);
 			float total = 0.0f;
 			std::uint32_t adjacent = 0;
-			for (const auto [dr, dc] : {std::pair{-1, 0}, {1, 0}, {0, -1}, {0, 1}}) {
+			for (const auto &[dr, dc] : {std::pair{-1, 0}, {1, 0}, {0, -1}, {0, 1}}) {
 				const auto r = row + dr, c = col + dc;
 				if (r < 0 || c < 0 || r >= static_cast<std::int64_t>(TILE) ||
 						c >= static_cast<std::int64_t>(TILE))

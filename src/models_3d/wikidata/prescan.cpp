@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <exception>
+#include <new>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -232,19 +234,21 @@ PrescanResult prescan(const std::vector<ProcessedElement> &elements, double rota
 		}
 		r.placements.push_back({e.id(), std::string(e.kind()), raw, qid, ax, az, fp,
 				yaw + rotation + entry->yaw_deg.value_or(0.0), h, extent, palette_for(e),
-				resolve_palette_layers(entry->palette_layers)});
+				resolve_palette_layers(entry->palette_layers), {}, false});
 		r.suppressed.push_back(key);
 		r.suppression_claims.push_back({key, key});
-		// Rust's raw Bbox exists for nodes too; keep their point-sized owner
-		// footprint separate from the synthetic extent used to size a model.
-		FootprintOwner owner{{raw_bounds->min_x, raw_bounds->min_z, raw_bounds->max_x,
-									 raw_bounds->max_z},
-				model_footprint::element_area(e), key, {}};
-		if (e.is_relation())
-			for (const auto &member : e.as_relation().members)
-				if (member.way)
-					owner.member_ways.insert(member.way->id);
-		footprints.push_back(std::move(owner));
+		// Rust only gives ground ownership to a non-degenerate raw footprint;
+		// point models use a synthetic sizing box but must not hide a building.
+		if (raw) {
+			FootprintOwner owner{{raw_bounds->min_x, raw_bounds->min_z, raw_bounds->max_x,
+										 raw_bounds->max_z},
+					model_footprint::element_outer_area(e), key, {}};
+			if (e.is_relation())
+				for (const auto &member : e.as_relation().members)
+					if (member.way)
+						owner.member_ways.insert(member.way->id);
+			footprints.push_back(std::move(owner));
+		}
 	}
 	for (const auto &e : elements) {
 		auto key = std::make_pair(std::string(e.kind()), e.id());
@@ -378,6 +382,46 @@ void retain_fetchable(
 						return false;
 					}),
 			r.placements.end());
+	r.suppression_claims.erase(
+			std::remove_if(r.suppression_claims.begin(), r.suppression_claims.end(),
+					[&](const SuppressionClaim &claim) {
+						return std::find(kept.begin(), kept.end(), claim.owner_key) ==
+							   kept.end();
+					}),
+			r.suppression_claims.end());
+	r.suppressed.clear();
+	for (const auto &claim : r.suppression_claims)
+		if (!has(r.suppressed, claim.key))
+			r.suppressed.push_back(claim.key);
+}
+
+void retain_convertible(
+		PrescanResult &r, const std::function<bool(Placement &)> &convertible)
+{
+	if (!convertible)
+		return;
+	std::vector<std::pair<std::string, std::uint64_t>> kept;
+	kept.reserve(r.placements.size());
+	r.placements.erase(
+			std::remove_if(r.placements.begin(), r.placements.end(),
+					[&](Placement &placement) {
+						try {
+							if (convertible(placement)) {
+								kept.emplace_back(placement.osm_kind, placement.osm_id);
+								return false;
+							}
+						} catch (const std::bad_alloc &) {
+							throw;
+						} catch (const std::exception &) {
+							// A single malformed or oversized model cannot claim the OSM
+							// building; the ordinary geometry remains available instead.
+						}
+						return true;
+					}),
+			r.placements.end());
+	// Restore only claims owned by a successfully converted placement.  The
+	// current prescan creates a direct claim per placement, but keep the owner
+	// relationship so future footprint claims follow Rust's behavior too.
 	r.suppression_claims.erase(
 			std::remove_if(r.suppression_claims.begin(), r.suppression_claims.end(),
 					[&](const SuppressionClaim &claim) {

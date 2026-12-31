@@ -93,7 +93,7 @@ void close_hedge_gaps(std::vector<std::uint8_t> &classes, std::vector<float> &he
 			if (snapshot[c] != LAWN && snapshot[c] != BED && snapshot[c] != BUSH)
 				continue;
 			bool filled = false;
-			for (const auto [dx, dz] : {std::pair<std::int64_t, std::int64_t>{1, 0},
+			for (const auto &[dx, dz] : {std::pair<std::int64_t, std::int64_t>{1, 0},
 						 {0, 1}, {1, 1}, {1, -1}}) {
 				for (int gap = 1; gap <= 2 && !filled; ++gap)
 					for (int back = 1; back <= 3 - gap && !filled; ++back) {

@@ -1,38 +1,39 @@
 #include "pipeline.h"
 #include "placement_pipeline.h"
-#include "three_dmr/prescan.h"
-#include "three_dmr/client.h"
 #include "catalogue/client.h"
 #include "wikidata/prescan.h"
 #include "wikidata/client.h"
+#include "wikidata/wikidata_index.h"
 #include "catalogue/placement.h"
 #include "../args.h"
-#include "../net.h"
+#include "../building_values.h"
 #include "../../../arnis_adapter.h"
 #include "../cache_root.h"
 #include "../tile.h"
 #include <array>
 #include <cmath>
+#include <exception>
+#include <iostream>
 #include <limits>
 #include <span>
-#include <unordered_set>
+#include <unordered_map>
 namespace arnis::models_3d
 {
 std::vector<std::filesystem::path> model_cache_roots()
 {
-	return {three_dmr::cache_root(), wikidata_client::cache_root(),
-			arnis::models_3d::catalogue::cache_root(),
-			arnis::cache::provider_cache_root("custom_models")};
+	const auto cache_root = arnis::cache::base_directory();
+	return {wikidata_client::cache_root(), arnis::models_3d::catalogue::cache_root(),
+			building_values::entries_cache_root(), cache_root / "custom_models"};
 }
 
 elevation::CacheClearStats clear_model_caches()
 {
-	return elevation::clear_cache_dir(three_dmr::cache_root())
-			.combined(elevation::clear_cache_dir(wikidata_client::cache_root()))
+	const auto cache_root = arnis::cache::base_directory();
+	return elevation::clear_cache_dir(wikidata_client::cache_root())
 			.combined(
 					elevation::clear_cache_dir(arnis::models_3d::catalogue::cache_root()))
-			.combined(elevation::clear_cache_dir(
-					arnis::cache::provider_cache_root("custom_models")));
+			.combined(elevation::clear_cache_dir(building_values::entries_cache_root()))
+			.combined(elevation::clear_cache_dir(cache_root / "custom_models"));
 }
 
 namespace
@@ -52,10 +53,8 @@ Models3dPipeline Models3dPipeline::prescan(const std::vector<ProcessedElement> &
 {
 	Models3dPipeline out;
 	out.suppressed_ = already_suppressed;
-	// Rust order is intentional: explicit 3DMR, then Wikidata. Stadiums are
-	// planned and placed by element_processing::stadiums, outside this pipeline.
-	out.three_dmr_ = three_dmr::prescan(elements, world_rotation, out.suppressed_);
-	append_unique(out.suppressed_, out.three_dmr_.suppressed);
+	// Rust places Wikidata before the judged catalogue. Stadiums are planned
+	// separately by element_processing::stadiums.
 	out.pre_wikidata_suppressed_ = out.suppressed_;
 	out.wikidata_ = wikidata::prescan(elements, world_rotation, scale, out.suppressed_);
 	append_unique(out.suppressed_, out.wikidata_.suppressed);
@@ -63,13 +62,55 @@ Models3dPipeline Models3dPipeline::prescan(const std::vector<ProcessedElement> &
 }
 
 Models3dPipeline Models3dPipeline::prescan(const std::vector<ProcessedElement> &elements,
-		const Args &args, const geographic::LLBBox &bbox, catalogue::Client &provider,
-		const std::vector<std::pair<std::string, std::uint64_t>> &already_suppressed)
+		const Args &args, const geographic::LLBBox &bbox,
+		ModelProvider &wikidata_provider, catalogue::Client &provider,
+		const std::vector<std::pair<std::string, std::uint64_t>> &already_suppressed,
+		const std::vector<std::pair<std::string, std::uint64_t>> &held)
 {
-	auto out = prescan(elements, args.scale, args.rotation, already_suppressed);
-	// Rust's provider precedence is 3DMR, Wikidata, then the judged catalogue.
-	out.catalogue_ = catalogue::prescan(elements, args, bbox, provider, out.suppressed_);
-	append_unique(out.suppressed_, out.catalogue_.suppressed);
+	Models3dPipeline out;
+	out.suppressed_ = already_suppressed;
+	out.pre_wikidata_suppressed_ = already_suppressed;
+	auto blocked = already_suppressed;
+	append_unique(blocked, held);
+	out.wikidata_ = wikidata::prescan(elements, args.rotation, args.scale, blocked);
+	std::unordered_map<std::string, std::optional<ModelAsset>> assets_by_url;
+	wikidata::retain_convertible(out.wikidata_, [&](wikidata::Placement &placement) {
+		try {
+			const auto *entry = lookup_wikidata(placement.qid);
+			if (!entry || entry->url.empty())
+				return false;
+			auto [asset, inserted] = assets_by_url.try_emplace(entry->url);
+			if (inserted)
+				asset->second = wikidata_provider.fetch(placement.qid);
+			if (!asset->second)
+				return false;
+			auto voxels = convert_wikidata_model(*asset->second, placement, args.scale);
+			if (voxels.empty())
+				return false;
+			placement.uses_context_palette =
+					asset->second->format == ModelFormat::BinarySTL;
+			placement.voxels =
+					std::make_shared<const std::vector<Voxel>>(std::move(voxels));
+			return true;
+		} catch (const std::bad_alloc &) {
+			throw;
+		} catch (const std::exception &error) {
+			std::cerr << "Warning: Wikidata model voxelization failed (" << placement.qid
+					  << ", OSM " << placement.osm_kind << ' ' << placement.osm_id
+					  << "): " << error.what() << '\n';
+			return false;
+		}
+	});
+	append_unique(out.suppressed_, out.wikidata_.suppressed);
+	// Rust's provider precedence is Wikidata, then the judged catalogue.
+	append_unique(blocked, out.wikidata_.suppressed);
+	out.catalogue_ = catalogue::prescan(elements, args, bbox, provider, blocked);
+	for (const auto &key : out.catalogue_.suppressed)
+		if (std::find(held.begin(), held.end(), key) == held.end())
+			out.suppressed_.push_back(key);
+	std::sort(out.suppressed_.begin(), out.suppressed_.end());
+	out.suppressed_.erase(std::unique(out.suppressed_.begin(), out.suppressed_.end()),
+			out.suppressed_.end());
 	return out;
 }
 
@@ -80,31 +121,11 @@ Models3dPipeline Models3dPipeline::prescan_fetchable_wikidata(
 {
 	Models3dPipeline out;
 	out.suppressed_ = already_suppressed;
-	out.three_dmr_ = three_dmr::prescan(elements, world_rotation, out.suppressed_);
-	append_unique(out.suppressed_, out.three_dmr_.suppressed);
 	out.pre_wikidata_suppressed_ = out.suppressed_;
 	out.wikidata_ = wikidata::prescan(elements, world_rotation, scale, out.suppressed_);
 	wikidata::retain_fetchable(out.wikidata_, fetchable);
 	append_unique(out.suppressed_, out.wikidata_.suppressed);
 	return out;
-}
-
-void Models3dPipeline::prewarm(three_dmr::Client &provider) const
-{
-	std::unordered_set<std::uint64_t> ids;
-	ids.reserve(three_dmr_.placements.size());
-	for (const auto &placement : three_dmr_.placements)
-		ids.insert(placement.model_id);
-	for (const auto id : ids) {
-		try {
-			if (!provider.fetch_info(id) || !provider.fetch_glb(id))
-				net::note_uncached("3D models (3DMR)");
-		} catch (...) {
-			// Offline cache misses are counted by request_permit(); transport or
-			// cache-write failures during --prewarm are tracked separately.
-			net::note_uncached("3D models (3DMR)");
-		}
-	}
 }
 
 void Models3dPipeline::retain_fetchable_wikidata(
@@ -119,7 +140,6 @@ void Models3dPipeline::retain_fetchable_wikidata(
 std::vector<std::pair<int, int>> Models3dPipeline::deferred_regions(double scale) const
 {
 	std::vector<std::pair<int, int>> out;
-	append_unique(out, three_dmr::deferred_regions(three_dmr_, scale));
 	append_unique(out, wikidata::deferred_regions(wikidata_, scale));
 	for (const auto &placement : catalogue::placement_regions(catalogue_))
 		out.insert(out.end(), placement.begin(), placement.end());
@@ -132,13 +152,7 @@ std::vector<std::vector<std::pair<int, int>>> Models3dPipeline::placement_region
 		double scale) const
 {
 	std::vector<std::vector<std::pair<int, int>>> out;
-	out.reserve(three_dmr_.placements.size() + wikidata_.placements.size() +
-				catalogue_.placements.size());
-	const int three_dmr_radius =
-			static_cast<int>(std::ceil(three_dmr::ASSUMED_HALF_EXTENT_M * scale));
-	for (const auto &placement : three_dmr_.placements)
-		out.push_back(region_keys_around(
-				placement.anchor_x, placement.anchor_z, three_dmr_radius));
+	out.reserve(wikidata_.placements.size() + catalogue_.placements.size());
 	const int wikidata_radius = static_cast<int>(
 			std::ceil(static_cast<double>(wikidata::MAX_XZ_EXTENT_M) * scale));
 	for (const auto &placement : wikidata_.placements)
@@ -154,7 +168,6 @@ ModelDiscovery Models3dPipeline::discovery(double scale) const
 {
 	ModelDiscovery out;
 	out.suppressed = suppressed_;
-	out.three_dmr_count = three_dmr_.placements.size();
 	out.wikidata_count = wikidata_.placements.size();
 	out.catalogue_count = catalogue_.placements.size();
 	out.deferred_regions = deferred_regions(scale);
@@ -214,15 +227,10 @@ ModelDiscovery discover_models_fetchable_wikidata(
 			.discovery(scale);
 }
 
-ModelPlacementStats Models3dPipeline::place(three_dmr::Client &three_dmr_provider,
-		ModelProvider &wikidata_provider, world_editor::WorldEditor &editor,
-		double blocks_per_meter) const
+ModelPlacementStats Models3dPipeline::place(ModelProvider &wikidata_provider,
+		world_editor::WorldEditor &editor, double blocks_per_meter) const
 {
 	ModelPlacementStats stats;
-	// Keep provider precedence stable: explicit 3DMR models claim and render
-	// before Wikidata models.
-	stats.add(place_three_dmr_prescan(
-			three_dmr_provider, editor, three_dmr_, blocks_per_meter));
 	stats.add(place_wikidata_prescan(
 			wikidata_provider, editor, wikidata_, blocks_per_meter));
 	stats.attempted += catalogue_.placements.size();
@@ -232,31 +240,23 @@ ModelPlacementStats Models3dPipeline::place(three_dmr::Client &three_dmr_provide
 	return stats;
 }
 
-ModelPlacementStats Models3dPipeline::place_selected(
-		three_dmr::Client &three_dmr_provider, ModelProvider &wikidata_provider,
+ModelPlacementStats Models3dPipeline::place_selected(ModelProvider &wikidata_provider,
 		world_editor::WorldEditor &editor, double blocks_per_meter,
 		const std::vector<std::size_t> &indices) const
 {
 	ModelPlacementStats stats;
-	const auto three_dmr_end = three_dmr_.placements.size();
-	const auto wikidata_end = three_dmr_end + wikidata_.placements.size();
+	const auto wikidata_end = wikidata_.placements.size();
 	const auto catalogue_end = wikidata_end + catalogue_.placements.size();
-	std::vector<std::size_t> selected_three_dmr;
 	std::vector<std::size_t> selected_wikidata;
 	std::vector<std::size_t> selected_catalogue;
-	selected_three_dmr.reserve(indices.size());
 	selected_wikidata.reserve(indices.size());
 	selected_catalogue.reserve(indices.size());
 	for (const auto index : indices) {
-		if (index < three_dmr_end)
-			selected_three_dmr.push_back(index);
-		else if (index < wikidata_end)
-			selected_wikidata.push_back(index - three_dmr_end);
+		if (index < wikidata_end)
+			selected_wikidata.push_back(index);
 		else if (index < catalogue_end)
 			selected_catalogue.push_back(index - wikidata_end);
 	}
-	stats.add(place_three_dmr_prescan(three_dmr_provider, editor, three_dmr_,
-			blocks_per_meter, std::span<const std::size_t>(selected_three_dmr)));
 	stats.add(place_wikidata_prescan(wikidata_provider, editor, wikidata_,
 			blocks_per_meter, std::span<const std::size_t>(selected_wikidata)));
 	stats.attempted += selected_catalogue.size();

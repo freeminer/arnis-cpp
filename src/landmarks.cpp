@@ -25,6 +25,7 @@
 #include "clipping.h"
 #include "bresenham.h"
 #include "../../fm_model_footprint.h"
+#include "../../fm_entry_turn.h"
 #include "models_3d/wikidata/wikidata_index.h"
 #include "models_3d/catalogue/client.h"
 
@@ -231,8 +232,6 @@ std::vector<EntryGround> entry_grounds(const std::vector<const ProcessedElement 
 
 bool entry_element_modelled(const ProcessedElement &element)
 {
-	if (element.tags().contains("3dmr"))
-		return true;
 	const auto qid = trim(tag(element, "wikidata"));
 	if (!qid.empty() && models_3d::lookup_wikidata(qid) != nullptr)
 		return true;
@@ -980,6 +979,30 @@ struct EntryTurnFrame
 	std::shared_ptr<EntryClaimedCells> claimed_cells;
 };
 
+std::optional<std::set<detail::EntryColumn>> entry_drawing_columns(
+		const building_values::EntryDrawing &drawing)
+{
+	std::string error;
+	const auto file = building_values::fetch_entry_drawing(drawing, &error);
+	if (!file)
+		return std::nullopt;
+	try {
+		const auto document = load_entry_drawing_document(*file);
+		if (!document || document->width != drawing.size[0] ||
+				document->height != drawing.size[1] ||
+				document->length != drawing.size[2])
+			return std::nullopt;
+		std::set<detail::EntryColumn> columns;
+		for (const auto &voxel : document->voxels) {
+			if (voxel.resolved_block != block_definitions::AIR)
+				columns.emplace(voxel.x - drawing.origin[0], voxel.z - drawing.origin[2]);
+		}
+		return columns;
+	} catch (const std::exception &) {
+		return std::nullopt;
+	}
+}
+
 struct EntryColumnTurn
 {
 	int quarter = 0;
@@ -1063,7 +1086,8 @@ std::optional<EntryStairQuarters> entry_stair_quarters(
 	const int left = (f + 3) % 4, right = f;
 	const int back_left = (f + 2) % 4, back_right = (f + 1) % 4;
 	const auto shape = props.find("shape");
-	const std::string_view value = shape == props.end() ? "straight" : shape->second;
+	const std::string_view value = shape == props.end() ? std::string_view("straight")
+														: std::string_view(shape->second);
 	EntryStairQuarters full{};
 	if (value == "outer_left")
 		full[left] = true;
@@ -2029,14 +2053,14 @@ void seal_entry_schematics(const structures::PalettizedSchematic &source,
 		}
 	};
 	for (const auto &[x, z] : columns) {
-		for (const auto [dx, dz] : {std::pair{1, 0}, std::pair{0, 1}}) {
+		for (const auto &[dx, dz] : {std::pair{1, 0}, std::pair{0, 1}}) {
 			if (!columns.contains({x + dx, z + dz}))
 				continue;
 			const std::pair<int, int> one{x, z}, two{x + dx, z + dz};
 			for (int y = 0; y < height; ++y)
 				fill_pair(one, two, y, 0, false);
 		}
-		for (const auto [dx, dz, up] : {std::tuple{1, 1, 0}, std::tuple{1, -1, 0},
+		for (const auto &[dx, dz, up] : {std::tuple{1, 1, 0}, std::tuple{1, -1, 0},
 					 std::tuple{1, 0, 1}, std::tuple{-1, 0, 1}, std::tuple{0, 1, 1},
 					 std::tuple{0, -1, 1}}) {
 			if (!columns.contains({x + dx, z + dz}))
@@ -2543,7 +2567,9 @@ void clear_entry_door_ways(
 								   ? *schematic.palette[found->second].properties
 								   : BlockWithProperties::Properties{};
 		const auto face = props.find("facing");
-		const std::string_view direction = face == props.end() ? "north" : face->second;
+		const std::string_view direction = face == props.end()
+												   ? std::string_view("north")
+												   : std::string_view(face->second);
 		const std::pair<int, int> step = direction == "east"	? std::pair{1, 0}
 										 : direction == "south" ? std::pair{0, 1}
 										 : direction == "west"	? std::pair{-1, 0}
@@ -3873,42 +3899,77 @@ std::vector<EntryTurnFrame> entry_turn_frames(
 		}
 		if (group.size() < 2 || group.size() > 6)
 			continue;
-		const auto block_volume = [&](std::size_t i) {
-			const auto &size = drawings[i].size;
-			return static_cast<std::int64_t>(size[0]) * size[1] * size[2];
-		};
-		std::sort(group.begin(), group.end(), [&](std::size_t a, std::size_t b) {
-			const auto va = block_volume(a), vb = block_volume(b);
-			return va != vb ? va > vb : drawings[a].id < drawings[b].id;
-		});
+		// Keep the first drawing as the common anchor, as Rust's Group does.
 		const auto primary = group.front();
 		const auto &first = drawings[primary];
 		const double relative = args.rotation - first.turn;
 		std::map<std::size_t, std::pair<int, int>> source_at;
-		int min_x = std::numeric_limits<int>::max();
-		int min_z = min_x;
-		int max_x = std::numeric_limits<int>::min();
-		int max_z = max_x;
-		int above = 0, below = 0;
+		std::map<std::size_t, std::pair<double, double>> precise_at;
 		for (const auto i : group) {
-			const auto [dx, dz] = rotate(anchors[i].first - anchors[primary].first,
-					anchors[i].second - anchors[primary].second, -relative);
-			source_at[i] = {
-					static_cast<int>(std::lround(dx)), static_cast<int>(std::lround(dz))};
-			const auto &member = drawings[i];
-			const auto [member_x, member_z] = source_at[i];
-			min_x = std::min(min_x, member_x - member.origin[0]);
-			min_z = std::min(min_z, member_z - member.origin[2]);
-			max_x = std::max(max_x, member_x - member.origin[0] + member.size[0]);
-			max_z = std::max(max_z, member_z - member.origin[2] + member.size[2]);
-			above = std::max(above, member.size[1] - member.origin[1]);
-			below = std::max(below, member.origin[1]);
+			const double dx_world = anchors[i].first - anchors[primary].first;
+			const double dz_world = anchors[i].second - anchors[primary].second;
+			const auto [dx_source, dz_source] = rotate(dx_world, dz_world, -relative);
+			precise_at[i] = {dx_source, dz_source};
+			source_at[i] = {static_cast<int>(std::lround(dx_source)),
+					static_cast<int>(std::lround(dz_source))};
 		}
+		const auto bounds = [&] {
+			int min_x = std::numeric_limits<int>::max();
+			int min_z = min_x;
+			int max_x = std::numeric_limits<int>::min();
+			int max_z = max_x;
+			int above = 0, below = 0;
+			for (const auto i : group) {
+				const auto &member = drawings[i];
+				const auto [member_x, member_z] = source_at[i];
+				min_x = std::min(min_x, member_x - member.origin[0]);
+				min_z = std::min(min_z, member_z - member.origin[2]);
+				max_x = std::max(max_x, member_x - member.origin[0] + member.size[0]);
+				max_z = std::max(max_z, member_z - member.origin[2] + member.size[2]);
+				above = std::max(above, member.size[1] - member.origin[1]);
+				below = std::max(below, member.origin[1]);
+			}
+			return std::array<int, 6>{min_x, min_z, max_x, max_z, above, below};
+		};
+		auto [min_x, min_z, max_x, max_z, above, below] = bounds();
+		const auto too_large = [&] {
+			const auto span_x = static_cast<std::int64_t>(max_x) - min_x;
+			const auto span_z = static_cast<std::int64_t>(max_z) - min_z;
+			const auto volume = span_x * span_z * std::max(0, above + below);
+			return std::max(span_x, span_z) > 512 || volume > (32LL << 20);
+		};
+		if (too_large())
+			continue;
+		std::map<std::size_t, std::set<detail::EntryColumn>> member_columns;
+		bool columns_loaded = true;
+		for (const auto i : group) {
+			if (const auto columns = entry_drawing_columns(drawings[i]))
+				member_columns.emplace(i, *columns);
+			else
+				columns_loaded = false;
+		}
+		if (columns_loaded) {
+			std::set<detail::EntryColumn> taken;
+			for (const auto i : group) {
+				const auto &columns = member_columns.at(i);
+				const auto to =
+						detail::apart_drawing_columns(taken, columns, precise_at.at(i));
+				source_at[i] = to;
+				for (const auto &[x, z] : columns)
+					taken.emplace(x + to.first, z + to.second);
+			}
+			const auto adjusted = bounds();
+			min_x = adjusted[0];
+			min_z = adjusted[1];
+			max_x = adjusted[2];
+			max_z = adjusted[3];
+			above = adjusted[4];
+			below = adjusted[5];
+		}
+		if (too_large())
+			continue;
 		const auto span_x = static_cast<std::int64_t>(max_x) - min_x;
 		const auto span_z = static_cast<std::int64_t>(max_z) - min_z;
-		const auto volume = span_x * span_z * std::max(0, above + below);
-		if (std::max(span_x, span_z) > 512 || volume > (32LL << 20))
-			continue;
 		auto claimed_cells = std::make_shared<EntryClaimedCells>();
 		claimed_cells->min_x = min_x;
 		claimed_cells->min_y = -below;

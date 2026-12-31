@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "discoveries.h"
+#include "../../../fm_ride_map.h"
 
 namespace arnis
 {
@@ -40,6 +41,7 @@ struct Extras
 	bool trains{};
 	bool crossings{};
 	bool pedestrians{};
+	bool rides{};
 
 	static Extras from_args(const Args &args);
 	Extras for_format(WorldFormat format) const;
@@ -87,6 +89,10 @@ bool install_runtime_extras(const std::filesystem::path &world, const Args &args
 		std::optional<int> sea_y = std::nullopt,
 		const std::vector<std::pair<std::string, std::string>> *walk_functions = nullptr,
 		const std::vector<std::pair<std::string, std::string>> *crossing_functions =
-				nullptr);
+				nullptr,
+		const std::vector<std::pair<std::string, std::string>> *ride_functions = nullptr);
+
+std::vector<std::pair<std::string, std::string>> ride_datapack_functions(
+		const std::vector<fm::Ride> &rides);
 } // namespace datapack
 } // namespace arnis
