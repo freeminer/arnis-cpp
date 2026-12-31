@@ -46,6 +46,7 @@ Extras Extras::from_args(const Args &args)
 	out.outbreak = args.zombie_outbreak;
 	out.disasters = args.disasters;
 	out.cars = args.moving_vehicles_enabled();
+	out.police = out.cars && args.police_chase;
 	out.pedestrians = args.pedestrians;
 	out.rides = args.rides && is_earth(args.body);
 	return out;
@@ -58,6 +59,7 @@ Extras Extras::for_format(WorldFormat format) const
 	if (format == WorldFormat::BedrockMcWorld) {
 		Extras out;
 		out.cars = cars;
+		out.police = police;
 		out.rides = false;
 		return out;
 	}
@@ -67,7 +69,7 @@ Extras Extras::for_format(WorldFormat format) const
 bool Extras::any() const
 {
 	return gravity || traffic_lights || discoveries || pause_menu || outbreak ||
-		   disasters || cars || trains || crossings || pedestrians || rides;
+		   disasters || cars || police || trains || crossings || pedestrians || rides;
 }
 
 bool Extras::wants_places() const

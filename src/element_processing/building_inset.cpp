@@ -90,17 +90,17 @@ std::vector<bool> free_edges_by(const std::vector<ProcessedNode> &nodes,
 	return free;
 }
 
-std::optional<std::vector<ProcessedNode>> inset_ring(
-		const std::vector<ProcessedNode> &nodes, const std::vector<bool> &step)
+std::optional<std::vector<ProcessedNode>> inset_ring_by(
+		const std::vector<ProcessedNode> &nodes, const std::vector<int> &depths)
 {
-	if (nodes.size() < 4 || step.size() != nodes.size() - 1 ||
+	if (nodes.size() < 4 || depths.size() != nodes.size() - 1 ||
 			std::pair{nodes.front().x, nodes.front().z} !=
 					std::pair{nodes.back().x, nodes.back().z})
 		return std::nullopt;
-	std::vector<std::pair<std::size_t, bool>> corners;
+	std::vector<std::pair<std::size_t, int>> corners;
 	for (std::size_t i = 0; i + 1 < nodes.size(); ++i)
 		if (nodes[i].x != nodes[i + 1].x || nodes[i].z != nodes[i + 1].z)
-			corners.emplace_back(i, step[i]);
+			corners.emplace_back(i, depths[i]);
 	const std::size_t m = corners.size();
 	if (m < 3)
 		return std::nullopt;
@@ -129,8 +129,8 @@ std::optional<std::vector<ProcessedNode>> inset_ring(
 		const auto ep = edge(prev), ei = edge(k);
 		if (!ep || !ei)
 			return std::nullopt;
-		const double dp = corners[prev].second ? 1.0 : 0.0;
-		const double di = corners[k].second ? 1.0 : 0.0;
+		const double dp = corners[prev].second;
+		const double di = corners[k].second;
 		const auto on_p = std::pair{
 				v.first + ep->normal.first * dp, v.second + ep->normal.second * dp};
 		const auto on_i = std::pair{
@@ -256,7 +256,11 @@ std::optional<OutlineInset> inset_with(const std::vector<ProcessedNode> &nodes,
 {
 	if (std::none_of(step.begin(), step.end(), [](bool v) { return v; }))
 		return std::nullopt;
-	auto ring = inset_ring(nodes, step);
+	std::vector<int> depths;
+	depths.reserve(step.size());
+	for (const bool value : step)
+		depths.push_back(value ? 1 : 0);
+	auto ring = inset_ring_by(nodes, depths);
 	if (!ring)
 		return std::nullopt;
 	const auto ring_coords = ring_cells(*ring);
@@ -312,6 +316,72 @@ std::optional<OutlineInset> inset_with(const std::vector<ProcessedNode> &nodes,
 	for (const auto &c : outline)
 		if (!stepped.contains(c))
 			strip.insert(c);
+	return OutlineInset{std::move(*ring), std::move(inner), std::move(strip)};
+}
+
+std::optional<OutlineInset> inset_by(const std::vector<ProcessedNode> &nodes,
+		const CellSet &own, const CellSet &outline, const std::vector<int> &depths,
+		bool porch)
+{
+	if (std::none_of(depths.begin(), depths.end(), [](int depth) { return depth > 0; }))
+		return std::nullopt;
+	auto ring = inset_ring_by(nodes, depths);
+	if (!ring)
+		return std::nullopt;
+	const auto ring_coords = ring_cells(*ring);
+	if (std::any_of(ring_coords.begin(), ring_coords.end(),
+				[&](const auto &cell) { return !outline.contains(cell); }))
+		return std::nullopt;
+	int lo_x = INT_MAX, hi_x = INT_MIN, lo_z = INT_MAX, hi_z = INT_MIN;
+	for (const auto &node : *ring) {
+		lo_x = std::min(lo_x, node.x);
+		hi_x = std::max(hi_x, node.x);
+		lo_z = std::min(lo_z, node.z);
+		hi_z = std::max(hi_z, node.z);
+	}
+	if (std::min(hi_x - lo_x + 1, hi_z - lo_z + 1) < MIN_INSET_SPAN)
+		return std::nullopt;
+	std::vector<std::pair<int, int>> polygon;
+	polygon.reserve(ring->size());
+	for (const auto &node : *ring)
+		polygon.emplace_back(node.x, node.z);
+	auto inner_all = floodfill::flood_fill_area(polygon, nullptr);
+	std::vector<std::pair<int, int>> inner;
+	inner.reserve(inner_all.size());
+	for (const auto &cell : inner_all)
+		if (own.contains(cell))
+			inner.push_back(cell);
+	CellSet walls(ring_coords.begin(), ring_coords.end());
+	CellSet stepped(inner.begin(), inner.end());
+	bool fin = false;
+	for (const auto &[x, z] : walls) {
+		bool has_room = false;
+		for (int dx = -1; dx <= 1 && !has_room; ++dx)
+			for (int dz = -1; dz <= 1; ++dz) {
+				const std::pair cell{x + dx, z + dz};
+				if (stepped.contains(cell) && !walls.contains(cell)) {
+					has_room = true;
+					break;
+				}
+			}
+		if (!has_room) {
+			fin = true;
+			break;
+		}
+	}
+	stepped.insert(walls.begin(), walls.end());
+	const auto [span_x, span_z] = spans(stepped);
+	const int stepped_rings = rings(stepped, MIN_SHRUNK_RINGS);
+	const bool cramped = !porch && stepped_rings < MIN_SHRUNK_RINGS &&
+						 stepped_rings < rings(outline, stepped_rings + 1);
+	if (inner.empty() || fin || cramped ||
+			std::min(span_x, span_z) < MIN_INSET_SPAN + static_cast<int>(porch) ||
+			double(stepped.size()) < (1.0 - MAX_INSET_LOSS) * outline.size())
+		return std::nullopt;
+	CellSet strip;
+	for (const auto &cell : outline)
+		if (!stepped.contains(cell))
+			strip.insert(cell);
 	return OutlineInset{std::move(*ring), std::move(inner), std::move(strip)};
 }
 
@@ -433,6 +503,27 @@ std::optional<OutlineInset> inset_planned(const std::vector<ProcessedNode> &node
 	const CellSet own(fill.begin(), fill.end());
 	const CellSet outline = own_and_outline(nodes, fill);
 	return inset_with(nodes, own, outline, step);
+}
+
+std::optional<OutlineInset> porch_inset(const std::vector<ProcessedNode> &nodes,
+		const std::vector<std::pair<int, int>> &fill, const CoordinateBitmap &footprints,
+		const std::vector<bool> &porch)
+{
+	if (fill.empty())
+		return std::nullopt;
+	const CellSet own(fill.begin(), fill.end());
+	const CellSet outline = own_and_outline(nodes, fill);
+	const auto free = free_edges_by(nodes, outline, footprints, true);
+	if (porch.size() != free.size())
+		return std::nullopt;
+	std::vector<int> depths;
+	depths.reserve(porch.size());
+	for (std::size_t i = 0; i < porch.size(); ++i) {
+		if (porch[i] && !free[i])
+			return std::nullopt;
+		depths.push_back(porch[i] ? 2 : static_cast<int>(free[i]));
+	}
+	return inset_by(nodes, own, outline, depths, true);
 }
 
 } // namespace arnis::building_inset

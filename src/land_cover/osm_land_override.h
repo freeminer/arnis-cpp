@@ -25,7 +25,9 @@ void apply_osm_land_override(LandCoverData &land_cover, std::size_t world_width,
 		std::size_t world_height, const std::vector<ProcessedElement> &elements,
 		const XZBBox &bbox, double scale,
 		std::optional<int> channel_width_cap = std::nullopt,
-		const CoordinateBitmap *roads_at_grade = nullptr);
+		const CoordinateBitmap *roads_at_grade = nullptr,
+		std::vector<std::vector<float>> *terrain = nullptr,
+		double blocks_per_meter = 0.0);
 // Reclassify enclosed ESA-water patches that overlap mapped OSM land and restore
 // terrain heights flattened by coastal-water leveling. Returns changed cells.
 std::size_t drop_unmapped_water(LandCoverData &land_cover,

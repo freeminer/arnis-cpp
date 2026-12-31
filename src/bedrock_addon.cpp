@@ -5,6 +5,7 @@
 #include "element_processing/plane_bodies.h"
 #include "element_processing/trains.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <filesystem>
@@ -32,6 +33,7 @@ constexpr int SPEED_MAX = 255;
 constexpr int PITCH_MAX = 450;
 constexpr std::string_view PITCH_ANIMATION = "animation.arnis.pitch";
 constexpr std::string_view PITCH_BONE = "air";
+constexpr std::string_view SIREN_PROPERTY = "arnis:siren";
 
 std::string new_uuid()
 {
@@ -121,9 +123,14 @@ nlohmann::json behavior_entity(const Body &body)
 				{"range", {-PITCH_MAX, PITCH_MAX}}, {"default", 0},
 				{"client_sync", true}};
 	}
+	if (body.fleet == Fleet::Car && !body.parts.empty())
+		description["properties"][std::string(SIREN_PROPERTY)] = {
+				{"type", "bool"}, {"default", false}, {"client_sync", true}};
 	nlohmann::json components = nlohmann::json::object();
-	components["minecraft:type_family"] = {
-			{"family", {std::string(family(body.fleet)), "inanimate"}}};
+	nlohmann::json families = {std::string(family(body.fleet)), "inanimate"};
+	if (!body.parts.empty())
+		families.push_back("arnis_police");
+	components["minecraft:type_family"] = {{"family", std::move(families)}};
 	components["minecraft:collision_box"] = {{"width", 0.0001}, {"height", 0.0001}};
 	nlohmann::json hitbox{{"width", 0.0}, {"height", 0.0},
 			{"pivot", nlohmann::json::array({0.0, 100.0, 0.0})}};
@@ -157,6 +164,7 @@ nlohmann::json behavior_entity(const Body &body)
 }
 
 std::string texture_path(const Body &body);
+std::string geometry_name(const vehicle_models::Look &look, double body_size);
 
 nlohmann::json client_entity(const Body &body, const std::string &geometry)
 {
@@ -186,15 +194,27 @@ nlohmann::json client_entity(const Body &body, const std::string &geometry)
 			description["animations"] = {{"wheels", animation}};
 		}
 	}
+	for (const auto &part : body.parts) {
+		const auto part_geometry = geometry_name(part.look, body.size);
+		description["geometry"][part.key] = part_geometry;
+		description["textures"][part.key] = "textures/entity/arnis/" + part.look.name();
+		description["render_controllers"].push_back(
+				{{"controller.render.arnis.part." + part.key, part.shown}});
+	}
 	return {{"format_version", "1.10.0"},
 			{"minecraft:client_entity", {{"description", std::move(description)}}}};
 }
 
 std::string geometry_name(const Body &body)
 {
-	const auto size = static_cast<std::int64_t>(std::llround(body.size * 1000.0));
-	return "geometry.arnis." + body.look.model + (body.look.backward ? ".back" : "") +
-		   ".s" + std::to_string(size);
+	return geometry_name(body.look, body.size);
+}
+
+std::string geometry_name(const vehicle_models::Look &look, double body_size)
+{
+	const auto size = static_cast<std::int64_t>(std::llround(body_size * 1000.0));
+	return "geometry.arnis." + look.model + (look.backward ? ".back" : "") + ".s" +
+		   std::to_string(size);
 }
 
 void hang_from_pitch_bone(nlohmann::json &geometry)
@@ -240,6 +260,10 @@ nlohmann::json render_controllers()
 			{"materials", materials}, {"textures", {"Texture.default"}},
 			{"part_visibility", {{{"gear*", "q.property('arnis:gear')"}},
 										{{"lit_gear*", "q.property('arnis:gear')"}}}}};
+	for (const auto key : PART_KEYS)
+		controllers["controller.render.arnis.part." + std::string(key)] = {
+				{"geometry", "Geometry." + std::string(key)}, {"materials", materials},
+				{"textures", {"Texture." + std::string(key)}}};
 	return {{"format_version", "1.8.0"}, {"render_controllers", std::move(controllers)}};
 }
 
@@ -362,12 +386,46 @@ Addon build(const nlohmann::json &data, const std::vector<Body> &bodies)
 		}
 		addon.resources.files.emplace_back(
 				texture_path(body) + ".png", std::move(texture));
+		for (const auto &part : body.parts) {
+			const auto &part_model = vehicle_models::model(part.look.model);
+			if (part_model.id.empty())
+				continue;
+			const auto part_geometry = geometry_name(part.look, body.size);
+			if (geometries.insert(part_geometry).second) {
+				auto part_geo = vehicle_models::bedrock_geometry(
+						part.look.model, part_geometry, body.size, part.look.backward);
+				const auto resource_name =
+						part_geometry.substr(std::string("geometry.").size());
+				add_json(addon.resources, "models/entity/" + resource_name + ".geo.json",
+						part_geo, -1);
+			}
+			auto part_texture = vehicle_models::texture(part.look, true);
+			if (!part_texture.empty())
+				addon.resources.files.emplace_back(
+						"textures/entity/arnis/" + part.look.name() + ".png",
+						std::move(part_texture));
+		}
 		add_json(addon.resources, "entity/" + body.name + ".entity.json",
 				client_entity(body, geometry));
 		const char *label = body.fleet == Fleet::Car	 ? "Car"
 							: body.fleet == Fleet::Plane ? "Aircraft"
 														 : "Train";
 		language += "entity.arnis:" + body.name + ".name=" + label + "\n";
+	}
+	if (std::any_of(bodies.begin(), bodies.end(),
+				[](const Body &body) { return !body.parts.empty(); })) {
+		add_json(addon.resources, "sounds/sound_definitions.json",
+				{{"format_version", "1.14.0"},
+						{"sound_definitions",
+								{{"arnis.police.siren",
+										{{"category", "neutral"}, {"min_distance", 8.0},
+												{"max_distance", 96.0},
+												{"sounds",
+														{{{"name",
+																  "sounds/arnis/police_siren"},
+																{"volume", 1.0}}}}}}}}});
+		addon.resources.files.emplace_back("sounds/arnis/police_siren.ogg",
+				read_file(assets::path("minecraft/sounds/police_siren.ogg")));
 	}
 	if (!animations.empty())
 		add_json(addon.resources, "animations/arnis_vehicles.animation.json",
@@ -399,7 +457,8 @@ std::pair<Body::Ride, nlohmann::json> pilot(
 
 std::optional<Addon> vehicles(const highways::cars::CarNetwork *cars,
 		const trains::TrainRouteNetwork *trains,
-		const std::function<std::optional<int>(std::uint64_t, int, int)> &rail_y)
+		const std::function<std::optional<int>(std::uint64_t, int, int)> &rail_y,
+		const std::optional<element_processing::fm_police::Chase> &chase)
 {
 	const bool has_cars = cars && cars->car_count() > 0;
 	nlohmann::json data{{"cars", nullptr}, {"trains", nullptr}};
@@ -407,7 +466,8 @@ std::optional<Addon> vehicles(const highways::cars::CarNetwork *cars,
 	bool has_trains = false;
 	if (has_cars) {
 		data["cars"] = cars->bedrock_data();
-		bodies = cars->bedrock_bodies();
+		data["cars"]["drive"] = cars->bedrock_drive(chase);
+		bodies = cars->bedrock_bodies(chase.has_value());
 	}
 	if (trains && !trains->is_empty()) {
 		auto [train_data, train_bodies] = trains->bedrock_data(rail_y);

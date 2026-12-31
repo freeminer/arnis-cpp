@@ -7,6 +7,7 @@
 #include "level_crossings.h"
 #include "road_markings.h"
 #include "traffic_lights.h"
+#include "fm_police.h"
 
 #include <array>
 #include <cstddef>
@@ -48,6 +49,7 @@ struct Segment
 {
 	std::uint64_t way{};
 	std::optional<std::size_t> crossing;
+	std::optional<std::size_t> reverse;
 	std::vector<Waypoint> points;
 	std::vector<double> arcs;
 	std::vector<Turn> next;
@@ -104,6 +106,9 @@ public:
 	const std::vector<Segment> &segments() const { return segments_; }
 	const std::vector<Car> &cars() const { return cars_; }
 	const std::vector<std::size_t> &cars_for_way(std::uint64_t way) const;
+	arnis::element_processing::fm_police::Roads police_roads() const;
+	arnis::element_processing::fm_police::JavaSetup police_setup(
+			const arnis::element_processing::fm_police::Chase &chase) const;
 	double size() const { return size_; }
 	double scale() const { return scale_; }
 	// Rust exposes these backend-neutral datapack payloads separately; retain
@@ -118,7 +123,10 @@ public:
 			bool walkers = false) const;
 	// Compact backend data and body geometry for the Bedrock vehicle add-on.
 	nlohmann::json bedrock_data() const;
-	std::vector<bedrock_addon::Body> bedrock_bodies() const;
+	nlohmann::json bedrock_drive(
+			const std::optional<arnis::element_processing::fm_police::Chase> &chase)
+			const;
+	std::vector<bedrock_addon::Body> bedrock_bodies(bool police = false) const;
 
 private:
 	std::vector<Segment> segments_;

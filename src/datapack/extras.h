@@ -38,6 +38,7 @@ struct Extras
 	bool outbreak{};
 	bool disasters{};
 	bool cars{};
+	bool police{};
 	bool trains{};
 	bool crossings{};
 	bool pedestrians{};

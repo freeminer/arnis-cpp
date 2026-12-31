@@ -85,7 +85,10 @@ Block retaining_course(Block base, int depth, int height, int x, int z)
 	}
 	const std::int64_t pattern =
 			std::int64_t{x} * 37 ^ std::int64_t{z} * 61 ^ std::int64_t{depth} * 29;
-	if (base == STONE_BRICKS && height > 8 && pattern % 19 == 0)
+	// Rust uses rem_euclid here. C++'s remainder is negative for negative
+	// coordinates, so normalize it to keep the deterministic masonry pattern
+	// identical on both sides of the world origin.
+	if (base == STONE_BRICKS && height > 8 && ((pattern % 19) + 19) % 19 == 0)
 		return CRACKED_STONE_BRICKS;
 	return base;
 }

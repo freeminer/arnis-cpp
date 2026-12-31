@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <deque>
@@ -62,19 +63,17 @@ bool enabled_tag(const tags_t &tags, const char *key)
 bool is_water_area_way(const tags_t &tags)
 {
 	const auto natural = tags.get("natural"), landuse = tags.get("landuse"),
-			   waterway = tags.get("waterway"), leisure = tags.get("leisure"),
-			   amenity = tags.get("amenity");
+			   waterway = tags.get("waterway");
 	return natural == "water" || landuse == "reservoir" || waterway == "dock" ||
-		   waterway == "riverbank" || landuse == "basin" || leisure == "marina" ||
-		   amenity == "fountain" || enabled_tag(tags, "water");
+		   waterway == "riverbank" || enabled_tag(tags, "water");
 }
 
 bool is_water_area_relation(const tags_t &tags)
 {
-	const auto natural = tags.get("natural"), landuse = tags.get("landuse");
+	const auto natural = tags.get("natural"), landuse = tags.get("landuse"),
+			   waterway = tags.get("waterway");
 	return natural == "water" || natural == "bay" || landuse == "reservoir" ||
-		   landuse == "basin" || tags.get("leisure") == "marina" ||
-		   tags.get("amenity") == "fountain" || enabled_tag(tags, "water");
+		   waterway == "dock" || waterway == "riverbank" || enabled_tag(tags, "water");
 }
 
 bool is_extra_water_area(const tags_t &tags)
@@ -83,12 +82,81 @@ bool is_extra_water_area(const tags_t &tags)
 		   tags.get("natural") == "bay" || tags.get("landuse") == "basin";
 }
 
+bool building(const tags_t &tags);
+bool is_unmapped_land_area(const tags_t &tags);
+
+bool is_dock(const tags_t &tags)
+{
+	return tags.get("waterway") == "dock" && !tags.contains("natural");
+}
+
+bool is_fountain(const tags_t &tags)
+{
+	return tags.get("amenity") == "fountain";
+}
+
+bool is_deck(const tags_t &tags)
+{
+	const auto surface = tags.get("surface");
+	if (surface == "wood" || surface == "metal" || surface == "metal_grid")
+		return true;
+	const auto layer = tags.get("layer");
+	const auto parsed = strict_parse::f64(layer);
+	return parsed && std::isfinite(*parsed) && *parsed > 0.0;
+}
+
+bool is_highway_area(const tags_t &tags)
+{
+	const auto highway = tags.get("highway");
+	return tags.contains("highway") && highway != "construction" &&
+		   highway != "proposed" &&
+		   (tags.get("area") == "yes" || tags.get("type") == "multipolygon");
+}
+
+bool is_deck_structure(const tags_t &tags);
+
+bool is_paved_square(const tags_t &tags)
+{
+	const auto highway = tags.get("highway");
+	const bool square =
+			tags.get("place") == "square" ||
+			((highway == "pedestrian" || highway == "footway") && is_highway_area(tags));
+	const auto landuse = tags.get("landuse");
+	const bool green = tags.contains("leisure") || tags.contains("natural") ||
+					   landuse == "grass" || landuse == "meadow" ||
+					   landuse == "village_green" || landuse == "recreation_ground" ||
+					   landuse == "forest";
+	const auto surface = tags.get("surface");
+	const bool unpaved = surface == "unpaved" || surface == "gravel" ||
+						 surface == "fine_gravel" || surface == "compacted" ||
+						 surface == "pebblestone" || surface == "dirt" ||
+						 surface == "earth" || surface == "ground" || surface == "soil" ||
+						 surface == "mud" || surface == "sand" || surface == "grass" ||
+						 surface == "woodchips";
+	return square && !green && is_unmapped_land_area(tags) && !is_deck(tags) && !unpaved;
+}
+
+bool is_bridge_area(const tags_t &tags)
+{
+	const auto bridge = tags.get("bridge");
+	return tags.get("man_made") == "bridge" ||
+		   (tags.contains("bridge") && bridge != "no" &&
+				   (tags.get("area") == "yes" || tags.get("type") == "multipolygon" ||
+						   tags.contains("area:highway")));
+}
+
+bool covers_square(const tags_t &tags)
+{
+	const auto natural = tags.get("natural");
+	return is_fountain(tags) || is_bridge_area(tags) || natural == "bay" ||
+		   natural == "beach" || natural == "sand" || tags.get("landuse") == "basin" ||
+		   (is_deck_structure(tags) && tags.get("area") != "no");
+}
+
 bool is_water_point(const tags_t &tags)
 {
 	return tags.get("amenity") == "fountain" || tags.get("natural") == "water";
 }
-
-bool building(const tags_t &tags);
 
 bool is_dry_pitch(const tags_t &tags)
 {
@@ -166,7 +234,8 @@ bool is_deck_structure(const tags_t &tags)
 
 bool building(const tags_t &tags)
 {
-	return enabled_tag(tags, "building") || tags.contains("building:part");
+	return tags.get("source") != "garden_detail" &&
+		   (enabled_tag(tags, "building") || tags.contains("building:part"));
 }
 
 std::optional<int> over_water_half_width_impl(const ProcessedWay &way, double scale)
@@ -890,6 +959,203 @@ std::vector<std::uint64_t> dilate(const std::vector<std::uint64_t> &seeds,
 	return out;
 }
 
+std::vector<std::uint64_t> dilate(const std::vector<std::uint64_t> &seeds,
+		const std::vector<std::uint64_t> &pass, std::size_t width, std::size_t height,
+		int distance)
+{
+	const auto count = width * height;
+	std::vector<std::uint64_t> seen = seeds, out((count + 63) / 64);
+	std::vector<std::size_t> frontier, next;
+	constexpr std::array<std::pair<int, int>, 4> neighbours{
+			{{-1, 0}, {1, 0}, {0, -1}, {0, 1}}};
+	for (std::size_t i = 0; i < count; ++i) {
+		if (!bit(seeds, i))
+			continue;
+		const auto x = static_cast<int>(i % width);
+		const auto z = static_cast<int>(i / width);
+		for (const auto &[dx, dz] : neighbours) {
+			const int nx = x + dx, nz = z + dz;
+			if (nx >= 0 && nz >= 0 && nx < static_cast<int>(width) &&
+					nz < static_cast<int>(height) &&
+					bit(pass, std::size_t(nz) * width + nx)) {
+				frontier.push_back(i);
+				break;
+			}
+		}
+	}
+	for (int step = 0; step < std::max(0, distance) && !frontier.empty(); ++step) {
+		next.clear();
+		for (const auto i : frontier) {
+			const int x = static_cast<int>(i % width), z = static_cast<int>(i / width);
+			for (const auto &[dx, dz] : neighbours) {
+				const int nx = x + dx, nz = z + dz;
+				if (nx < 0 || nz < 0 || nx >= static_cast<int>(width) ||
+						nz >= static_cast<int>(height))
+					continue;
+				const auto j = std::size_t(nz) * width + nx;
+				if (bit(seen, j) || !bit(pass, j))
+					continue;
+				set_bit(seen, j);
+				set_bit(out, j);
+				next.push_back(j);
+			}
+		}
+		frontier.swap(next);
+	}
+	return out;
+}
+
+bool on_edge(const ProcessedNode &node, const XZBBox &bbox)
+{
+	return node.x == bbox.min_x() || node.x == bbox.max_x() || node.z == bbox.min_z() ||
+		   node.z == bbox.max_z();
+}
+
+bool runs_along_edge(const ProcessedNode &a, const ProcessedNode &b, const XZBBox &bbox)
+{
+	return (a.x == b.x && (a.x == bbox.min_x() || a.x == bbox.max_x())) ||
+		   (a.z == b.z && (a.z == bbox.min_z() || a.z == bbox.max_z()));
+}
+
+std::vector<std::vector<ProcessedNode>> square_rings(
+		const ProcessedElement &element, const XZBBox &bbox)
+{
+	if (element.is_way()) {
+		const auto &way = element.as_way();
+		if (is_paved_square(way.tags) && closed(way.nodes))
+			if (auto ring = clipping::clip_water_ring_to_bbox(way.nodes, bbox))
+				return {std::move(*ring)};
+	} else if (element.is_relation() && is_paved_square(element.as_relation().tags)) {
+		return relation_rings(element.as_relation(), bbox);
+	}
+	return {};
+}
+
+void fill_closed_bits(std::vector<std::uint64_t> &bits, const ProcessedWay &way,
+		const GridMap &map, const XZBBox &bbox)
+{
+	if (!closed(way.nodes))
+		return;
+	if (auto ring = clipping::clip_water_ring_to_bbox(way.nodes, bbox))
+		fill_ring(bits, *ring, map);
+}
+
+std::vector<std::uint64_t> mapped_water_areas(
+		const std::vector<ProcessedElement> &elements, const GridMap &map,
+		const XZBBox &bbox)
+{
+	std::vector<std::uint64_t> water((map.width * map.height + 63) / 64);
+	for (const auto &element : elements) {
+		if (element.is_way() && is_water_area_way(element.as_way().tags))
+			fill_closed_bits(water, element.as_way(), map, bbox);
+		else if (element.is_relation() &&
+				 is_water_area_relation(element.as_relation().tags))
+			fill_rings(water, relation_rings(element.as_relation(), bbox), map);
+	}
+	return water;
+}
+
+std::optional<std::vector<std::uint64_t>> paved_squares(
+		const std::vector<ProcessedElement> &elements, const GridMap &map,
+		const XZBBox &bbox, double scale, int band)
+{
+	const auto words = (map.width * map.height + 63) / 64;
+	std::vector<std::uint64_t> squares(words), doubtful(words);
+	bool found_any = false;
+	std::vector<const ProcessedElement *> found;
+	for (const auto &element : elements) {
+		auto rings = square_rings(element, bbox);
+		if (rings.empty())
+			continue;
+		found_any = true;
+		found.push_back(&element);
+		fill_rings(squares, rings, map);
+		for (const auto &ring : rings) {
+			stamp_line(squares, ring, 0, map, bbox);
+			for (std::size_t i = 1; i < ring.size(); ++i)
+				if (runs_along_edge(ring[i - 1], ring[i], bbox))
+					stamp_line(doubtful, {ring[i - 1], ring[i]}, 0, map, bbox);
+		}
+	}
+	if (!found_any)
+		return std::nullopt;
+	auto decks = mapped_water_areas(elements, map, bbox);
+	std::vector<std::uint64_t> deck_lines(words);
+	for (const auto &element : elements) {
+		if (element.is_way()) {
+			const auto &way = element.as_way();
+			if (covers_square(way.tags) && closed(way.nodes)) {
+				fill_closed_bits(decks, way, map, bbox);
+				stamp_line(doubtful, way.nodes, 0, map, bbox);
+			}
+		} else if (element.is_relation() && covers_square(element.as_relation().tags)) {
+			auto rings = relation_rings(element.as_relation(), bbox);
+			fill_rings(decks, rings, map);
+			for (const auto &ring : rings)
+				stamp_line(doubtful, ring, 0, map, bbox);
+		}
+	}
+	// Line decks wholly or mostly within a square mask the square over their width.
+	for (const auto &element : elements) {
+		if (!element.is_way())
+			continue;
+		const auto &way = element.as_way();
+		if (!over_water_half_width(way, 1.0) || way.tags.get("man_made") == "quay" ||
+				way.nodes.size() < 2)
+			continue;
+		const auto inside = [&](int x, int z) {
+			const int gx = map.x(x), gz = map.z(z);
+			return gx >= 0 && gz >= 0 && gx < static_cast<int>(map.width) &&
+				   gz < static_cast<int>(map.height) &&
+				   bit(squares, std::size_t(gz) * map.width + gx);
+		};
+		const auto runs_off_edge = [&](const ProcessedNode &node) {
+			return on_edge(node, bbox) && !inside(node.x, node.z);
+		};
+		if (runs_off_edge(way.nodes.front()) || runs_off_edge(way.nodes.back()))
+			continue;
+		std::size_t total = 0, in_square = 0;
+		for (std::size_t i = 1; i < way.nodes.size(); ++i)
+			for (const auto &[x, y, z] : bresenham::bresenham_line(way.nodes[i - 1].x, 0,
+						 way.nodes[i - 1].z, way.nodes[i].x, 0, way.nodes[i].z)) {
+				(void)y;
+				++total;
+				in_square += inside(x, z);
+			}
+		if (in_square == 0 || in_square * 2 < total)
+			continue;
+		stamp_line(deck_lines, way.nodes, over_water_half_width(way, scale).value_or(2),
+				map, bbox);
+	}
+	if (std::any_of(
+				deck_lines.begin(), deck_lines.end(), [](auto w) { return w != 0; })) {
+		const auto around = dilate(deck_lines, squares, map.width, map.height, band);
+		for (std::size_t i = 0; i < words; ++i)
+			decks[i] |= deck_lines[i] | around[i];
+	}
+	for (std::size_t i = 0; i < words; ++i)
+		squares[i] &= ~decks[i];
+	if (std::any_of(doubtful.begin(), doubtful.end(), [](auto w) { return w != 0; })) {
+		std::vector<std::uint64_t> inside(words);
+		for (const auto *element : found)
+			fill_rings(inside, square_rings(*element, bbox), map);
+		for (std::size_t i = 0; i < words; ++i)
+			inside[i] &= ~decks[i];
+		const auto beside = dilate(inside, squares, map.width, map.height, 1);
+		for (std::size_t i = 0; i < words; ++i)
+			squares[i] &= ~doubtful[i] | inside[i] | beside[i];
+	}
+	return squares;
+}
+
+void pave_bare_ground(LandCoverData &data, const std::vector<std::uint64_t> &squares)
+{
+	for (std::size_t z = 0; z < data.height; ++z)
+		for (std::size_t x = 0; x < data.width; ++x)
+			if (data.grid[z][x] == LC_BARE && bit(squares, z * data.width + x))
+				data.grid[z][x] = LC_BUILT_UP;
+}
+
 }
 
 bool is_over_water_structure(const tags_t &tags)
@@ -907,23 +1173,29 @@ std::optional<int> over_water_half_width(const ProcessedWay &way, double scale)
 void apply_osm_land_override(LandCoverData &data, std::size_t world_width,
 		std::size_t world_height, const std::vector<ProcessedElement> &elements,
 		const XZBBox &bbox, double scale, std::optional<int> channel_width_cap,
-		const CoordinateBitmap *roads_at_grade)
+		const CoordinateBitmap *roads_at_grade, std::vector<std::vector<float>> *terrain,
+		double blocks_per_meter)
 {
 	if (data.width < 2 || data.height < 2 || world_width < 2 || world_height < 2)
-		return;
-	if (std::none_of(data.grid.begin(), data.grid.end(), [](const auto &row) {
-			return std::find(row.begin(), row.end(), LC_WATER) != row.end();
-		}))
 		return;
 	const std::size_t count = data.width * data.height;
 	GridMap map{bbox.min_x(), bbox.min_z(), double(data.width - 1) / (world_width - 1),
 			double(data.height - 1) / (world_height - 1), data.width, data.height};
+	const int band = band_cells(data.cells_per_meter);
+	auto squares = paved_squares(elements, map, bbox, scale, band);
+	if (squares)
+		pave_bare_ground(data, *squares);
+	const auto original_water = water_bits(data);
+	if (std::none_of(original_water.begin(), original_water.end(),
+				[](std::uint64_t w) { return w != 0; }))
+		return;
 	std::vector<std::uint64_t> water_area((count + 63) / 64),
 			water_line((count + 63) / 64), land((count + 63) / 64),
 			over_water((count + 63) / 64);
+	std::vector<std::uint64_t> enclosed(squares ? (count + 63) / 64 : 0);
 	std::vector<std::vector<std::vector<ProcessedNode>>> pools;
 	bool any_area = false;
-	bool any_land = false;
+	bool any_land = squares.has_value();
 	for (const auto &element : elements) {
 		if (element.is_relation()) {
 			const auto &relation = element.as_relation();
@@ -933,11 +1205,17 @@ void apply_osm_land_override(LandCoverData &data, std::size_t world_width,
 					pools.push_back(std::move(rings));
 				continue;
 			}
+			if (squares && is_extra_water_area(relation.tags))
+				fill_rings(enclosed, relation_rings(relation, bbox), map);
 			std::vector<std::uint64_t> *target = nullptr;
-			if (is_water_area_relation(relation.tags)) {
+			if (is_dock(relation.tags)) {
+				target = &water_line;
+			} else if (is_water_area_relation(relation.tags)) {
 				any_area = true;
 				target = &water_area;
-			} else if (building(relation.tags)) {
+			} else if (is_deck_structure(relation.tags) || is_fountain(relation.tags)) {
+				target = &over_water;
+			} else if (building(relation.tags) || is_unmapped_land_area(relation.tags)) {
 				any_land = true;
 				target = &land;
 			}
@@ -958,6 +1236,10 @@ void apply_osm_land_override(LandCoverData &data, std::size_t world_width,
 					fill_ring(over_water, *ring, map);
 			continue;
 		}
+		if (squares && is_extra_water_area(way.tags))
+			fill_closed_bits(enclosed, way, map, bbox);
+		if (is_fountain(way.tags))
+			fill_closed_bits(over_water, way, map, bbox);
 		if (is_water_area_way(way.tags)) {
 			if (closed(way.nodes))
 				if (auto ring = clipping::clip_water_ring_to_bbox(way.nodes, bbox)) {
@@ -984,14 +1266,15 @@ void apply_osm_land_override(LandCoverData &data, std::size_t world_width,
 		}
 		if (const auto half_width = land_line_half_width(way, scale)) {
 			stamp_line(land, way.nodes, *half_width, map, bbox);
+			if (is_unmapped_land_area(way.tags) && !is_deck(way.tags))
+				fill_closed_bits(land, way, map, bbox);
 			any_land = true;
 			continue;
 		}
-		if (building(way.tags) && closed(way.nodes)) {
-			if (auto ring = clipping::clip_water_ring_to_bbox(way.nodes, bbox)) {
-				fill_ring(land, *ring, map);
-				any_land = true;
-			}
+		if ((building(way.tags) || is_unmapped_land_area(way.tags)) &&
+				closed(way.nodes)) {
+			fill_closed_bits(land, way, map, bbox);
+			any_land = true;
 		} else if (swimming_pools::is_swimming_pool(way.tags) && closed(way.nodes)) {
 			if (auto ring = clipping::clip_water_ring_to_bbox(way.nodes, bbox))
 				pools.push_back({std::move(*ring)});
@@ -1000,6 +1283,7 @@ void apply_osm_land_override(LandCoverData &data, std::size_t world_width,
 	if (!any_area && !any_land && pools.empty())
 		return;
 	std::vector<std::tuple<std::size_t, std::size_t, std::uint8_t>> changes;
+	std::vector<std::size_t> paved;
 	if (any_area || any_land) {
 		for (std::size_t i = 0; i < land.size(); ++i)
 			land[i] &= ~over_water[i];
@@ -1008,7 +1292,7 @@ void apply_osm_land_override(LandCoverData &data, std::size_t world_width,
 		std::vector<std::uint64_t>().swap(over_water);
 		std::vector<std::uint64_t> land_seed((count + 63) / 64);
 		for (std::size_t i = 0; i < count; ++i)
-			if (data.grid[i / data.width][i % data.width] != LC_WATER)
+			if (!bit(original_water, i))
 				set_bit(land_seed, i);
 		const double raw_band = 15.0 * data.cells_per_meter;
 		const int band =
@@ -1017,24 +1301,84 @@ void apply_osm_land_override(LandCoverData &data, std::size_t world_width,
 								   : std::max(1, static_cast<int>(std::lround(raw_band)));
 		const auto rim =
 				dilate(land_seed, data.grid, data.width, data.height, band, true);
+		const auto square_reach = squares ? dilate(land_seed, data.grid, data.width,
+													data.height, 2 * band, true)
+										  : std::vector<std::uint64_t>((count + 63) / 64);
 		const auto past_outline = any_area
 										  ? dilate(water_area, data.grid, data.width,
 													data.height, band, true)
 										  : std::vector<std::uint64_t>((count + 63) / 64);
-		for (std::size_t i = 0; i < count; ++i) {
-			if (!bit(rim, i) || bit(water_area, i) || bit(water_line, i) ||
-					(!bit(land, i) && !bit(past_outline, i)))
-				continue;
-			const int x = i % data.width, z = i / data.width;
-			if (const auto cls = nearest_land_class(
-						data.grid, data.width, data.height, x, z, band + 2))
-				changes.emplace_back(x, z, *cls);
+		for (std::size_t word = 0; word < (count + 63) / 64; ++word) {
+			const auto mapped = water_area[word] | water_line[word];
+			const auto on_square =
+					squares ? (*squares)[word] &
+									  (rim[word] | (square_reach[word] & ~enclosed[word]))
+							: std::uint64_t{0};
+			std::uint64_t cells =
+					~mapped &
+					(on_square | (rim[word] & (past_outline[word] | land[word])));
+			while (cells != 0) {
+				const auto offset = static_cast<std::size_t>(std::countr_zero(cells));
+				const auto i = word * 64 + offset;
+				cells &= cells - 1;
+				if (i >= count)
+					continue;
+				const auto x = i % data.width, z = i / data.width;
+				if ((on_square >> offset) & 1U) {
+					changes.emplace_back(x, z, LC_BUILT_UP);
+					paved.push_back(i);
+				} else if (const auto cls = nearest_land_class(
+								   data.grid, data.width, data.height, x, z, band + 2)) {
+					changes.emplace_back(x, z, *cls);
+				}
+			}
 		}
 	}
 	for (const auto &rings : pools)
 		pool_changes(data, rings, map, water_area, water_line, changes);
+	if (changes.empty())
+		return;
 	for (const auto &[x, z, cls] : changes)
 		data.grid[z][x] = cls;
+	if (terrain && !paved.empty() && terrain->size() >= data.height &&
+			std::all_of(terrain->begin(), terrain->begin() + data.height,
+					[&](const auto &row) { return row.size() >= data.width; })) {
+		std::vector<std::uint64_t> changed((count + 63) / 64), seeds((count + 63) / 64);
+		for (const auto &[x, z, cls] : changes) {
+			(void)cls;
+			set_bit(changed, z * data.width + x);
+		}
+		for (const auto i : paved)
+			set_bit(seeds, i);
+		const auto around = dilate(seeds, changed, data.width, data.height, 2 * band);
+		std::vector<std::size_t> refill_cells = std::move(paved);
+		for (std::size_t i = 0; i < count; ++i)
+			if (bit(around, i))
+				refill_cells.push_back(i);
+		std::vector<std::uint64_t> dropped((count + 63) / 64);
+		BasinBounds bounds{data.width - 1, data.height - 1, 0, 0};
+		std::vector<float> original;
+		original.reserve(refill_cells.size());
+		for (const auto i : refill_cells) {
+			set_bit(dropped, i);
+			bounds.x0 = std::min(bounds.x0, i % data.width);
+			bounds.x1 = std::max(bounds.x1, i % data.width);
+			bounds.z0 = std::min(bounds.z0, i / data.width);
+			bounds.z1 = std::max(bounds.z1, i / data.width);
+			original.push_back((*terrain)[i / data.width][i % data.width]);
+		}
+		refill_dropped_heights(*terrain, data.grid, original_water, dropped,
+				std::vector<BasinBounds>{bounds}, data.width, data.height,
+				data.cells_per_meter, blocks_per_meter);
+		const float quay_cap = static_cast<float>(8.0 * blocks_per_meter);
+		for (std::size_t k = 0; k < refill_cells.size(); ++k) {
+			const auto i = refill_cells[k];
+			if (bit(original_water, i) && std::isfinite(original[k])) {
+				auto &height = (*terrain)[i / data.width][i % data.width];
+				height = std::min(height, original[k] + quay_cap);
+			}
+		}
+	}
 	if (!changes.empty()) {
 		std::cerr << "OSM land override: " << changes.size()
 				  << " cells reclassified from ESA water to land\n";

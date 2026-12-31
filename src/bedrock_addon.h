@@ -12,6 +12,7 @@
 
 #include <nlohmann/json.hpp>
 #include "vehicle_models.h"
+#include "element_processing/fm_police.h"
 
 namespace arnis::highways::cars
 {
@@ -79,7 +80,16 @@ struct Body
 		std::optional<double> camera_radius;
 	};
 	std::optional<Ride> ride;
+	struct Part
+	{
+		std::string key;
+		vehicle_models::Look look;
+		std::string shown;
+	};
+	std::vector<Part> parts;
 };
+
+inline constexpr std::array<std::string_view, 3> PART_KEYS{"bar_off", "bar_a", "bar_b"};
 
 struct Pack
 {
@@ -102,7 +112,8 @@ std::pair<Body::Ride, nlohmann::json> pilot(
 // decides how to persist or consume the returned files.
 std::optional<Addon> vehicles(const ::arnis::highways::cars::CarNetwork *cars,
 		const ::arnis::trains::TrainRouteNetwork *trains,
-		const std::function<std::optional<int>(std::uint64_t, int, int)> &rail_y);
+		const std::function<std::optional<int>(std::uint64_t, int, int)> &rail_y,
+		const std::optional<element_processing::fm_police::Chase> &chase = std::nullopt);
 
 // The behavior-pack script keeps large numeric lists compact until a vehicle
 // needs them, matching the Rust add-on's wire representation.

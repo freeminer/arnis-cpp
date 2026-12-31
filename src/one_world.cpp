@@ -89,9 +89,10 @@ Manifest Manifest::create(const ::arnis::Args &args, double origin_lat, double o
 		const std::string &version)
 {
 	Manifest manifest;
-	manifest.version = args.seed || args.cave_seed || args.cave_datum_y
-							   ? MANIFEST_VERSION
-							   : MANIFEST_VERSION - 1;
+	manifest.version =
+			args.seed || args.cave_seed || args.cave_datum_y || args.world_border
+					? MANIFEST_VERSION
+					: MANIFEST_VERSION - 1;
 	manifest.created_with = "arnis " + version;
 	manifest.created_at = unix_now();
 	manifest.origin_lat = stable(origin_lat, 7);
@@ -105,6 +106,7 @@ Manifest Manifest::create(const ::arnis::Args &args, double origin_lat, double o
 	manifest.seed = args.seed;
 	manifest.cave_seed = args.cave_seed;
 	manifest.cave_datum_y = args.cave_datum_y;
+	manifest.world_border = args.world_border;
 	if (manifest.terrain) {
 		auto affine = elevation::ElevationAffine::whole_earth(
 				manifest.scale * manifest.height_multiplier,
@@ -541,6 +543,10 @@ std::optional<Session> prepare(const std::filesystem::path &world_dir,
 	}
 
 	args.scale = manifest->scale;
+	if (manifest->world_border && !args.world_border) {
+		std::cout << "Note: One World keeps its world border around all its areas.\n";
+		args.world_border = true;
+	}
 	if (args.seed && args.seed != manifest->seed) {
 		const auto kept = manifest->seed ? std::to_string(*manifest->seed) : "none";
 		std::cout << "Note: One World keeps the seed it was created with (" << kept
@@ -850,5 +856,32 @@ bool remember_elevation(
 		return manifest->save(run.world_dir, error);
 	}
 	return true;
+}
+
+void apply_world_border(const std::filesystem::path &world_dir, int min_x, int min_z,
+		int max_x, int max_z)
+{
+	std::string error;
+	auto manifest = Manifest::load(world_dir, &error);
+	if (!error.empty()) {
+		std::cerr << "Warning: Failed to read One World border extent: " << error << '\n';
+		return;
+	}
+	auto bounds = std::array<int, 4>{min_x, min_z, max_x, max_z};
+	if (manifest)
+		if (const auto extent = manifest->extent())
+			bounds = *extent;
+	if (!world_utils::set_world_border(
+				world_dir, bounds[0], bounds[1], bounds[2], bounds[3], &error)) {
+		std::cerr << "Warning: Failed to set the world border: " << error << '\n';
+		return;
+	}
+	if (manifest && !manifest->world_border) {
+		manifest->world_border = true;
+		if (!manifest->save(world_dir, &error))
+			std::cerr << "Warning: Failed to record the world border: " << error << '\n';
+	}
+	std::cout << "World border set around " << bounds[0] << ',' << bounds[1] << " to "
+			  << bounds[2] << ',' << bounds[3] << ".\n";
 }
 }

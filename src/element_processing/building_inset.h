@@ -44,5 +44,10 @@ std::optional<std::vector<bool>> step_plan(const std::vector<ProcessedNode> &nod
 		const std::vector<bool> &off);
 std::optional<OutlineInset> inset_planned(const std::vector<ProcessedNode> &nodes,
 		const std::vector<std::pair<int, int>> &fill, const std::vector<bool> &step);
+// Step ordinary free walls in one block and porch edges in two, while keeping
+// the porch's outer deck inside the original footprint.
+std::optional<OutlineInset> porch_inset(const std::vector<ProcessedNode> &nodes,
+		const std::vector<std::pair<int, int>> &fill, const CoordinateBitmap &footprints,
+		const std::vector<bool> &porch);
 
 } // namespace arnis::building_inset

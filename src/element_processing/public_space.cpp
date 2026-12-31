@@ -89,17 +89,15 @@ void terrace(world_editor::WorldEditor &editor, const ProcessedWay &way,
 			place == "square" || (highway == "pedestrian" && tag(way, "area") == "yes");
 	const bool surface_parking = amenity == "parking" && !way.tags.contains("building") &&
 								 parking != "multi-storey" && parking != "underground" &&
-								 parking != "rooftop" &&
-								 (!parking || parking == "surface");
+								 parking != "rooftop";
 	const bool bus_station = amenity == "bus_station";
-	if (!(plaza || surface_parking || bus_station) || !at_grade(way) ||
-			way.nodes.size() < 4 || tag(way, "area") == "no" || !args.terrain ||
-			args.one_world_enabled() || args.scale < 0.7)
-		return;
 	const auto surface = tag(way, "surface");
-	if (surface == "grass" || surface == "sand" || surface == "dirt" ||
-			surface == "ground" || surface == "unpaved" || surface == "earth" ||
-			surface == "mud")
+	const bool unpaved = surface == "grass" || surface == "sand" || surface == "dirt" ||
+						 surface == "ground" || surface == "unpaved" ||
+						 surface == "earth" || surface == "mud";
+	if (!(plaza || surface_parking || bus_station) || !at_grade(way) ||
+			way.nodes.size() < 4 || tag(way, "area") == "no" || unpaved ||
+			!args.terrain || args.one_world_enabled() || args.scale < 0.7)
 		return;
 	const auto &first = way.nodes.front();
 	const auto &last = way.nodes.back();

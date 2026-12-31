@@ -79,17 +79,20 @@ struct Skin
 
 Skin skin_for(const tags_t &tags)
 {
-	const auto color = tags.get("building:colour").empty() ? tags.get("colour")
-														   : tags.get("building:colour");
-	const bool painted = !color.empty() && color_text_to_rgb_tuple(color).has_value();
-	const auto material = tags.get("building:material").empty()
-								  ? tags.get("material")
-								  : tags.get("building:material");
-	std::string normalized = material;
+	const auto building_colour = tags.find("building:colour");
+	const auto colour =
+			building_colour != tags.end() ? building_colour : tags.find("colour");
+	const bool painted =
+			colour != tags.end() && color_text_to_rgb_tuple(colour->second).has_value();
+	const auto building_material = tags.find("building:material");
+	const auto material =
+			building_material != tags.end() ? building_material : tags.find("material");
+	std::string normalized = material == tags.end() ? std::string{} : material->second;
 	std::transform(normalized.begin(), normalized.end(), normalized.begin(),
 			[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-	const bool concrete = !painted && (material.empty() || normalized == "concrete" ||
-											  normalized == "reinforced_concrete");
+	const bool concrete =
+			!painted && (material == tags.end() || normalized == "concrete" ||
+								normalized == "reinforced_concrete");
 	return {bridge_towers::support_block(tags), concrete};
 }
 

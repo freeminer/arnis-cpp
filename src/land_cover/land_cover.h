@@ -237,5 +237,6 @@ void apply_bridge_land_cover_repair(LandCoverData &data,
 void apply_osm_land_override(LandCoverData &land_cover, std::size_t world_width,
 		std::size_t world_height, const std::vector<ProcessedElement> &elements,
 		const XZBBox &bbox, double scale, std::optional<int> channel_width_cap,
-		const CoordinateBitmap *roads_at_grade);
+		const CoordinateBitmap *roads_at_grade, std::vector<std::vector<float>> *terrain,
+		double blocks_per_meter);
 }

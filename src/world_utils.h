@@ -110,6 +110,10 @@ void remove_untouched_template_region(const std::filesystem::path &world);
 bool apply_java_world_settings(const std::filesystem::path &world, int game_type,
 		std::int64_t world_time, bool void_world, std::int32_t base_y, std::int32_t min_y,
 		MobSpawning mob_spawning, std::string *error = nullptr);
+// Set the Java world border around an inclusive generated block rectangle.
+bool set_world_border(const std::filesystem::path &world, std::int32_t min_x,
+		std::int32_t min_z, std::int32_t max_x, std::int32_t max_z,
+		std::string *error = nullptr);
 // Configure an outbreak world so its zombies survive and the game starts on Normal.
 bool start_in_survival(const std::filesystem::path &world, std::string *error = nullptr);
 // Whether the world already contains the bundled extended-height datapack.

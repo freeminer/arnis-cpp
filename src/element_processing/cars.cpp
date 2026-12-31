@@ -6,6 +6,7 @@
 #include "road_markings.h"
 #include "road_width.h"
 #include "traffic_lights.h"
+#include "fm_police.h"
 #include "train_bodies.h"
 #include "../vehicle_models.h"
 #include "../clipping.h"
@@ -759,7 +760,9 @@ CarNetwork CarNetwork::build(const std::vector<ProcessedElement> &elements, doub
 		const auto &way = *piece.way;
 		const auto highway_it = way.tags.find("highway");
 		if (highway_it == way.tags.end()) {
-			segments.emplace_back();
+			Segment empty;
+			empty.reverse = lane.reverse;
+			segments.push_back(std::move(empty));
 			continue;
 		}
 		const auto &highway = highway_it->second;
@@ -773,7 +776,9 @@ CarNetwork CarNetwork::build(const std::vector<ProcessedElement> &elements, doub
 						lane_floor(piece.lanes, lane.offset, lane.count, lane.two_way),
 						drives_on_left, built));
 		if (lane.nodes.empty()) {
-			segments.emplace_back();
+			Segment empty;
+			empty.reverse = lane.reverse;
+			segments.push_back(std::move(empty));
 			continue;
 		}
 		const auto first_id = lane.nodes.front()->id;
@@ -927,6 +932,7 @@ CarNetwork CarNetwork::build(const std::vector<ProcessedElement> &elements, doub
 		}
 		Segment segment;
 		segment.way = way.id;
+		segment.reverse = lane.reverse;
 		if (meets)
 			segment.crossing = meets->crossing;
 		segment.into_junction = is_junction(last_id) || meets;
@@ -970,6 +976,68 @@ const std::vector<std::size_t> &CarNetwork::cars_for_way(std::uint64_t way) cons
 	static const std::vector<std::size_t> empty;
 	const auto it = by_way_.find(way);
 	return it == by_way_.end() ? empty : it->second;
+}
+
+arnis::element_processing::fm_police::Roads CarNetwork::police_roads() const
+{
+	arnis::element_processing::fm_police::Roads roads;
+	roads.pre.resize(segments_.size());
+	roads.len.reserve(segments_.size());
+	roads.rev.reserve(segments_.size());
+	for (std::size_t i = 0; i < segments_.size(); ++i) {
+		const auto &segment = segments_[i];
+		const double length =
+				segment.arcs.empty() ? 0.0 : segment.arcs.back() - segment.arcs.front();
+		const double rounded = std::round(length);
+		const auto bounded =
+				std::clamp(rounded, double(std::numeric_limits<std::int32_t>::min()),
+						double(std::numeric_limits<std::int32_t>::max()));
+		roads.len.push_back(std::max(1, static_cast<std::int32_t>(bounded)));
+		roads.rev.push_back(segment.reverse);
+		for (const auto &turn : segment.next) {
+			if (turn.lane < roads.pre.size())
+				roads.pre[turn.lane].push_back(i);
+		}
+	}
+	for (auto &pre : roads.pre) {
+		std::sort(pre.begin(), pre.end());
+		pre.erase(std::unique(pre.begin(), pre.end()), pre.end());
+	}
+	return roads;
+}
+
+arnis::element_processing::fm_police::JavaSetup CarNetwork::police_setup(
+		const arnis::element_processing::fm_police::Chase &chase) const
+{
+	using namespace arnis::element_processing::fm_police;
+	constexpr double REFUGE_ROAD = 80.0;
+	const auto road = [this](double x, double z) -> std::optional<std::array<double, 3>> {
+		const Waypoint *best = nullptr;
+		double best_distance = std::numeric_limits<double>::infinity();
+		for (const auto &segment : segments_) {
+			if (!segment.carries_cars())
+				continue;
+			for (const auto &point : segment.points) {
+				const double distance = std::hypot(point.x - x, point.z - z);
+				if (distance <= REFUGE_ROAD && distance < best_distance) {
+					best = &point;
+					best_distance = distance;
+				}
+			}
+		}
+		if (!best)
+			return std::nullopt;
+		return std::array<double, 3>{
+				datapack::macro_coord(best->x), best->y, datapack::macro_coord(best->z)};
+	};
+
+	JavaSetup setup;
+	setup.size = size_;
+	setup.scale = scale_;
+	setup.geometry = java_geometry(size_);
+	setup.refuges = pick_refuges(chase.on_map, chase.spawn, road);
+	setup.roads = police_roads();
+	return setup;
 }
 
 namespace
@@ -1511,6 +1579,31 @@ std::string_view vehicle_colour(VehicleKind kind, std::uint64_t roll)
 bool is_long(VehicleKind kind)
 {
 	return kind == VehicleKind::Truck || kind == VehicleKind::Bus;
+}
+
+std::pair<double, double> driving_size(VehicleKind kind)
+{
+	switch (kind) {
+	case VehicleKind::Sedan:
+		return {4.6, 1.82};
+	case VehicleKind::Hatchback:
+		return {4.0, 1.76};
+	case VehicleKind::Estate:
+		return {4.7, 1.8};
+	case VehicleKind::Suv:
+		return {4.5, 1.86};
+	case VehicleKind::City:
+		return {3.6, 1.65};
+	case VehicleKind::Van:
+		return {4.9, 1.95};
+	case VehicleKind::Pickup:
+		return {5.3, 1.95};
+	case VehicleKind::Truck:
+		return {7.6, 2.4};
+	case VehicleKind::Bus:
+		return {10.0, 2.5};
+	}
+	return {4.6, 1.82};
 }
 
 std::pair<double, double> seat(VehicleKind kind)
@@ -2311,7 +2404,8 @@ std::vector<std::pair<std::string, std::string>> CarNetwork::datapack_functions(
 				 << distance(radius) << ",y_rotation=" << range.str() << ']';
 			return line.str();
 		};
-		for (const auto &[name, own] : {std::pair{'h', 0.0}, std::pair{'l', LONG_EXTRA}}) {
+		for (const auto &[name, own] :
+				{std::pair{'h', 0.0}, std::pair{'l', LONG_EXTRA}}) {
 			double reach = 0;
 			for (const auto &[at, radius, close] : LOOK)
 				reach = std::max(reach, at + own + LONG_EXTRA + radius);
@@ -2664,7 +2758,57 @@ nlohmann::json CarNetwork::bedrock_data() const
 							{"kinds", std::move(kind_rules)}}}};
 }
 
-std::vector<bedrock_addon::Body> CarNetwork::bedrock_bodies() const
+nlohmann::json CarNetwork::bedrock_drive(
+		const std::optional<::arnis::element_processing::fm_police::Chase> &chase) const
+{
+	const double scale = std::clamp(scale_, 0.05, 3.0);
+	const auto speed = [scale](double metres_per_second) {
+		return metres_per_second * scale / 20.0;
+	};
+	const auto kind = [this](VehicleKind vehicle) {
+		const auto [length, width] = driving_size(vehicle);
+		const double radius =
+				is_long(vehicle) ? 1.2 * length : std::max(1.05 * length, 4.0);
+		return nlohmann::json::array({length * 0.5 * size_ * 0.9,
+				width * 0.5 * size_ * 0.75, length * 0.3 * size_, radius * size_});
+	};
+	nlohmann::json kinds = nlohmann::json::object();
+	for (const auto &[vehicle, weight] : KINDS) {
+		(void)weight;
+		kinds[kind_name(vehicle)] = kind(vehicle);
+	}
+	const auto scaled = [scale](double value) { return value * scale; };
+	nlohmann::json rules{{"top", speed(27.0)}, {"reverse", speed(6.0)},
+			{"gas", 4.0 * scale / 400.0}, {"brake", 8.0 * scale / 400.0},
+			{"rgas", 2.5 * scale / 400.0}, {"hand", 9.0 * scale / 400.0},
+			{"roll", 0.3 * scale / 400.0}, {"air", 0.7 * scale / 400.0},
+			{"grip", 8.0 * scale}, {"car_grip", 10.0 * scale}, {"slide", speed(4.0)},
+			{"knock", speed(2.0)}, {"sweep_from", 0.4}, {"sweep_step", 0.95},
+			{"steer_rate", 0.16}, {"steer_back", 0.24}, {"climb", 0.25},
+			{"gravity", 0.08}, {"hint", 5}, {"tow_after", 120}, {"tow_near", 32},
+			{"kmh", 72.0 / scale},
+			{"body", nlohmann::json::array({scaled(-1.8), scaled(-0.9), 0.0, scaled(0.9),
+							 scaled(1.8)})},
+			{"body_r", scaled(1.0)},
+			{"long_body", nlohmann::json::array({scaled(-3.6), scaled(-2.4), scaled(-1.2),
+								  0.0, scaled(1.2), scaled(2.4), scaled(3.6)})},
+			{"long_body_r", scaled(1.3)}, {"person", 0.8 * scale}};
+	nlohmann::json police = nullptr;
+	if (chase) {
+		const auto setup = police_setup(*chase);
+		const double length = ::arnis::element_processing::fm_police::PROBE_LENGTH;
+		const double width = ::arnis::element_processing::fm_police::PROBE_WIDTH;
+		const nlohmann::json police_kind = nlohmann::json::array(
+				{length * 0.5 * size_ * 0.9, width * 0.5 * size_ * 0.75,
+						length * 0.3 * size_, length * 1.2 * size_});
+		police = ::arnis::element_processing::fm_police::bedrock_rules(
+				scale_, police_kind, setup.refuges, setup.roads);
+	}
+	return {{"rules", std::move(rules)}, {"kinds", std::move(kinds)},
+			{"police", std::move(police)}};
+}
+
+std::vector<bedrock_addon::Body> CarNetwork::bedrock_bodies(bool police) const
 {
 	std::vector<bedrock_addon::Body> out;
 	const auto definitions = all_bodies();
@@ -2676,6 +2820,24 @@ std::vector<bedrock_addon::Body> CarNetwork::bedrock_bodies() const
 		body.look = vehicle_models::Look::plain(std::string(vehicle_model_name(kind)),
 				colour_name(colour), std::string(colour));
 		body.size = size_;
+		out.push_back(std::move(body));
+	}
+	if (police) {
+		const auto looks = ::arnis::element_processing::fm_police::looks();
+		bedrock_addon::Body body;
+		body.name = "car_police";
+		body.fleet = bedrock_addon::Fleet::Car;
+		body.look = looks.front();
+		body.size = size_;
+		for (std::size_t i = 0; i < bedrock_addon::PART_KEYS.size(); ++i) {
+			const std::string shown =
+					i == 0 ? "!q.property('arnis:siren')"
+					: i == 1
+							? "q.property('arnis:siren') && math.mod(q.life_time, 0.6) < 0.3"
+							: "q.property('arnis:siren') && math.mod(q.life_time, 0.6) >= 0.3";
+			body.parts.push_back(
+					{std::string(bedrock_addon::PART_KEYS[i]), looks[i + 1], shown});
+		}
 		out.push_back(std::move(body));
 	}
 	return out;

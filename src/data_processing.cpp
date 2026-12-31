@@ -103,6 +103,7 @@
 #include "element_processing/kerb_strips.h"
 #include "datapack/extras.h"
 #include "element_processing/cars.h"
+#include "element_processing/fm_police.h"
 #include "element_processing/pedestrians.h"
 #include "water_probe.h"
 #include "element_processing/trains.h"
@@ -2665,6 +2666,11 @@ bool generate_world(WorldEditor &editor,
 	auto car_model_looks = java_world && extras.cars
 								   ? highways::cars::java_looks()
 								   : std::vector<vehicle_models::Look>{};
+	if (java_world && extras.police) {
+		const auto police_looks = element_processing::fm_police::looks();
+		car_model_looks.insert(
+				car_model_looks.end(), police_looks.begin(), police_looks.end());
+	}
 	if (java_world && extras.traffic_lights)
 		for (const auto *model :
 				{"signal_car_red", "signal_car_amber", "signal_car_green",
@@ -2722,7 +2728,7 @@ bool generate_world(WorldEditor &editor,
 		editor.set_start_with_map(args.map_item);
 	editor.set_map_decals(java_format);
 	const bool wants_map_item = args.map_item && java_world && !extending_world;
-	const bool place_branding = java_world && !extending_world;
+	const bool place_branding = (java_world || bedrock_world) && !extending_world;
 	int first_map_id = map_item::FIRST_MAP_ID;
 	if (java_world) {
 		if (args.one_world_run && args.one_world_run->unit) {
@@ -3003,6 +3009,12 @@ bool generate_world(WorldEditor &editor,
 	// Keep them out of the ordinary element dispatch so they cannot become walls.
 	element_processing::fm_skylights::mark_open(
 			elements, building_data.part_groups, building_data.relation_part_groups);
+	// Rust settles skylights against the complete merged source set before mode
+	// filtering. Mark the unfiltered copy too, so another skylight part is not
+	// mistaken for an enclosing building while it is used as the cover set.
+	element_processing::fm_skylights::mark_open(building_filtered_elements,
+			building_data.part_groups, building_data.relation_part_groups);
+	element_processing::fm_skylights::settle(elements, building_filtered_elements);
 	const auto skylight_outline_suppression = mode_filter::outline_suppression_for_mode(
 			building_data.outline_suppression, args.mode);
 	auto ground_skylights = element_processing::fm_skylights::take(
@@ -5929,10 +5941,21 @@ bool generate_world(WorldEditor &editor,
 	if (!building_facades::enabled())
 		mapillary::facades::finalize_displays(editor);
 	if (bedrock_world && extras.cars) {
-		auto payload = bedrock_addon::vehicles(editor.car_network.get(),
-				editor.train_network.get(), [&editor](std::uint64_t way, int x, int z) {
+		std::optional<element_processing::fm_police::Chase> chase;
+		if (extras.police) {
+			std::optional<std::pair<double, double>> spawn;
+			if (spawn_point)
+				spawn = std::pair{static_cast<double>(spawn_point->first),
+						static_cast<double>(spawn_point->second)};
+			chase = element_processing::fm_police::Chase{
+					element_processing::fm_police::refuges_on_map(elements), spawn};
+		}
+		auto payload = bedrock_addon::vehicles(
+				editor.car_network.get(), editor.train_network.get(),
+				[&editor](std::uint64_t way, int x, int z) {
 					return editor.rail_height(way, x, z);
-				});
+				},
+				chase);
 		if (payload)
 			editor.bedrock_vehicle_payload =
 					std::make_shared<const bedrock_addon::Addon>(std::move(*payload));
@@ -6003,6 +6026,9 @@ bool generate_world(WorldEditor &editor,
 			for (auto &file :
 					vehicle_models::java_pack(car_model_looks, parked_model_looks))
 				vehicle_pack.emplace_back(std::move(file.path), std::move(file.bytes));
+		if (extras.police)
+			for (auto &file : element_processing::fm_police::sound_files())
+				vehicle_pack.emplace_back(std::move(file.first), std::move(file.second));
 		if (ride_map) {
 			auto finished_rides = ride_map->finish();
 			ride_functions = datapack::ride_datapack_functions(finished_rides.rides);
@@ -6077,6 +6103,14 @@ bool generate_world(WorldEditor &editor,
 		std::string error;
 		if (!world_utils::touch_last_played(args.one_world_run->world_dir, &error))
 			std::cerr << "Warning: Failed to update LastPlayed: " << error << '\n';
+	}
+	if (args.world_border && java_world &&
+			(!args.one_world_run || !args.one_world_run->unit)) {
+		const auto border_world =
+				args.one_world_run ? args.one_world_run->world_dir : java_world_path;
+		if (!border_world.empty())
+			one_world::apply_world_border(border_world, xzbbox.min_x(), xzbbox.min_z(),
+					xzbbox.max_x(), xzbbox.max_z());
 	}
 	if (java_world && !extending_world && !java_world_path.empty()) {
 		std::string error;

@@ -150,6 +150,40 @@ bool near(const XZBBox &box, const std::array<int, 4> &bounds_)
 		   bounds_[1] <= box.max_z() && bounds_[3] >= box.min_z();
 }
 
+bool covered(const ProcessedElement &element,
+		const std::vector<std::pair<const ProcessedElement *, std::array<int, 4>>>
+				&buildings)
+{
+	const auto shape = pane(element);
+	if (!shape)
+		return false;
+	const auto &[cells, within] = *shape;
+	constexpr std::array<std::pair<int, int>, 4> neighbours = {
+			{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}};
+	std::vector<std::pair<int, int>> interior;
+	for (const auto &[x, z] : cells) {
+		if (std::all_of(neighbours.begin(), neighbours.end(), [&](const auto &offset) {
+				return cells.contains({x + offset.first, z + offset.second});
+			}))
+			interior.emplace_back(x, z);
+	}
+	if (interior.empty())
+		interior.assign(cells.begin(), cells.end());
+
+	for (const auto &[building, building_bounds] : buildings) {
+		if (!near(within, building_bounds))
+			continue;
+		const auto footprint = filled(rings(*building,
+				{ProcessedMemberRole::Outer, ProcessedMemberRole::Inner,
+						ProcessedMemberRole::Part},
+				within));
+		if (std::any_of(interior.begin(), interior.end(),
+					[&](const auto &cell) { return footprint.contains(cell); }))
+			return true;
+	}
+	return false;
+}
+
 } // namespace
 
 std::size_t CellHash::operator()(const std::pair<int, int> &cell) const noexcept
@@ -217,6 +251,45 @@ void mark_open(std::vector<ProcessedElement> &elements,
 			element.as_way().tags[std::string(TAG)] = "yes";
 		else if (element.is_relation())
 			element.as_relation().tags[std::string(TAG)] = "yes";
+	}
+}
+
+void settle(std::vector<ProcessedElement> &elements,
+		const std::vector<ProcessedElement> &added)
+{
+	for (;;) {
+		std::vector<std::size_t> marked;
+		for (std::size_t i = 0; i < elements.size(); ++i)
+			if (has_tag(elements[i].tags(), TAG))
+				marked.push_back(i);
+		if (marked.empty())
+			return;
+
+		std::vector<std::pair<const ProcessedElement *, std::array<int, 4>>> buildings;
+		const auto collect = [&](const ProcessedElement &element) {
+			if (!is_building(element))
+				return;
+			if (const auto b = bounds(element))
+				buildings.emplace_back(&element, *b);
+		};
+		for (const auto &element : elements)
+			collect(element);
+		for (const auto &element : added)
+			collect(element);
+
+		std::vector<std::size_t> lost;
+		for (const auto i : marked)
+			if (!is_skylight(elements[i].tags()) || covered(elements[i], buildings))
+				lost.push_back(i);
+		if (lost.empty())
+			return;
+		for (const auto i : lost) {
+			auto &element = elements[i];
+			if (element.is_way())
+				element.as_way().tags.erase(std::string(TAG));
+			else if (element.is_relation())
+				element.as_relation().tags.erase(std::string(TAG));
+		}
 	}
 }
 

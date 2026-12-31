@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <initializer_list>
@@ -611,6 +612,98 @@ bool apply_java_world_settings(const std::filesystem::path &world, int game_type
 				return true;
 			},
 			error);
+}
+
+bool set_world_border(const std::filesystem::path &world, std::int32_t min_x,
+		std::int32_t min_z, std::int32_t max_x, std::int32_t max_z, std::string *error)
+{
+	if (error)
+		error->clear();
+	if (min_x > max_x || min_z > max_z) {
+		if (error)
+			*error = "world border rectangle is empty";
+		return false;
+	}
+	const double left = static_cast<double>(min_x);
+	const double top = static_cast<double>(min_z);
+	const double right = static_cast<double>(max_x) + 1.0;
+	const double bottom = static_cast<double>(max_z) + 1.0;
+	const double center_x = (left + right) * 0.5;
+	const double center_z = (top + bottom) * 0.5;
+	const double size = std::max(right - left, bottom - top);
+	auto double_tag = [](std::string name, double value) {
+		Tag tag;
+		tag.type = 6;
+		tag.name = std::move(name);
+		std::memcpy(&tag.number, &value, sizeof(value));
+		return tag;
+	};
+	auto set_border = [&](Tag &data, bool modern) {
+		set_field(data, double_tag(modern ? "center_x" : "BorderCenterX", center_x));
+		set_field(data, double_tag(modern ? "center_z" : "BorderCenterZ", center_z));
+		set_field(data, double_tag(modern ? "size" : "BorderSize", size));
+		set_field(
+				data, double_tag(modern ? "lerp_target" : "BorderSizeLerpTarget", size));
+		Tag lerp_time;
+		lerp_time.type = 4;
+		lerp_time.name = modern ? "lerp_time" : "BorderSizeLerpTime";
+		lerp_time.number = 0;
+		set_field(data, std::move(lerp_time));
+	};
+
+	if (WorldLayout::of(world).kind == WorldLayout::Kind::Legacy)
+		return edit_level_dat(
+				world,
+				[&](Tag &root, std::string *why) {
+					Tag *data = field(root, "Data");
+					if (!data || data->type != 10) {
+						if (why)
+							*why = "level.dat missing Data compound";
+						return false;
+					}
+					set_border(*data, false);
+					return true;
+				},
+				error);
+
+	const auto path = WorldLayout::of(world).overworld_dir(world) / "data" / "minecraft" /
+					  "world_border.dat";
+	std::error_code ec;
+	std::filesystem::create_directories(path.parent_path(), ec);
+	if (ec) {
+		if (error)
+			*error = "failed to create " + path.parent_path().string() + ": " +
+					 ec.message();
+		return false;
+	}
+	Tag root;
+	if (std::filesystem::is_regular_file(path)) {
+		std::vector<std::uint8_t> bytes;
+		if (!read_gzip(path, bytes, error) || !NbtReader(bytes).root(root)) {
+			if (error && error->empty())
+				*error = "invalid world_border.dat NBT";
+			return false;
+		}
+	} else {
+		root = compound_tag("");
+		if (const auto version = level_data_version(world))
+			set_field(root, int_tag("DataVersion", *version));
+		set_field(root, compound_tag("data"));
+	}
+	Tag *data = field(root, "data");
+	if (!data || data->type != 10) {
+		if (error)
+			*error = "world_border.dat missing data compound";
+		return false;
+	}
+	set_border(*data, true);
+	std::vector<std::uint8_t> bytes;
+	if (!serialize(root, bytes)) {
+		if (error)
+			*error = "failed to serialize world_border.dat NBT";
+		return false;
+	}
+	return write_gzip(path, bytes, error);
 }
 
 bool start_in_survival(const std::filesystem::path &world, std::string *error)

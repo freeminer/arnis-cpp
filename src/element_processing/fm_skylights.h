@@ -37,6 +37,11 @@ bool is_skylight(const tags_t &tags);
 void mark_open(std::vector<ProcessedElement> &elements,
 		const std::unordered_map<std::uint64_t, std::uint64_t> &part_groups,
 		const std::unordered_map<std::uint64_t, std::uint64_t> &relation_part_groups);
+// Clear the ground-skylight marker when a building footprint covers the pane.
+// `added` includes other building sources, such as Overture footprints, which
+// must take part in the same overlap decision as parsed OSM buildings.
+void settle(std::vector<ProcessedElement> &elements,
+		const std::vector<ProcessedElement> &added);
 std::vector<Skylight> take(std::vector<ProcessedElement> &elements,
 		const std::function<bool(std::string_view, std::uint64_t)> &keep,
 		const XZBBox &clip);

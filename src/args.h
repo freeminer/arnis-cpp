@@ -472,6 +472,7 @@ struct Args
 		discoveries = false;
 		moving_cars = false;
 		moving_vehicles = false;
+		police_chase = false;
 		pedestrians = false;
 		rides = false;
 		mob_spawning = MobSpawning::Off;
@@ -627,6 +628,9 @@ struct Args
 	bool map_preview{false};
 	bool map_item{true};
 	bool benchmark{false};
+	// Restrict Java players to the generated rectangle with Minecraft's saved
+	// world border; One World keeps this around its complete manifest extent.
+	bool world_border{false};
 	bool voxy_lod{false};
 	bool dh_lod{false};
 	bool debug{false};
@@ -658,6 +662,8 @@ struct Args
 	bool moving_vehicles{false};
 	bool moving_cars{false};
 	bool moving_vehicles_enabled() const { return moving_vehicles || moving_cars; }
+	// Bedrock's native vehicle add-on can run the optional police chase.
+	bool police_chase{false};
 	// Java-only autonomous footway pedestrians; they share the moving-vehicle
 	// data pack and are disabled for airless bodies by body defaults.
 	bool pedestrians{false};
@@ -750,10 +756,18 @@ struct Args
 			return "world time must be between 0 and 23999";
 		if (vanilla_height && disable_height_limit)
 			return "--vanilla-height conflicts with --disable-height-limit";
+		if (world_border && !java())
+			return "--world-border applies to Java worlds only.";
 		if (static_cast<int>(bedrock) + static_cast<int>(luanti) +
 						static_cast<int>(hytale) >
 				1)
 			return "Pick one of --bedrock, --luanti and --hytale.";
+		if (police_chase && !moving_vehicles_enabled())
+			return "--police-chase needs --moving-vehicles, whose cars it chases you in.";
+		if (police_chase && !bedrock)
+			return "--police-chase is currently available only for Bedrock worlds.";
+		if (police_chase && one_world_enabled())
+			return "--police-chase is not available with --one-world yet.";
 		const std::pair<bool, const char *> java_pack_extras[]{
 				{pause_menu, "--pause-menu"},
 				{discoveries, "--discoveries"},

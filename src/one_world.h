@@ -226,4 +226,8 @@ bool record_map_item(const std::filesystem::path &world_dir, std::int32_t map_id
 		std::string *error = nullptr);
 bool remember_elevation(const RunContext &run, const ElevationAffine &elevation,
 		std::string *error = nullptr);
+// Apply --world-border around the full recorded extent, persisting the choice
+// so future areas widen it even when the flag is omitted.
+void apply_world_border(const std::filesystem::path &world_dir, int min_x, int min_z,
+		int max_x, int max_z);
 }
