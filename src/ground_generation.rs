@@ -23,9 +23,9 @@ use crate::block_definitions::{
     Block, AIR, ANDESITE, ANDESITE_SLAB, BEDROCK, BLACK_CONCRETE, BRICK, CARROTS, COARSE_DIRT,
     COBBLED_DEEPSLATE, COBBLESTONE, CRACKED_STONE_BRICKS, CYAN_TERRACOTTA, DEAD_BUSH, DIRT,
     DIRT_PATH, FARMLAND, FERN, GRASS, GRASS_BLOCK, GRAVEL, GRAY_CONCRETE, GRAY_CONCRETE_POWDER,
-    HAY_BALE, LIGHT_GRAY_CONCRETE, LIGHT_GRAY_CONCRETE_POWDER, MOSS_BLOCK, MUD, OAK_PLANKS,
-    PACKED_ICE, PODZOL, POLISHED_ANDESITE, POTATOES, RED_SAND, SAND, SANDSTONE, SMOOTH_STONE,
-    SNOW_BLOCK, STONE, STONE_BRICKS, TALL_GRASS_BOTTOM, TALL_GRASS_TOP, WATER, WHEAT,
+    HAY_BALE, LARGE_FERN_LOWER, LIGHT_GRAY_CONCRETE, LIGHT_GRAY_CONCRETE_POWDER, MOSS_BLOCK, MUD,
+    OAK_PLANKS, PACKED_ICE, PODZOL, POLISHED_ANDESITE, POTATOES, RED_SAND, SAND, SANDSTONE,
+    SMOOTH_STONE, SNOW_BLOCK, STONE, STONE_BRICKS, TALL_GRASS_BOTTOM, TALL_GRASS_TOP, WATER, WHEAT,
     WHITE_CONCRETE, YELLOW_CONCRETE,
 };
 use crate::coordinate_system::cartesian::{XZBBox, XZPoint};
@@ -62,6 +62,67 @@ const SALT_GARDEN_SWARD: u32 = 0x6A2D_E002;
 const SALT_PATIO: u32 = 0x6A2D_E003;
 /// Share of the wild sward a mown park lawn keeps, as short grass only.
 const MOWN_SWARD: f64 = 0.25;
+
+/// Keep a mown strip beside a paved circuit, as wide as half the rendered track (up to
+/// six blocks). Pit lanes only need one or two clear blocks at the edge. Follow the
+/// road stamp round bends and across way splits. Short runs of cells keep the masks
+/// local even for distant circuits or one long diagonal straight.
+pub(crate) fn raceway_runoff(
+    elements: &[crate::osm_parser::ProcessedElement],
+    world: &XZBBox,
+    scale: f64,
+) -> Option<crate::floodfill_cache::HeldColumns> {
+    use crate::element_processing::{highways::in_road_stamp, raceways};
+    use crate::floodfill_cache::{CoordinateBitmap, HeldColumns};
+    use crate::osm_parser::ProcessedElement;
+
+    let mut masks = Vec::new();
+    for element in elements {
+        let ProcessedElement::Way(way) = element else {
+            continue;
+        };
+        if way.tags.get("highway").map(String::as_str) != Some("raceway") {
+            continue;
+        }
+        let radius = if let Some(half) = raceways::runoff_half_width(way, scale) {
+            half + half.min(6)
+        } else if let Some(half) = raceways::pit_half_width(way, scale) {
+            half + ((2.0 * scale).round() as i32).clamp(1, 2)
+        } else {
+            continue;
+        };
+        for run in raceways::way_cells(way).chunks(128) {
+            let (mut x0, mut z0) = run[0];
+            let (mut x1, mut z1) = run[0];
+            for &(x, z) in run {
+                x0 = x0.min(x);
+                z0 = z0.min(z);
+                x1 = x1.max(x);
+                z1 = z1.max(z);
+            }
+            let Ok(bounds) = XZBBox::rect_from_min_max(
+                (x0 - radius).max(world.min_x()),
+                (z0 - radius).max(world.min_z()),
+                (x1 + radius).min(world.max_x()),
+                (z1 + radius).min(world.max_z()),
+            ) else {
+                continue;
+            };
+            let mut cells = CoordinateBitmap::new(&bounds);
+            for &(x, z) in run {
+                for dz in -radius..=radius {
+                    for dx in -radius..=radius {
+                        if in_road_stamp(dx, dz, radius) {
+                            cells.set(x + dx, z + dz);
+                        }
+                    }
+                }
+            }
+            masks.push(cells);
+        }
+    }
+    HeldColumns::new(masks)
+}
 
 /// Per-chunk cache of ground Y values.
 ///
@@ -664,7 +725,9 @@ pub fn generate_ground_region(
 
                         let mut water_y = 0;
                         let mut place_esa_water = false;
-                        if is_esa_water && !steep_override {
+                        // A fountain on a slope can sit several blocks below
+                        // the terrain. A second bed above it would fall into it.
+                        if is_esa_water && !steep_override && !editor.in_fountain(x, z) {
                             // Snap water to local minimum on steep terrain to compensate
                             // for ESA/DEM spatial misalignment in canyons
                             let wy = ground.water_level(coord);
@@ -1105,7 +1168,22 @@ pub fn generate_ground_region(
                                 if cropland_plot.is_some_and(|(_, top)| top != surface_block) {
                                     cropland_plot = None;
                                 }
-                                editor.set_block_if_absent_absolute(surface_block, x, ground_y, z);
+                                // Only replace the default lawn. Mapped surfaces, measured
+                                // ground, paths and the pit lane itself keep their blocks.
+                                let top = if !editor.pit_apron.is_empty()
+                                    && surface_block == GRASS_BLOCK
+                                    && editor.pit_apron.contains(&(x, z))
+                                    && survey_ground.is_none()
+                                    && !editor.is_barrier(x, z)
+                                    && !editor.on_mapped_path(x, z)
+                                    && !editor.surface_is_sealed(x, z)
+                                    && !building_footprints.contains(x, z)
+                                {
+                                    SMOOTH_STONE
+                                } else {
+                                    surface_block
+                                };
+                                editor.set_block_if_absent_absolute(top, x, ground_y, z);
                             }
 
                             // Don't place dirt/under blocks below water surfaces.
@@ -1239,6 +1317,33 @@ pub fn generate_ground_region(
                                 .map_or(2, |cache| cache.seal_depth(editor, x, z, ground_y));
                             let y_min = (ground_y - depth).max(min_y() + 1);
                             if y_min <= fill_top {
+                                // Where grading cuts through soil, face just the
+                                // exposed fill. Leave turf, markings and existing
+                                // structures at their original levels.
+                                if depth >= 3
+                                    && under_block == DIRT
+                                    && planetary_body.is_none()
+                                    && !building_footprints.contains(x, z)
+                                    && !bridge_surface.contains(x, z)
+                                    && !tunnel_footprint.contains(x, z)
+                                    && shift == 0
+                                {
+                                    if let Some(low) = road_face(editor, x, ground_y, z, top) {
+                                        let masonry = if rock == terrain_surface::Rock::Red {
+                                            rock.base()
+                                        } else {
+                                            STONE_BRICKS
+                                        };
+                                        editor.fill_column_absolute(
+                                            masonry,
+                                            x,
+                                            z,
+                                            (low + 1).max(y_min),
+                                            fill_top,
+                                            true,
+                                        );
+                                    }
+                                }
                                 // Rock faces show their bedding down the whole step.
                                 // Off Earth the column stays plain stone.
                                 if slope > 4
@@ -1840,7 +1945,9 @@ pub fn generate_ground_region(
                                 Some(ROCKY_PAVING),
                                 None,
                             );
-                    // A hedge on the paving is a barrier, not a stray bush.
+                    // Mow only grass and ferns on circuit verges. Doing it here keeps the
+                    // random draws for the rest of the meadow unchanged. A mapped hedge
+                    // or tree keeps its leaves.
                     if !editor.is_hedge(x, z)
                         && editor.check_for_block_absolute(
                             x,
@@ -1850,6 +1957,14 @@ pub fn generate_ground_region(
                             None,
                         )
                         && (stray_surface
+                            || editor.in_raceway_runoff(x, z)
+                                && editor.check_for_block_absolute(
+                                    x,
+                                    ground_y + 1,
+                                    z,
+                                    Some(&[GRASS, TALL_GRASS_BOTTOM, FERN, LARGE_FERN_LOWER]),
+                                    None,
+                                )
                             || editor.check_for_block_absolute(
                                 x,
                                 ground_y + 2,
@@ -2339,6 +2454,64 @@ const KEPT_ON_STEEP: &[Block] = &[
     swimming_pools::COPING,
     swimming_pools::LINING,
 ];
+
+/// The low edge of a short vertical cut beside an asphalt lane, or
+/// of the fill carrying it over a slope. A natural ledge, a step along
+/// the carriageway and the gap under a bridge are not retaining walls.
+fn road_face(editor: &WorldEditor, x: i32, y: i32, z: i32, top: Option<Block>) -> Option<i32> {
+    let road = match top? {
+        b if ROAD_TOPS.contains(&b) => true,
+        GRASS_BLOCK | PODZOL | COARSE_DIRT | DIRT | MOSS_BLOCK => false,
+        _ => return None,
+    };
+    if editor.on_carriageway(x, z) != road {
+        return None;
+    }
+    SIDES
+        .iter()
+        .filter_map(|&((dx, dz), _)| {
+            let (a, b) = (x + dx, z + dz);
+            if road == editor.on_carriageway(a, b) || !editor.in_bounds(a, b) {
+                return None;
+            }
+            let low = editor.get_ground_level(a, b);
+            if !(2..=6).contains(&(y - low)) {
+                return None;
+            }
+            if road {
+                if editor.is_mapped_water(a, b)
+                    || editor.check_for_block_absolute(a, low, b, Some(&[WATER]), None)
+                {
+                    return None;
+                }
+            } else if !editor.was_road_top(a, low, b)
+                && !editor.check_for_block_absolute(a, low, b, Some(ROAD_TOPS), None)
+            {
+                return None;
+            }
+            // Look one step along the bank, allowing a diagonal. A single
+            // exposed cell between two gentle steps keeps its soil. Check
+            // heights and lane masks, independent of which verge filled first.
+            let continues = [-1, 1].into_iter().any(|side| {
+                (-1..=1).any(|along| {
+                    let (u, v) = (x + side * dz + along * dx, z + side * dx + along * dz);
+                    let (p, q) = (u + dx, v + dz);
+                    if !editor.in_bounds(u, v)
+                        || !editor.in_bounds(p, q)
+                        || editor.on_carriageway(u, v) != road
+                        || editor.on_carriageway(p, q) == road
+                    {
+                        return false;
+                    }
+                    let h = editor.get_ground_level(u, v);
+                    let l = editor.get_ground_level(p, q);
+                    (h - y).abs() <= 1 && (l - low).abs() <= 1 && (2..=6).contains(&(h - l))
+                })
+            });
+            continues.then_some(low)
+        })
+        .min()
+}
 
 /// A built-up cell beside a road's asphalt is its kerb: one row of plain stone along the street,
 /// so the mixed paving behind it reads as a pavement.
@@ -3018,6 +3191,147 @@ pub(crate) fn patch_noise(x: i32, z: i32, scale: i32, salt: u32) -> f64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn raceway_runoff_follows_track_width_scale_and_surface() {
+        use crate::element_processing::building_test_support::rect_way;
+        use crate::osm_parser::ProcessedElement;
+        let world = XZBBox::rect_from_min_max(-160, -32, 160, 32).unwrap();
+        let mut line = rect_way(
+            1,
+            -180,
+            0,
+            180,
+            0,
+            &[("highway", "raceway"), ("sport", "motor")],
+        );
+        line.nodes.truncate(2);
+        let band = |way, scale| raceway_runoff(&[ProcessedElement::Way(way)], &world, scale);
+        for (scale, edge) in [(0.5, 6), (1.0, 12)] {
+            let mask = band(line.clone(), scale).unwrap();
+            for x in -160..=160 {
+                assert!(mask.contains(x, edge));
+                assert!(mask.contains(x, -edge));
+                assert!(!mask.contains(x, edge + 1));
+            }
+            assert!(!mask.contains(-161, 0));
+        }
+        line.tags.insert("width".to_string(), "8".to_string());
+        let narrow = band(line.clone(), 1.0).unwrap();
+        assert!(narrow.contains(0, 8));
+        assert!(!narrow.contains(0, 9));
+        let mut pit = line.clone();
+        pit.tags.insert("raceway".into(), "pit_lane".into());
+        for (scale, edge) in [(0.5, 3), (1.0, 6), (2.0, 6)] {
+            let mask = band(pit.clone(), scale).unwrap();
+            assert!(mask.contains(0, edge));
+            assert!(!mask.contains(0, edge + 1));
+        }
+        pit.tags.insert("surface".into(), "dirt".into());
+        assert!(band(pit, 1.0).is_none());
+        for (tag, value) in [
+            ("highway", "primary"),
+            ("sport", "karting"),
+            ("location", "indoor"),
+            ("surface", "dirt"),
+            ("bridge", "yes"),
+            ("tunnel", "yes"),
+            ("area", "yes"),
+        ] {
+            let mut other = line.clone();
+            other.tags.insert(tag.to_string(), value.to_string());
+            assert!(band(other, 1.0).is_none(), "{tag}={value}");
+        }
+    }
+
+    #[test]
+    fn raceway_verges_mow_the_sward_but_keep_mapped_trees_and_hedges() {
+        use crate::block_definitions::OAK_LEAVES;
+        use crate::element_processing::building_test_support::{
+            flat_ground_args, rect_way, test_editor,
+        };
+        use crate::element_processing::bush::{place_bush, BushKind};
+        use crate::element_processing::landuse::generate_landuse;
+        use crate::element_processing::tree::{Tree, TreeType};
+        use crate::floodfill_cache::{CoordinateBitmap, FloodFillCache};
+        use crate::osm_parser::ProcessedElement;
+        use std::sync::Arc;
+
+        let world = XZBBox::rect_from_min_max(0, 0, 63, 63).unwrap();
+        let args = flat_ground_args();
+        let mut editor = test_editor(&world);
+        let ground = Ground::new_flat(0);
+        editor.set_ground(Arc::new(ground.clone()));
+        let mut track = rect_way(
+            1,
+            0,
+            32,
+            63,
+            32,
+            &[("highway", "raceway"), ("sport", "motor")],
+        );
+        track.nodes.truncate(2);
+        editor.raceway_runoff =
+            raceway_runoff(&[ProcessedElement::Way(track)], &world, 1.0).map(Arc::new);
+        let empty = CoordinateBitmap::new_empty();
+        let bridges = BridgeSurfaceMap::empty();
+        generate_landuse(
+            &mut editor,
+            &rect_way(2, 1, 1, 29, 61, &[("landuse", "grass")]),
+            &args,
+            &FloodFillCache::new(),
+            &empty,
+            &empty,
+            &bridges,
+        );
+        for x in 30..=62 {
+            editor.set_block(GRASS_BLOCK, x, 0, 40, None, None);
+        }
+        editor.set_block(TALL_GRASS_BOTTOM, 31, 1, 40, None, None);
+        editor.set_block(TALL_GRASS_TOP, 31, 2, 40, None, None);
+        editor.set_block(OAK_LEAVES, 34, 1, 40, None, None);
+        editor.register_hedge(34, 40);
+        place_bush(&mut editor, 37, 40, BushKind::Wild);
+        for (x, mapped) in [(41, false), (54, true)] {
+            Tree::create_of_type(
+                &mut editor,
+                (x, 1, 40),
+                TreeType::Oak,
+                None,
+                None,
+                mapped,
+                false,
+            );
+        }
+        generate_ground_region(
+            &mut editor,
+            &ground,
+            &args,
+            &world,
+            &empty,
+            &empty,
+            &bridges,
+            0,
+            63,
+            0,
+            63,
+            false,
+        );
+        for x in 4..26 {
+            for z in 39..=44 {
+                assert!(editor.check_for_block(x, 0, z, Some(&[GRASS_BLOCK])));
+                assert!(!editor.check_for_block(x, 1, z, Some(LOOSE_PLANTS)));
+                assert!(!editor.check_for_block(x, 2, z, Some(LOOSE_PLANTS)));
+            }
+        }
+        assert!((4..26).any(|x| editor.check_for_block(x, 1, 50, Some(&[GRASS]))));
+        assert!(!editor.check_for_block(31, 1, 40, Some(LOOSE_PLANTS)));
+        assert!(!editor.check_for_block(31, 2, 40, Some(LOOSE_PLANTS)));
+        assert!(editor.check_for_block(34, 1, 40, Some(&[OAK_LEAVES])));
+        assert!(!editor.check_for_block(37, 1, 40, Some(LOOSE_PLANTS)));
+        assert!(!editor.check_for_block(41, 1, 40, Some(WOOD)));
+        assert!(editor.check_for_block(54, 1, 40, Some(WOOD)));
+    }
+
     fn street_editor(bbox: &XZBBox) -> WorldEditor<'_> {
         use crate::coordinate_system::geographic::LLBBox;
         let llbbox = LLBBox::new(41.0, -87.0, 41.01, -86.99).unwrap();
@@ -3182,6 +3496,45 @@ mod tests {
         // Track keeps its grade.
         assert!(!shift_column(&mut e, 4, 1, 0, -1));
         assert_eq!(e.get_block_absolute(4, 2, 0), Some(RAIL));
+    }
+
+    #[test]
+    fn only_a_short_soil_face_beside_an_actual_lane_gets_masonry() {
+        use crate::element_processing::building_test_support::test_editor;
+        use crate::floodfill_cache::CoordinateBitmap;
+        let bounds = XZBBox::rect_from_min_max(0, 0, 20, 20).unwrap();
+        let mut editor = test_editor(&bounds);
+        let mut lanes = CoordinateBitmap::new(&bounds);
+        for z in 2..18 {
+            lanes.set(10, z);
+        }
+        editor.set_carriageway(std::sync::Arc::new(lanes));
+        let bank = |e: &WorldEditor, y| road_face(e, 11, y, 10, Some(GRASS_BLOCK));
+        assert_eq!(bank(&editor, 3), None, "no road built");
+        editor.set_block_absolute(CYAN_TERRACOTTA, 10, 0, 10, None, None);
+        assert_eq!(bank(&editor, 2), None, "isolated spot");
+        editor.register_road_surface_y(11, 9, 2);
+        assert_eq!(bank(&editor, 2), Some(0));
+        assert_eq!(bank(&editor, 1), None, "a single step has no exposed fill");
+        assert_eq!(bank(&editor, 8), None, "a cliff");
+        assert_eq!(road_face(&editor, 11, 3, 10, Some(WATER)), None);
+        assert_eq!(road_face(&editor, 11, 3, 10, Some(SAND)), None);
+        assert_eq!(
+            road_face(&editor, 11, 3, 11, Some(GRASS_BLOCK)),
+            None,
+            "only diagonal"
+        );
+        editor.register_road_surface_y(10, 10, 3);
+        editor.register_road_surface_y(10, 11, 3);
+        editor.register_road_surface_y(9, 10, 2);
+        let fill = |e: &WorldEditor| road_face(e, 10, 3, 10, Some(GRAY_CONCRETE_POWDER));
+        assert_eq!(fill(&editor), Some(0));
+        editor.set_block_absolute(WATER, 11, 0, 10, None, None);
+        assert_eq!(
+            fill(&editor),
+            None,
+            "no wall along the water or across lanes"
+        );
     }
 
     #[test]
@@ -4142,6 +4495,50 @@ mod tests {
                     "mapped {mapped}: the flat at x={x} keeps a two-block bed"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn the_uphill_side_of_a_fountain_keeps_a_single_water_surface() {
+        use crate::floodfill_cache::CoordinateBitmap;
+        use clap::Parser;
+        let bbox = XZBBox::rect_from_min_max(0, 0, 63, 63).unwrap();
+        let args = Args::parse_from(["arnis", "--bbox", "1,2,3,4"]);
+        let ground = crate::ground::Ground::new_elevation_test(
+            vec![(0..64).map(|x| if x >= 30 { 12.0 } else { 10.0 }).collect(); 64],
+            64,
+            64,
+        );
+        let mut editor = garden_editor(&bbox, &[]);
+        editor.set_ground(std::sync::Arc::new(ground.clone()));
+        let cells: Vec<_> = (10..35)
+            .flat_map(|z| (10..50).map(move |x| (x, z)))
+            .collect();
+        let base = editor.get_ground_level(10, 12);
+        assert_eq!(editor.get_ground_level(46, 12), base + 2);
+        crate::structures::fountain::place_area(&mut editor, &Default::default(), &cells);
+        let empty = CoordinateBitmap::new_empty();
+        generate_ground_region(
+            &mut editor,
+            &ground,
+            &args,
+            &bbox,
+            &empty,
+            &empty,
+            &BridgeSurfaceMap::empty(),
+            0,
+            63,
+            0,
+            63,
+            false,
+        );
+        assert_eq!(
+            editor.get_block_absolute(46, base - 1, 12),
+            Some(SMOOTH_STONE)
+        );
+        assert_eq!(editor.get_block_absolute(46, base, 12), Some(WATER));
+        for h in 1..=2 {
+            assert!(!editor.block_exists_absolute(46, base + h, 12));
         }
     }
 

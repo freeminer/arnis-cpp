@@ -8,11 +8,11 @@ use crate::args::Args;
 use crate::coordinate_system::cartesian::XZBBox;
 use crate::coordinate_system::geographic::LLBBox;
 use crate::landmarks::{self, quarter_turns, LandmarkPrescan};
-use crate::models_3d::catalogue::client::{
+use crate::models_3d::decisions::Decisions;
+use crate::models_3d::download::{
     budget_for, fetch_listed, held, Format, Host, Listed, Miss, Rules,
 };
-use crate::models_3d::catalogue::decisions::Decisions;
-use crate::models_3d::catalogue::index::shown;
+use crate::models_3d::published::shown;
 use crate::osm_parser::ProcessedElement;
 use crate::structures::schematic::{DrawingPalette, MAX_DRAWN_VOLUME};
 use colored::Colorize;
@@ -52,7 +52,6 @@ fn file_rules(bytes: u64, format: &'static Format) -> Rules<'static> {
         head: None,
         gap: list::GAP,
         end: None,
-        tallied: false,
         agent: Some(list::agent()),
     }
 }
@@ -104,20 +103,19 @@ fn fetch_file(dir: &Path, file: &Listed, rules: &Rules) -> Result<Vec<u8>, Strin
         Miss::Offline => "it is not in the cache and the run is offline".to_string(),
         Miss::HostDown => "the entries' host failed earlier in this run".to_string(),
         Miss::Changed => "the file at its address is not the one listed".to_string(),
-        Miss::OutOfTime(_) => "this run's time for downloads is spent".to_string(),
+        Miss::OutOfTime => "this run's time for downloads is spent".to_string(),
         Miss::Fetch(e) => e.to_string(),
     })
 }
 
 /// Whether this run places drawings: it reads the entries and places landmarks.
 pub(super) fn placed(args: &Args) -> bool {
-    super::active(args) && landmarks::placed(args) && args.scale == 1.0
+    super::active(args) && landmarks::placed(args)
 }
 
 /// Why a drawing does not go into a world that is no world for it: nothing failed.
-const UNFIT: [&str; 3] = [
+const UNFIT: [&str; 2] = [
     "landmarks are off",
-    "the world is not at one block a metre",
     "it is drawn for another turn of the world",
 ];
 
@@ -177,7 +175,6 @@ pub fn prescan(
     let fetch_relief =
         |e: &Entry, r: &list::Variant| fetch_relief(&dir, e, r, &file_rules(r.bytes, &RELIEF));
     let job = whole::take().and_then(|kept| Job::of(kept, args));
-    let catalogue = std::cell::LazyCell::new(crate::models_3d::catalogue::listed);
     let world = World {
         elements,
         llbbox,
@@ -185,7 +182,6 @@ pub fn prescan(
         outlines,
         args,
         ground,
-        catalogued: &|kind, id| (*catalogue)(kind, id),
         job: job.as_ref(),
     };
     let fetches = Fetches {
@@ -212,8 +208,6 @@ struct World<'a> {
     outlines: &'a HashSet<ElementKey>,
     args: &'a Args,
     ground: &'a dyn Fn(i32, i32) -> i32,
-    /// Whether a model of the catalogue replaces an element.
-    catalogued: &'a dyn Fn(&str, u64) -> bool,
     /// In a piece of a job, the replaced elements as the job's single run holds them.
     job: Option<&'a Job>,
 }
@@ -422,6 +416,8 @@ fn group_of<'a>(
 ) -> Option<Vec<Member<'a>>> {
     let member = |entry: &'a Entry, drawing: &'a list::Drawing| {
         let at = landmarks::drawn_at(entry.lat, entry.lon, llbbox, args, drawing.turn)?;
+        // Touching boxes and their shared turn are in the files' one-metre grid.
+        let at = (at.0 / args.scale, at.1 / args.scale);
         Some(Member { entry, drawing, at })
     };
     let Some(own) = member(entry, drawing) else {
@@ -510,8 +506,8 @@ fn turned_by(degrees: f64) -> String {
 }
 
 /// Whether a downloaded 3D model may stand for `e`.
-fn modelled(e: &ProcessedElement, world: &World) -> bool {
-    crate::models_3d::may_replace(e.tags()) || (world.catalogued)(e.kind(), e.id())
+fn modelled(e: &ProcessedElement) -> bool {
+    crate::models_3d::may_replace(e.tags())
 }
 
 /// Fetches `drawing` and judges it for this world, on `ground` unless another piece did; turned
@@ -548,7 +544,7 @@ fn judge(
     let credits = format!(" from its building entry{moved}{}", credits(entry));
     let drawing = landmarks::Drawing {
         id: &entry.id,
-        modelled: &|e| modelled(e, world),
+        modelled: &modelled,
         name: &entry.name,
         credits: &credits,
         replaces: &entry.replaces,
@@ -582,7 +578,7 @@ fn models_from_afar(
     let mut others = world
         .elements
         .iter()
-        .filter(|e| modelled(e, world) && !entry.replaces.contains(&(e.kind(), e.id())));
+        .filter(|e| modelled(e) && !entry.replaces.contains(&(e.kind(), e.id())));
     let decided = job.get(&format!("entry/{}", entry.id));
     if others.next().is_none()
         || !placed(world.args)
@@ -621,13 +617,10 @@ fn draw(
     let args = world.args;
     // Before anything is fetched: a world the drawing cannot go into asks for nothing.
     if !placed(args) {
-        return Err(match args.scale == 1.0 {
-            true => UNFIT[0].to_string(),
-            false => UNFIT[1].to_string(),
-        });
+        return Err(UNFIT[0].to_string());
     }
     if !drawing.fits(args.rotation) {
-        return Err(UNFIT[2].to_string());
+        return Err(UNFIT[1].to_string());
     }
     // What the list says of its blocks spares the download; the file is checked all the same.
     let available = landmarks::drawing_palette(args);
@@ -775,7 +768,8 @@ fn lay_relief(
         return Err("its drawing stands in another piece of this world".to_string());
     }
     // Before anything is fetched: a world the relief cannot go into asks for nothing.
-    if !placed(args) {
+    // A relief matches specific wall widths and floor courses, unlike a complete drawing.
+    if !placed(args) || args.scale != 1.0 {
         return Err(match args.scale == 1.0 {
             true => UNFIT[0].to_string(),
             false => "it is laid only at one block a metre".to_string(),
@@ -836,7 +830,7 @@ fn lay_relief(
         let plan = std::panic::catch_unwind(|| Plan::new(read, &floats, &nodes, ring))
             .map_err(|_| "it could not be laid here".to_string())??;
         if let Some(ground) = ground {
-            plan.ground_holds(ground)?;
+            plan.ground_holds(ground, args.scale)?;
         }
         Ok((ring_id, plan))
     };

@@ -10,10 +10,10 @@ use crate::decals::region::SignRegion;
 use crate::decals::{pictograms, DecalKey, DecalRegistry, ShieldStyle, TextStyle, TrafficSign};
 use crate::element_processing::building_facade::FacadeAnchor;
 use crate::element_processing::buildings::is_underground_building;
+use crate::element_processing::get_nearest_road_block;
 use crate::element_processing::highways::{
     highway_block_range, is_carriageway, surface_highway_type,
 };
-use crate::element_processing::{get_nearest_non_road_block, get_nearest_road_block};
 use crate::floodfill_cache::{BuildingFootprintBitmap, RoadMaskBitmap};
 use crate::osm_parser::{ProcessedElement, ProcessedNode, ProcessedWay};
 use crate::world_editor::WorldEditor;
@@ -55,6 +55,7 @@ pub struct SignageContext {
     pub registry: DecalRegistry,
     pub level: SignageLevel,
     pub region: SignRegion,
+    drives_on_left: bool,
     pub intersections: IntersectionIndex,
     /// Node id -> which way its stop, give-way or crossing sign faces.
     pub node_headings: HashMap<u64, NodeSignHeading>,
@@ -83,6 +84,7 @@ impl SignageContext {
             registry: DecalRegistry::from_keys(keys.into_iter().collect()),
             level: SignageLevel::Basic,
             region: SignRegion::Germanic,
+            drives_on_left: false,
             intersections: IntersectionIndex::new(),
             node_headings: HashMap::new(),
             crossing_rails: HashMap::new(),
@@ -101,6 +103,15 @@ impl SignageContext {
 
     fn has(&self, key: &DecalKey) -> bool {
         self.registry.contains(key)
+    }
+
+    /// Unit vector to the kerb that traffic travelling along this road keeps to.
+    fn kerb_side(&self, (dx, dz): (f64, f64)) -> (f64, f64) {
+        if self.drives_on_left {
+            (dz, -dx)
+        } else {
+            (-dz, dx)
+        }
     }
 
     /// Records one placed sign of `kind` at an absolute position.
@@ -1024,11 +1035,8 @@ pub fn build_context(
     piste_region: SignRegion,
     guide_style: crate::element_processing::guide_signs::Style,
     bounds: &crate::coordinate_system::cartesian::XZBBox,
-) -> Option<SignageContext> {
+) -> Result<SignageContext, String> {
     let level = args.signage;
-    if !level.enabled() {
-        return None;
-    }
     let lat = (llbbox.min().lat() + llbbox.max().lat()) / 2.0;
     let lon = (llbbox.min().lng() + llbbox.max().lng()) / 2.0;
     let region = SignRegion::detect(lat, lon);
@@ -1058,17 +1066,18 @@ pub fn build_context(
     for post in intersections.values() {
         for blade in &post.blades {
             keys.insert(DecalKey::text(
-                TextStyle::StreetName(region.blade_style()),
+                TextStyle::StreetName(region),
                 &blade.name,
                 1,
             ));
         }
     }
 
-    Some(SignageContext {
-        registry: DecalRegistry::from_keys_starting_at(keys, first_map_id),
+    Ok(SignageContext {
+        registry: DecalRegistry::from_keys_starting_at(keys, first_map_id)?,
         level,
         region,
+        drives_on_left: guide_style.drives_on_left(),
         intersections,
         node_headings,
         crossing_rails,
@@ -1107,22 +1116,79 @@ pub(crate) fn opposite(facing: i8) -> i8 {
     }
 }
 
-/// Facings whose axis is perpendicular to a street direction (the pair a blade shows on).
-fn blade_facings(dir: (f64, f64)) -> (i8, i8) {
-    if dir.0.abs() >= dir.1.abs() {
-        (2, 3)
-    } else {
-        (4, 5)
-    }
-}
-
-/// Places a thin sign post: wall blocks from `base + 1` up to `base + height`. Only writes
-/// into free cells; returns true if the top cell was placed (or already solid).
-/// Shaft height shared by every sign post: two wall blocks, heads start above them.
+/// Height of the shaft below each sign, in blocks.
 const POST_SHAFT: i32 = 2;
 
-/// Two walls plus a full-block head, whose Y is returned. A frame hangs on the face of its
-/// cell, so a thin head would leave the sign floating.
+/// One-sided signs can sit on a thin, opaque plate. An open trapdoor sits
+/// on the edge opposite its facing, flush with the fixed map frame. The
+/// metal post extends to that same edge all the way to the ground.
+fn road_sign_post(
+    editor: &mut WorldEditor,
+    x: i32,
+    base: i32,
+    z: i32,
+    facings: &[i8],
+    key: &DecalKey,
+) -> Option<i32> {
+    use super::buildings::cached_prop_block;
+    let y = base + POST_SHAFT + 1;
+    if !facings
+        .iter()
+        .all(|&f| editor.decal_panel_fits(x, y, z, f, key))
+    {
+        return None;
+    }
+    let &[facing] = facings else {
+        return traffic_sign_post(editor, x, base, z);
+    };
+    // Keep a solid backing at rail crossings and next to structures or
+    // potential redstone power. The space below is reserved for the post.
+    let adjacent = [(0, 1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)];
+    if matches!(key, DecalKey::Traffic(TrafficSign::LevelCrossing))
+        || adjacent.iter().any(|&(dx, dy, dz)| {
+            editor
+                .get_block_absolute(x + dx, y + dy, z + dz)
+                .is_some_and(|b| b != AIR)
+        })
+    {
+        return traffic_sign_post(editor, x, base, z);
+    }
+    if !free_for_post(editor, x, base, z, POST_SHAFT + 1) {
+        return None;
+    }
+    let (front, back) = match facing {
+        2 => ("north", "south"),
+        3 => ("south", "north"),
+        4 => ("west", "east"),
+        5 => ("east", "west"),
+        _ => return None,
+    };
+    for dy in 1..=POST_SHAFT {
+        editor.set_block_with_properties_absolute(
+            cached_prop_block(IRON_BARS, &[(front, "true")]),
+            x,
+            base + dy,
+            z,
+            None,
+            None,
+        );
+    }
+    editor
+        .try_set_block_with_properties_absolute(
+            cached_prop_block(
+                PALE_OAK_TRAPDOOR,
+                &[("facing", back), ("open", "true"), ("half", "bottom")],
+            ),
+            x,
+            y,
+            z,
+            None,
+            None,
+        )
+        .then_some(y)
+}
+
+/// A post read on several sides needs a backing that reaches all those faces.
 fn traffic_sign_post(editor: &mut WorldEditor, x: i32, base: i32, z: i32) -> Option<i32> {
     if !free_for_post(editor, x, base, z, POST_SHAFT + 1) {
         return None;
@@ -1138,7 +1204,7 @@ fn traffic_sign_post(editor: &mut WorldEditor, x: i32, base: i32, z: i32) -> Opt
         .then_some(head)
 }
 
-/// Two walls plus one row per blade, slab on top. Returns the lowest blade row.
+/// A narrow shaft plus one row per blade, slab on top. Returns the lowest blade row.
 fn street_name_post(
     editor: &mut WorldEditor,
     x: i32,
@@ -1151,7 +1217,7 @@ fn street_name_post(
         return None;
     }
     for dy in 1..=POST_SHAFT {
-        editor.set_block_absolute(STONE_BRICK_WALL, x, base + dy, z, None, None);
+        editor.set_block_absolute(IRON_BARS, x, base + dy, z, None, None);
     }
     let first = base + POST_SHAFT + 1;
     for level in 0..levels {
@@ -1177,8 +1243,12 @@ fn is_see_through(block: Block) -> bool {
 
 /// Empty cells with no frame in them. A frame is an entity, so the cell reads as empty.
 fn free_for_post(editor: &WorldEditor, x: i32, base: i32, z: i32, height: i32) -> bool {
+    if !editor.in_bounds(x, z) || base + height > crate::world_editor::world_max_y() {
+        return false;
+    }
     (1..=height).all(|dy| {
         !editor.cell_has_frame(x, base + dy, z)
+            && !super::doors::obstructs_door(editor, x, base + dy, z)
             && editor
                 .get_block_absolute(x, base + dy, z)
                 .is_none_or(|b| b == AIR)
@@ -1813,7 +1883,8 @@ fn place_roadside_sign(
     // that is off every road's paving, parking rows included, here or a few cells on along
     // the road where a side street or its parking rows fill the kerb; or else the first
     // free one here.
-    let (px, pz) = kerb_side(ctx.region, (dx, dz));
+    let facing = facing_for_dir(-dx, -dz);
+    let (px, pz) = ctx.kerb_side((dx, dz));
     let free_beside = |(cx, cz): (i32, i32)| -> Vec<(i32, i32, i32)> {
         (0..5)
             .map(|k| {
@@ -1824,7 +1895,10 @@ fn place_roadside_sign(
                 )
             })
             .filter_map(|(sx, sz)| {
-                post_ground(editor, footprints, sx, sz, POST_SHAFT + 1).map(|g| (sx, sz, g))
+                let g = post_ground(editor, footprints, sx, sz, POST_SHAFT + 1)?;
+                editor
+                    .decal_panel_fits(sx, g + POST_SHAFT + 1, sz, facing, key)
+                    .then_some((sx, sz, g))
             })
             .collect()
     };
@@ -1847,14 +1921,18 @@ fn place_roadside_sign(
     else {
         return;
     };
-    let Some(head) = traffic_sign_post(editor, sx, ground, sz) else {
+    let Some(head) = road_sign_post(editor, sx, ground, sz, &[facing], key) else {
         return;
     };
-    // Face against the direction of travel so approaching drivers read it.
-    let facing = facing_for_dir(-dx, -dz);
     if editor.place_decal(sx, head, sz, facing, key) {
         ctx.note(kind, sx, head, sz);
     }
+}
+
+/// Snap both directions of one street to the same axis. At exactly 45°
+/// break ties by slope so perpendicular streets still get different faces.
+fn blade_along_x((dx, dz): (f64, f64)) -> bool {
+    dx.abs() > dz.abs() || (dx.abs() == dz.abs() && dx * dz >= 0.0)
 }
 
 /// Street name blades on a post at a corner of the intersection.
@@ -1866,13 +1944,34 @@ fn place_street_name_post(
     post: &IntersectionPost,
     footprints: &BuildingFootprintBitmap,
 ) {
-    let style = ctx.region.blade_style();
+    // Two perpendicular streets share a row. A third name, or two streets
+    // running on the same axis, need another row on the post.
+    let style = TextStyle::StreetName(ctx.region);
+    let mut signs = Vec::with_capacity(post.blades.len());
+    let (mut x_rows, mut z_rows) = (0, 0);
+    for blade in &post.blades {
+        let key = DecalKey::text(style, &blade.name, 1);
+        if !ctx.has(&key) {
+            continue;
+        }
+        let (row, faces) = if blade_along_x(blade.dir) {
+            (&mut x_rows, [2, 3])
+        } else {
+            (&mut z_rows, [4, 5])
+        };
+        signs.push((*row, faces, key));
+        *row += 1;
+    }
+    let levels = x_rows.max(z_rows);
+    if levels == 0 {
+        return;
+    }
     let widest = post.blades.iter().map(|b| b.half_width).max().unwrap_or(1);
     // Kerb distance per axis: streets running north-south take up x, east-west ones z.
     let width_along = |axis_x: bool| {
         post.blades
             .iter()
-            .filter(|b| (b.dir.1.abs() > b.dir.0.abs()) == axis_x)
+            .filter(|b| blade_along_x(b.dir) != axis_x)
             .map(|b| b.half_width)
             .max()
             .unwrap_or(widest)
@@ -1899,39 +1998,26 @@ fn place_street_name_post(
         })
         .map(|(dx, dz)| (node.x + dx, node.z + dz))
         .find_map(|(px, pz)| {
-            post_ground(editor, footprints, px, pz, POST_SHAFT + 2).map(|g| (px, pz, g))
+            // The maps sit in the cells beside the post. At a wall, on a
+            // slope or at the edge of a world, the post alone can still fit.
+            let g = post_ground(editor, footprints, px, pz, POST_SHAFT + levels)?;
+            let clear = signs.iter().all(|(level, faces, key)| {
+                let y = g + POST_SHAFT + 1 + level;
+                faces
+                    .iter()
+                    .all(|&f| editor.decal_panel_fits(px, y, pz, f, key))
+            });
+            clear.then_some((px, pz, g))
         })
     else {
         return;
     };
-    // Lay blades out first to fix the post height. Two streets share one slab.
-    let mut rows: Vec<Vec<(&Blade, i8, i8)>> = Vec::new();
-    for blade in &post.blades {
-        if !ctx.has(&DecalKey::text(
-            TextStyle::StreetName(style),
-            &blade.name,
-            1,
-        )) {
-            continue;
-        }
-        let (fa, fb) = blade_facings(blade.dir);
-        match rows.iter_mut().find(|r| r.iter().all(|(_, a, _)| *a != fa)) {
-            Some(row) => row.push((blade, fa, fb)),
-            None => rows.push(vec![(blade, fa, fb)]),
-        }
-    }
-    if rows.is_empty() {
-        return;
-    }
-    let Some(first) = street_name_post(editor, px, ground, pz, rows.len() as i32) else {
+    let Some(first) = street_name_post(editor, px, ground, pz, levels) else {
         return;
     };
-    for (level, row) in rows.iter().enumerate() {
-        let y = first + level as i32;
-        for (blade, fa, fb) in row {
-            let key = DecalKey::text(TextStyle::StreetName(style), &blade.name, 1);
-            editor.place_decal(px, y, pz, *fa, &key);
-            editor.place_decal(px, y, pz, *fb, &key);
+    for (level, faces, key) in signs {
+        for facing in faces {
+            editor.place_decal(px, first + level, pz, facing, &key);
         }
     }
     ctx.note("street name posts", px, first, pz);
@@ -1970,24 +2056,20 @@ pub fn generate_highway_node_signage(
         return;
     }
     // With a known heading the post stands past the kerb that traffic keeps to.
-    let kerb = heading.and_then(|h| kerb_beside(editor, &ctx, x, z, h, footprints));
+    let kerb = heading.and_then(|h| kerb_beside(editor, &ctx, x, z, h, footprints, &key));
     let (px, pz) = match kerb {
         Some(p) => p,
         // The node sits on the road; the post goes to the nearest cell off it, past the
         // parking rows as well as the lanes.
         None if editor.on_carriageway(x, z) || road_mask.contains(x, z) => {
-            match get_nearest_non_road_block(x, z, 10, road_mask) {
+            match nearest_post_off_road(editor, footprints, road_mask, x, z, 10) {
                 Some(p) => p,
                 None => return,
             }
         }
         None => (x, z),
     };
-    let ground = editor.get_absolute_y(px, 0, pz);
-    if editor.is_lc_water(px, pz) {
-        return;
-    }
-    let Some(head) = traffic_sign_post(editor, px, ground, pz) else {
+    let Some(ground) = post_ground(editor, footprints, px, pz, POST_SHAFT + 1) else {
         return;
     };
     let facings = match heading {
@@ -2005,6 +2087,9 @@ pub fn generate_highway_node_signage(
             Some((rx, rz)) => facing_for_dir((rx - x) as f64, (rz - z) as f64),
             None => 3,
         }],
+    };
+    let Some(head) = road_sign_post(editor, px, ground, pz, &facings, &key) else {
+        return;
     };
     let mut placed = false;
     for facing in facings {
@@ -2051,8 +2136,13 @@ fn crossing_posts(
                     ctx,
                     ox,
                     oz,
-                    NodeSignHeading { dir: d, ..h },
+                    NodeSignHeading {
+                        dir: d,
+                        both_ways: false,
+                        ..h
+                    },
                     footprints,
+                    key,
                 )
                 .filter(|&(cx, cz)| clear(cx, cz))
             });
@@ -2083,7 +2173,7 @@ fn crossing_posts(
     }
     for ((px, pz), facing) in posts {
         let ground = editor.get_absolute_y(px, 0, pz);
-        if let Some(head) = traffic_sign_post(editor, px, ground, pz) {
+        if let Some(head) = road_sign_post(editor, px, ground, pz, &[facing], key) {
             if editor.place_decal(px, head, pz, facing, key) {
                 ctx.note("stop/give-way/crossing signs", px, head, pz);
             }
@@ -2099,8 +2189,9 @@ fn kerb_beside(
     z: i32,
     heading: NodeSignHeading,
     footprints: &BuildingFootprintBitmap,
+    key: &DecalKey,
 ) -> Option<(i32, i32)> {
-    let (sx, sz) = kerb_side(ctx.region, heading.dir);
+    let (sx, sz) = ctx.kerb_side(heading.dir);
     let cell = |k: i32| {
         (
             x + (sx * k as f64).round() as i32,
@@ -2126,18 +2217,14 @@ fn kerb_beside(
     } else {
         edge
     };
-    (edge..edge + 4)
-        .map(cell)
-        .find(|&(cx, cz)| post_ground(editor, footprints, cx, cz, POST_SHAFT + 1).is_some())
-}
-
-/// Unit vector to the kerb that traffic travelling along `dir` keeps to.
-fn kerb_side(region: SignRegion, (dx, dz): (f64, f64)) -> (f64, f64) {
-    if region.drives_on_left() {
-        (dz, -dx)
-    } else {
-        (-dz, dx)
-    }
+    let facing = facing_for_dir(-heading.dir.0, -heading.dir.1);
+    (edge..edge + 4).map(cell).find_map(|(cx, cz)| {
+        let g = post_ground(editor, footprints, cx, cz, POST_SHAFT + 1)?;
+        let y = g + POST_SHAFT + 1;
+        (editor.decal_panel_fits(cx, y, cz, facing, key)
+            && (!heading.both_ways || editor.decal_panel_fits(cx, y, cz, opposite(facing), key)))
+        .then_some((cx, cz))
+    })
 }
 
 /// The nearest cell to (x, z), within `reach`, that a sign post can stand on off every
@@ -2410,10 +2497,25 @@ pub fn generate_information_board(
         DecalKey::LocalMap { .. } => {
             let (rx, rz) = right_dir(facing);
             // Board back: 2 wide x 2 tall dark oak panel on two short legs.
-            let (lx, lz) = WorldEditor::panel_left_anchor(x, z, facing, 2);
+            // Either end can stand on the mapped node. Check both the backing
+            // and its frames before writing so a failed map leaves no planks
+            // across a neighbouring wall or door.
+            let Some((lx, lz)) = [(x, z), (x - rx, z - rz)].into_iter().find(|&(lx, lz)| {
+                [(lx, lz), (lx + rx, lz + rz)].into_iter().all(|(bx, bz)| {
+                    editor.in_bounds(bx, bz)
+                        && !editor.in_door_way(bx, bz)
+                        && editor.get_absolute_y(bx, 0, bz) == ground
+                        && (1..=3).all(|h| {
+                            editor.cell_open_at(bx, ground + h, bz)
+                                && !editor.cell_has_frame(bx, ground + h, bz)
+                        })
+                }) && editor.decal_panel_fits(lx, ground + 3, lz, facing, &key)
+            }) else {
+                return false;
+            };
             for c in 0..2 {
                 let (bx, bz) = (lx + rx * c, lz + rz * c);
-                editor.set_block_absolute(OAK_FENCE, bx, ground + 1, bz, None, None);
+                editor.set_block_absolute(OAK_FENCE, bx, ground + 1, bz, None, Some(&[]));
                 for y in (ground + 2)..=(ground + 3) {
                     editor.set_block_absolute(DARK_OAK_PLANKS, bx, y, bz, None, Some(&[]));
                 }
@@ -2689,6 +2791,43 @@ mod tests {
     }
 
     #[test]
+    fn a_map_board_uses_the_free_side_and_never_partly_builds() {
+        let area = XZBBox::rect_from_xz_lengths(40.0, 40.0).unwrap();
+        let node = ProcessedNode {
+            id: 1,
+            tags: tags(&[("tourism", "information"), ("information", "map")]).into(),
+            x: 20,
+            z: 20,
+        };
+        let key = information_key(&node).unwrap();
+        for both_blocked in [false, true] {
+            let mut editor = crate::element_processing::building_test_support::test_editor(&area);
+            editor.set_map_decals(true);
+            editor.set_signage(std::sync::Arc::new(test_ctx(vec![key.clone()])));
+            editor.set_block(OAK_DOOR, 21, 1, 20, None, None);
+            editor.set_block(OAK_DOOR_UPPER, 21, 2, 20, None, None);
+            if both_blocked {
+                editor.keep_door_way(19, 20);
+            }
+            assert_eq!(
+                generate_information_board(&mut editor, &node, &RoadMaskBitmap::new_empty()),
+                !both_blocked
+            );
+            assert!(editor.check_for_block(21, 2, 20, Some(&[OAK_DOOR_UPPER])));
+            for x in 19..=20 {
+                assert_eq!(
+                    editor.check_for_block(x, 2, 20, Some(&[DARK_OAK_PLANKS])),
+                    !both_blocked
+                );
+                assert_eq!(
+                    editor.check_for_block(x, 1, 20, Some(&[OAK_FENCE])),
+                    !both_blocked
+                );
+            }
+        }
+    }
+
+    #[test]
     fn panel_on_a_flat_wall_is_one_row_at_one_depth() {
         let xzbbox = XZBBox::rect_from_xz_lengths(40.0, 40.0).unwrap();
         let mut editor = crate::element_processing::building_test_support::test_editor(&xzbbox);
@@ -2780,7 +2919,7 @@ mod tests {
         keys.insert(DecalKey::text(TextStyle::HouseNumber, "12a", 1));
         keys.insert(DecalKey::Traffic(TrafficSign::Stop));
         keys.insert(DecalKey::text(
-            TextStyle::StreetName(crate::decals::region::BladeStyle::Blue),
+            TextStyle::StreetName(SignRegion::Germanic),
             "Hauptstraße",
             1,
         ));
@@ -3070,6 +3209,188 @@ mod tests {
         ];
         let headings = build_node_headings(&elements, SignageLevel::Full, 1.0);
         assert!(headings[&2].dir.1 < -0.9, "{:?}", headings[&2]);
+    }
+
+    #[test]
+    fn a_sign_post_leaves_the_door_landing_clear() {
+        use crate::element_processing::buildings::cached_prop_block;
+        let area = XZBBox::rect_from_xz_lengths(40.0, 40.0).unwrap();
+        let mut editor = crate::element_processing::building_test_support::test_editor(&area);
+        for (y, half) in [(1, "lower"), (2, "upper")] {
+            editor.set_block_with_properties_absolute(
+                cached_prop_block(BIRCH_DOOR, &[("half", half), ("facing", "west")]),
+                20,
+                y,
+                20,
+                None,
+                None,
+            );
+        }
+        editor.keep_door_way(20, 20);
+        editor.keep_door_way_around(20, 20);
+        assert_eq!(traffic_sign_post(&mut editor, 19, 0, 20), None);
+        assert_eq!(street_name_post(&mut editor, 19, 0, 20, 1), None);
+        assert_eq!(editor.get_block_absolute(19, 1, 20), None);
+        // The wider tree exclusion zone beyond the landing can still take a sign.
+        assert_eq!(traffic_sign_post(&mut editor, 18, 0, 20), Some(3));
+    }
+
+    #[test]
+    fn diagonal_blades_align_with_their_reverse_and_cross_the_other_street() {
+        for (dx, dz) in [(1.0, 1.0), (1.0, -1.0), (1.0, 0.9), (0.9, 1.0)] {
+            let axis = blade_along_x((dx, dz));
+            assert_eq!(axis, blade_along_x((-dx, -dz)));
+            assert_ne!(axis, blade_along_x((-dz, dx)));
+            assert_ne!(axis, blade_along_x((dz, -dx)));
+        }
+    }
+
+    #[test]
+    fn street_names_move_together_to_a_corner_with_room_for_every_face() {
+        let area = XZBBox::rect_from_xz_lengths(40.0, 40.0).unwrap();
+        let style = TextStyle::StreetName(SignRegion::Germanic);
+        for (x, z, names, obstacle) in [
+            // Only the west frame is blocked, the post itself fits.
+            (16, 16, 2, Some((12, 3, 13))),
+            // Two streets share an axis and the extra row does not fit.
+            (16, 16, 3, Some((13, 4, 13))),
+            // The suggested corner, including the post, lies outside the map.
+            (2, 2, 2, None),
+        ] {
+            let blades: Vec<_> = (0..names)
+                .map(|n| Blade {
+                    name: format!("Street {n}"),
+                    dir: if n == 1 { (0.0, 1.0) } else { (1.0, 0.0) },
+                    half_width: 2,
+                })
+                .collect();
+            let keys = blades
+                .iter()
+                .map(|b| DecalKey::text(style, &b.name, 1))
+                .collect();
+            let ctx = std::sync::Arc::new(test_ctx(keys));
+            let mut editor = crate::element_processing::building_test_support::test_editor(&area);
+            editor.set_map_decals(true);
+            editor.set_signage(ctx.clone());
+            if let Some((bx, by, bz)) = obstacle {
+                editor.set_block_absolute(BRICK, bx, by, bz, None, None);
+            }
+            let post = IntersectionPost {
+                owner_way: 1,
+                blades,
+            };
+            place_street_name_post(
+                &mut editor,
+                &ctx,
+                &sign_node(1, x, z, &[]),
+                (1.0, 0.0),
+                &post,
+                &BuildingFootprintBitmap::new_empty(),
+            );
+            assert_eq!(editor.item_frames().len(), names * 2);
+            if let Some((bx, by, bz)) = obstacle {
+                assert_eq!(editor.get_block_absolute(bx, by, bz), Some(BRICK));
+                assert_eq!(editor.get_block_absolute(13, 1, 13), None);
+            }
+            for blade in &post.blades {
+                let key = DecalKey::text(style, &blade.name, 1);
+                assert_eq!(placed_tiles(&editor, &ctx, &key).len(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn a_single_road_sign_has_a_plate_and_post_flush_with_its_frame() {
+        use fastnbt::Value;
+        let area = XZBBox::rect_from_xz_lengths(40.0, 40.0).unwrap();
+        let key = DecalKey::Traffic(TrafficSign::Stop);
+        for (face, front, back) in [
+            (2, "north", "south"),
+            (3, "south", "north"),
+            (4, "west", "east"),
+            (5, "east", "west"),
+        ] {
+            let mut editor = crate::element_processing::building_test_support::test_editor(&area);
+            editor.set_map_decals(true);
+            editor.set_signage(std::sync::Arc::new(test_ctx(vec![key.clone()])));
+            assert_eq!(
+                road_sign_post(&mut editor, 13, 0, 13, &[face], &key),
+                Some(3)
+            );
+            assert!(editor.place_decal(13, 3, 13, face, &key));
+            for y in 1..=3 {
+                let Some(Value::Compound(props)) = editor.block_properties_absolute(13, y, 13)
+                else {
+                    panic!("Missing block state at height {y}");
+                };
+                if y == 3 {
+                    assert_eq!(
+                        editor.get_block_absolute(13, y, 13),
+                        Some(PALE_OAK_TRAPDOOR)
+                    );
+                    assert_eq!(props["facing"], Value::String(back.into()));
+                    assert_eq!(props["open"], Value::String("true".into()));
+                } else {
+                    assert_eq!(editor.get_block_absolute(13, y, 13), Some(IRON_BARS));
+                    assert_eq!(props[front], Value::String("true".into()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn two_faces_rail_crossings_and_nearby_redstone_keep_a_solid_head() {
+        let area = XZBBox::rect_from_xz_lengths(40.0, 40.0).unwrap();
+        let mut editor = crate::element_processing::building_test_support::test_editor(&area);
+        let stop = DecalKey::Traffic(TrafficSign::Stop);
+        let crossing = DecalKey::Traffic(TrafficSign::LevelCrossing);
+        editor.set_map_decals(true);
+        editor.set_signage(std::sync::Arc::new(test_ctx(vec![
+            stop.clone(),
+            crossing.clone(),
+        ])));
+        editor.set_block_absolute(REDSTONE_BLOCK, 21, 3, 13, None, None);
+        for (x, faces, key) in [
+            (10, &[4, 5][..], &stop),
+            (15, &[4][..], &crossing),
+            (20, &[4][..], &stop),
+        ] {
+            assert_eq!(road_sign_post(&mut editor, x, 0, 13, faces, key), Some(3));
+            assert_eq!(
+                editor.get_block_absolute(x, 3, 13),
+                Some(LIGHT_GRAY_CONCRETE)
+            );
+        }
+    }
+
+    #[test]
+    fn a_blocked_traffic_sign_leaves_no_empty_post() {
+        let area = XZBBox::rect_from_xz_lengths(40.0, 40.0).unwrap();
+        let mut editor = crate::element_processing::building_test_support::test_editor(&area);
+        let key = DecalKey::Traffic(TrafficSign::Stop);
+        editor.set_map_decals(true);
+        editor.set_signage(std::sync::Arc::new(test_ctx(vec![key.clone()])));
+        editor.set_block_absolute(BRICK, 12, 3, 13, None, None);
+        for faces in [&[4][..], &[5, 4][..]] {
+            assert_eq!(road_sign_post(&mut editor, 13, 0, 13, faces, &key), None);
+            assert_eq!(editor.get_block_absolute(13, 1, 13), None);
+        }
+        assert_eq!(road_sign_post(&mut editor, 0, 0, 4, &[4], &key), None);
+        assert!(editor.item_frames().is_empty());
+    }
+
+    #[test]
+    fn roadside_posts_use_the_same_driving_side_as_guide_signs() {
+        use clap::Parser as _;
+        let args = Args::parse_from(["arnis", "--bbox", "22.30,114.15,22.34,114.19"]);
+        let piece = LLBBox::new(22.30, 114.15, 22.34, 114.19).unwrap();
+        let bounds = XZBBox::rect_from_xz_lengths(64.0, 64.0).unwrap();
+        let style = crate::element_processing::guide_signs::Style::at(22.32, 114.17);
+        let ctx = build_context(&[], &args, piece, 1, SignRegion::Europe, style, &bounds).unwrap();
+        // Hong Kong falls in the default sign region. Southbound drivers
+        // still read the signs on the east kerb, northbound drivers on the west.
+        assert_eq!(ctx.kerb_side((0.0, 1.0)), (1.0, 0.0));
+        assert_eq!(ctx.kerb_side((0.0, -1.0)), (-1.0, 0.0));
     }
 
     #[test]

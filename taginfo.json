@@ -212,6 +212,11 @@
         },
         {
             "key": "building",
+            "value": "houseboat",
+            "description": "Keeps floating homes low unless the map specifies a height or storey count. Long, simple hulls get a glazed cabin and open decks."
+        },
+        {
+            "key": "building",
             "value": "residential",
             "description": "Generates a residential building, on a small footprint a house of one to three storeys, else a block of three to six when no height is mapped, with a pitched or flat roof following regional and era habits."
         },
@@ -688,6 +693,21 @@
             "description": "Generates a bus stop pole with a sign, carrying a bus pictogram and the stop name when signage is enabled."
         },
         {
+            "key": "highway",
+            "value": "raceway",
+            "description": "Uses mapped width or sport to size the track. Paved circuits get white edges, striped kerbs on bends and chequered lines at mapped starts and finishes."
+        },
+        {
+            "key": "raceway",
+            "value": "pit_lane",
+            "description": "Draws a narrower lane by default, with white edges and no striped kerbs. With vehicles enabled, suitable pit lanes get a row of race cars."
+        },
+        {
+            "key": "raceway",
+            "value": "pitlane",
+            "description": "Handled like raceway=pit_lane."
+        },
+        {
             "key": "footway",
             "description": "Any value other than no marks the way as a pedestrian path, so paved surfaces render as smooth stone."
         },
@@ -737,6 +757,14 @@
         {
             "key": "maxspeed",
             "description": "Gives roads posted at 70 km/h or more long lane dashes, and shows the limit on speed limit signs when signage is enabled."
+        },
+        {
+            "key": "maxwidth",
+            "description": "A narrow vehicle limit suggests a single lane on a one-way service road where width and lane count are missing."
+        },
+        {
+            "key": "maxwidth:physical",
+            "description": "Physical clearance takes precedence over the posted vehicle limit when estimating the lanes of a one-way service road."
         },
         {
             "key": "lane_markings",
@@ -1535,7 +1563,11 @@
         {
             "key": "natural",
             "value": "shrubbery",
-            "description": "Generates a two-block-high bed of clipped shrubs, one leaf species per bed."
+            "description": "Generates a bed of clipped shrubs of one species, one to three blocks high by mapped height or two when untagged."
+        },
+        {
+            "key": "shrubbery:density",
+            "description": "Leaves gaps between clumps in sparse and medium shrubbery where the bed is large enough. Dense beds stay continuous."
         },
         {
             "key": "natural",
@@ -1890,7 +1922,22 @@
         {
             "key": "leisure",
             "value": "playground",
-            "description": "Generates playground areas, with play equipment on sand pads where it fits clear of paths, furniture and the edge."
+            "description": "Adds playsets where space allows and compact equipment on smaller sites. Keeps the mapped surface under each piece, using sand if unspecified."
+        },
+        {
+            "key": "playground",
+            "value": "swing",
+            "description": "Places a swing at the mapped position inside a playground when there is room for the frame and seats."
+        },
+        {
+            "key": "playground",
+            "value": "slide",
+            "description": "Places a slide inside a playground using the mapped position and the main axis of the feature."
+        },
+        {
+            "key": "playground",
+            "value": "splash_pad",
+            "description": "Keeps dry playground equipment off splash pads."
         },
         {
             "key": "leisure",
@@ -1988,7 +2035,17 @@
         {
             "key": "man_made",
             "value": "pier",
-            "description": "Generates a pier deck on piles, in spruce or in stone when its surface or material is paved, with a railing where it stands high above the water."
+            "description": "Generates a pier deck on piles, in spruce or in stone when its surface or material is paved, with railings where a high deck has room for a walking path."
+        },
+        {
+            "key": "mooring",
+            "value": "no",
+            "description": "Keeps mooring posts below deck level on narrow jetties."
+        },
+        {
+            "key": "handrail",
+            "value": "no",
+            "description": "Leaves the sides of raised piers open."
         },
         {
             "key": "floating",
@@ -2179,12 +2236,12 @@
         {
             "key": "barrier",
             "value": "fence",
-            "description": "Generates fences by fence_type and material: iron bars for metal, wooden fences for wood. One with neither is one block of wooden fence in open country and of iron bars in town."
+            "description": "Uses fence_type, material and height where mapped. A plain fence defaults to one block of spruce fence in open country and two rows of iron bars in town or along motor circuits."
         },
         {
             "key": "barrier",
             "value": "wall",
-            "description": "Generates walls by wall and material, stone brick wall by default, two blocks high with a slab coping where no height is mapped and half a block where it is knee-high."
+            "description": "Generates walls by wall and material. A plain wall defaults to two rows of stone brick wall with a slab coping, or smooth concrete along motor circuits. Knee-high walls use slabs."
         },
         {
             "key": "wall",
@@ -2208,6 +2265,11 @@
         {
             "key": "barrier",
             "value": "handrail",
+            "description": "Generates a one-block-high rail of iron bars."
+        },
+        {
+            "key": "barrier",
+            "value": "railing",
             "description": "Generates a one-block-high rail of iron bars."
         },
         {
@@ -2278,7 +2340,7 @@
         {
             "key": "barrier",
             "value": "chain",
-            "description": "Leaves a three-block gap in the barrier line at the node."
+            "description": "Leaves a three-block gap at a node on a barrier. On a way, hangs chains between level posts along clear, straight stretches."
         },
         {
             "key": "barrier",
@@ -2302,52 +2364,52 @@
         {
             "key": "fence_type",
             "value": "railing",
-            "description": "Generates railing fences using stone brick walls."
+            "description": "Generates a railing one block high using iron bars."
         },
         {
             "key": "fence_type",
             "value": "bars",
-            "description": "Generates bar fences using stone brick walls."
+            "description": "Generates a fence of iron bars two blocks high by default."
         },
         {
             "key": "fence_type",
             "value": "krest",
-            "description": "Generates krest fences using stone brick walls."
+            "description": "Generates a low railing of iron bars."
         },
         {
             "key": "fence_type",
             "value": "chain_link",
-            "description": "Generates chain link fences using stone brick walls."
+            "description": "Generates a chain link fence of iron bars two blocks high by default."
         },
         {
             "key": "fence_type",
             "value": "metal",
-            "description": "Generates metal fences using stone brick walls."
+            "description": "Generates a metal fence of iron bars two blocks high by default."
         },
         {
             "key": "fence_type",
             "value": "wire",
-            "description": "Generates wire fences using stone brick walls."
+            "description": "Generates a low wire fence using iron bars."
         },
         {
             "key": "fence_type",
             "value": "barbed_wire",
-            "description": "Generates barbed wire fences using stone brick walls."
+            "description": "Generates a low barbed wire fence using iron bars."
         },
         {
             "key": "fence_type",
             "value": "corrugated_metal",
-            "description": "Generates corrugated metal fences using stone brick walls."
+            "description": "Generates a solid fence of light gray concrete."
         },
         {
             "key": "fence_type",
             "value": "electric",
-            "description": "Generates electric fences using stone brick walls."
+            "description": "Generates a low electric fence using iron bars."
         },
         {
             "key": "fence_type",
             "value": "metal_bars",
-            "description": "Generates metal bar fences using stone brick walls."
+            "description": "Generates a fence of iron bars two blocks high by default."
         },
         {
             "key": "fence_type",

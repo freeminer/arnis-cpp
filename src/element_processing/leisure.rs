@@ -15,6 +15,17 @@ use crate::world_editor::WorldEditor;
 use rand::RngExt;
 use std::collections::HashMap;
 
+/// A surface park can have a positive layer over e.g. a car park. Only
+/// explicit floors and structures give a reason to lift it off the ground.
+pub(crate) fn ground_playground(tags: &HashMap<String, String>) -> bool {
+    let get = |key: &str| tags.get(key).map(String::as_str);
+    get("indoor") != Some("yes")
+        && !matches!(get("location"), Some("underground" | "roof" | "rooftop"))
+        && matches!(get("bridge"), None | Some("no"))
+        && matches!(get("level"), None | Some("0"))
+        && !get("layer").is_some_and(|s| s.starts_with('-'))
+}
+
 pub fn generate_leisure(
     editor: &mut WorldEditor,
     element: &ProcessedWay,
@@ -50,7 +61,9 @@ fn leisure_area(
 ) {
     if let Some(leisure_type) = element.tags.get("leisure") {
         // A reserve is a boundary around whatever grows there, which the land cover draws.
-        if leisure_type == "nature_reserve" {
+        if leisure_type == "nature_reserve"
+            || (leisure_type == "playground" && !ground_playground(&element.tags))
+        {
             return;
         }
         let mut previous_node: Option<(i32, i32)> = None;
@@ -95,10 +108,15 @@ fn leisure_area(
         // Explicit surface=* overrides the category default. Leave
         // `block_type` untouched for unknown surface values so existing
         // behaviour is preserved.
-        if let Some(surface) = element.tags.get("surface") {
-            if let Some(blocks) = get_blocks_for_surface(surface) {
-                block_type = blocks[0];
+        let mapped_surface = element.tags.get("surface").and_then(|surface| {
+            if leisure_type == "playground" && surface == "rubber" {
+                Some(RED_TERRACOTTA)
+            } else {
+                get_blocks_for_surface(surface).map(|blocks| blocks[0])
             }
+        });
+        if let Some(surface) = mapped_surface {
+            block_type = surface;
         }
 
         // Resolve the fill before painting the edge, for the same reason as in natural.rs:
@@ -116,6 +134,28 @@ fn leisure_area(
         // Smaller areas come first, so a pitch's grass is down before the ground round it.
         let turf = leisure_type == "pitch" && block_type == GRASS_BLOCK;
         let repaves = block_type != GRASS_BLOCK;
+        // A sports centre can outline a whole circuit. Its default lawn
+        // should yield to the strip between a pit lane and its garage.
+        let spare_apron = leisure_type == "sports_centre"
+            && !element.tags.contains_key("surface")
+            && !editor.pit_apron.is_empty();
+
+        // A playground or schoolyard paved right through a group of
+        // mapped trees keeps their planting beds. Leave rubber and sand
+        // play surfaces, splash pads, courts and running tracks intact.
+        let beds = matches!(leisure_type.as_str(), "schoolyard" | "playground")
+            && matches!(block_type, GRAY_CONCRETE_POWDER | BLACK_CONCRETE)
+            && element
+                .tags
+                .get("playground")
+                .is_none_or(|s| s != "splash_pad");
+        let paving = |e: &WorldEditor, x, z| {
+            if beds && !road_mask.contains(x, z) {
+                e.mapped_tree_bed(x, z).unwrap_or(block_type)
+            } else {
+                block_type
+            }
+        };
 
         // Process leisure area nodes
         for node in &element.nodes {
@@ -124,7 +164,10 @@ fn leisure_area(
                 let bresenham_points: Vec<(i32, i32, i32)> =
                     bresenham_line(prev.0, 0, prev.1, node.x, 0, node.z);
                 for (bx, _, bz) in bresenham_points {
-                    if edge_in_hole(holes, bx, bz) || repaves && editor.is_turf(bx, bz) {
+                    if edge_in_hole(holes, bx, bz)
+                        || repaves && editor.is_turf(bx, bz)
+                        || spare_apron && editor.pit_apron.contains(&(bx, bz))
+                    {
                         continue;
                     }
                     // On a mapped road or path the edge goes only over grass, so a path it runs
@@ -142,7 +185,7 @@ fn leisure_area(
                             GRAY_CONCRETE,
                         ]
                     };
-                    editor.set_block(block_type, bx, 0, bz, Some(over), None);
+                    editor.set_block(paving(editor, bx, bz), bx, 0, bz, Some(over), None);
                 }
 
                 current_leisure.push((node.x, node.z));
@@ -162,7 +205,7 @@ fn leisure_area(
             let mut rng = element_rng(element.id);
 
             for &(x, z) in filled_area.iter() {
-                if in_hole(holes, x, z) {
+                if in_hole(holes, x, z) || spare_apron && editor.pit_apron.contains(&(x, z)) {
                     continue;
                 }
                 if leisure_type == "schoolyard" && editor.nested_area_owns(x, z) {
@@ -177,7 +220,7 @@ fn leisure_area(
                 if turf {
                     editor.register_turf(x, z);
                 }
-                editor.set_block(block_type, x, 0, z, Some(&[GRASS_BLOCK]), None);
+                editor.set_block(paving(editor, x, z), x, 0, z, Some(&[GRASS_BLOCK]), None);
                 let park = matches!(leisure_type.as_str(), "park" | "garden");
                 let (in_bounds, owned) =
                     (park && editor.in_bounds(x, z), park && editor.owns(x, z));
@@ -262,14 +305,22 @@ fn leisure_area(
                 }
             }
 
-            // Bundled playground structures; a recreation ground is a meadow or sports ground.
-            if leisure_type == "playground" {
+            if leisure_type == "playground"
+                && !args.mode.natural_land_cover()
+                && element
+                    .tags
+                    .get("playground")
+                    .is_none_or(|v| v != "splash_pad")
+            {
                 let filled_area = without_holes(&filled_area, holes);
                 crate::structures::playground::scatter_playgrounds(
                     editor,
                     filled_area.as_slice(),
                     road_mask,
                     building_footprints,
+                    bridge_surface,
+                    element.id,
+                    mapped_surface.unwrap_or(SAND),
                 );
             }
 
@@ -356,6 +407,102 @@ mod tests {
     use crate::element_processing::building_test_support::{rect_way, test_editor};
     use crate::osm_parser::ProcessedElement;
     use clap::Parser;
+
+    #[test]
+    fn only_a_paved_playground_makes_room_for_tree_beds_and_spares_the_path() {
+        use crate::trees::mapped::MappedTrunks;
+        use std::sync::Arc;
+        let bounds = XZBBox::rect_from_min_max(0, 0, 40, 40).unwrap();
+        let args = Args::parse_from(["arnis", "--bbox", "1,2,3,4"]);
+        let tree = ProcessedElement::Node(crate::osm_parser::ProcessedNode {
+            id: 2,
+            x: 15,
+            z: 15,
+            tags: HashMap::from([("natural".into(), "tree".into())]).into(),
+        });
+        let trees = Arc::new(MappedTrunks::collect(&[tree], 1.0));
+        for (surface, pit, edge) in [
+            ("paved", COARSE_DIRT, GRAY_CONCRETE_POWDER),
+            ("sand", SAND, SAND),
+            ("rubber", RED_TERRACOTTA, RED_TERRACOTTA),
+        ] {
+            let mut editor = test_editor(&bounds);
+            editor.set_mapped_trunks(trees.clone());
+            let way = rect_way(
+                1,
+                10,
+                10,
+                20,
+                20,
+                &[("leisure", "playground"), ("surface", surface)],
+            );
+            let fills = FloodFillCache::precompute(&[ProcessedElement::Way(way.clone())], None);
+            let mut path = CoordinateBitmap::new(&bounds);
+            path.set(16, 15);
+            generate_leisure(
+                &mut editor,
+                &way,
+                &args,
+                &fills,
+                &CoordinateBitmap::new_empty(),
+                &BridgeSurfaceMap::empty(),
+                &path,
+            );
+            assert!(editor.check_for_block(15, 0, 15, Some(&[pit])), "{surface}");
+            assert!(
+                editor.check_for_block(16, 0, 15, Some(&[edge])),
+                "{surface}"
+            );
+        }
+    }
+
+    #[test]
+    fn rubber_playgrounds_keep_their_surface_but_splash_pads_get_no_dry_playsets() {
+        let bounds = XZBBox::rect_from_min_max(0, 0, 40, 40).unwrap();
+        let args = Args::parse_from(["arnis", "--bbox", "1,2,3,4"]);
+        for extra in [
+            ("layer", "3"),
+            ("indoor", "yes"),
+            ("level", "1"),
+            ("location", "roof"),
+            ("playground", "splash_pad"),
+        ] {
+            let mut editor = test_editor(&bounds);
+            let way = rect_way(
+                1,
+                10,
+                10,
+                20,
+                20,
+                &[("leisure", "playground"), ("surface", "rubber"), extra],
+            );
+            let fills = FloodFillCache::precompute(&[ProcessedElement::Way(way.clone())], None);
+            let mask = CoordinateBitmap::new_empty();
+            generate_leisure(
+                &mut editor,
+                &way,
+                &args,
+                &fills,
+                &mask,
+                &BridgeSurfaceMap::empty(),
+                &mask,
+            );
+            let mut built = false;
+            for x in 11..20 {
+                for z in 11..20 {
+                    assert_eq!(
+                        editor.check_for_block(x, 0, z, Some(&[RED_TERRACOTTA])),
+                        matches!(extra.0, "layer" | "playground"),
+                        "{extra:?}"
+                    );
+                    built |= editor
+                        .get_block_absolute(x, editor.get_absolute_y(x, 1, z), z)
+                        .is_some();
+                }
+            }
+            assert_eq!(built, extra.0 == "layer", "{extra:?}");
+        }
+    }
 
     #[test]
     fn a_grass_pitch_keeps_its_grass_inside_a_track_or_dry_ground() {

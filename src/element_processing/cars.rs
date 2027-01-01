@@ -8,6 +8,9 @@
 //! Speeds are in thousandths of a block per step, a step being the two ticks between
 //! moves, so 1000 is 36 km/h on a 1:1 world.
 
+pub(crate) mod parking;
+use parking::Parking;
+
 use crate::bedrock_addon::{self, Body, Fleet};
 use crate::clipping::is_invented_node_id;
 use crate::coordinate_system::cartesian::{XZBBox, XZPoint};
@@ -56,6 +59,8 @@ const LINE_REACH: f64 = 40.0;
 const JUNCTION_KMH: f64 = 25.0;
 const LANE_END_KMH: f64 = 32.0;
 const LANE_END_REACH: f64 = 10.0;
+/// Room for the vehicle ahead to clear the shared lane at a fork, in metres.
+const MERGE_GAP: f64 = 8.0;
 /// Turning round at a dead end.
 const U_TURN_KMH: f64 = 12.0;
 /// Tightest circle a car turns round on at a dead end, in metres. Where the lanes lie
@@ -91,6 +96,9 @@ const ACCEL_MPS2: f64 = 2.5;
 const LOOK: [(f64, f64, u8); 4] = [(3.0, 1.7, 3), (6.0, 1.7, 3), (10.0, 2.0, 2), (14.5, 2.5, 1)];
 /// How much further than a car's a bus or truck reaches ahead of and behind its middle.
 const LONG_EXTRA: f64 = 2.7;
+/// Traffic checks its lane at the front bumper and at the axles when the
+/// surface is gone. As with queues, cars and buses have different reaches.
+const TRAFFIC_LENGTHS: [f64; 2] = [Kind::Sedan.size_m().0, Kind::Bus.size_m().0];
 /// Right in front of a car, closer than the look ahead starts: how far ahead and how far
 /// round. The car's own middle is outside it.
 const CLOSE_AHEAD: (f64, f64) = (0.7, 0.65);
@@ -361,6 +369,17 @@ impl Path {
 /// Shortest step between nodes that gives a lane its heading, in blocks.
 const MIN_LEG: f64 = 2.0;
 
+fn leg_is_clear(a: (f64, f64), b: (f64, f64), blocked: &impl Fn(i32, i32) -> bool) -> bool {
+    let steps = (b.0 - a.0).hypot(b.1 - a.1).ceil().max(1.0) as usize;
+    (0..=steps).all(|i| {
+        let t = i as f64 / steps as f64;
+        !blocked(
+            (a.0 + (b.0 - a.0) * t).floor() as i32,
+            (a.1 + (b.1 - a.1) * t).floor() as i32,
+        )
+    })
+}
+
 /// The line a car follows: `offset` from the middle, or nearer to it where a building
 /// stands on the road, as it does in narrow old streets. A lane with others beside it moves
 /// in only so far that cars side by side still pass.
@@ -387,22 +406,15 @@ fn fitted_lane_line(
         .iter()
         .map(|&o| lane_line(nodes, sign * (o + CAR_HALF_WIDTH), drives_on_left))
         .collect();
-    let leg_is_clear = |a: (f64, f64), b: (f64, f64)| {
-        let steps = (b.0 - a.0).hypot(b.1 - a.1).ceil().max(1.0) as usize;
-        (0..=steps).all(|i| {
-            let t = i as f64 / steps as f64;
-            !built(
-                (a.0 + (b.0 - a.0) * t).floor() as i32,
-                (a.1 + (b.1 - a.1) * t).floor() as i32,
-            )
-        })
-    };
     (0..nodes.len())
         .map(|k| {
             let legs = k.saturating_sub(1)..(k + 1).min(nodes.len() - 1);
             let fit = edges
                 .iter()
-                .position(|edge| legs.clone().all(|j| leg_is_clear(edge[j], edge[j + 1])))
+                .position(|edge| {
+                    legs.clone()
+                        .all(|j| leg_is_clear(edge[j], edge[j + 1], built))
+                })
                 .unwrap_or(offsets.len() - 1);
             lines[fit][k]
         })
@@ -554,6 +566,8 @@ struct Segment {
     next: Vec<Turn>,
     /// Ends at a junction rather than where the road just goes on or stops.
     into_junction: bool,
+    /// Two parallel lanes feed the same single lane here.
+    merge_entry: bool,
     /// The level crossing it ends at, whose closing its last stop points wait out.
     crossing: Option<u32>,
     /// A dead end, where the lane bends round into the way back.
@@ -586,6 +600,8 @@ enum Kind {
     Pickup,
     Truck,
     Bus,
+    Formula,
+    Gt,
 }
 
 struct Car {
@@ -612,6 +628,7 @@ const REFUGE_ROAD: f64 = 80.0;
 /// The drivable lanes of an area and the cars placed on them.
 pub struct CarNetwork {
     segments: Vec<Segment>,
+    parking: Parking,
     cars: Vec<Car>,
     /// Cars by the way their lane comes from, so each is placed when that way is built.
     by_way: FnvHashMap<u64, Vec<usize>>,
@@ -645,6 +662,80 @@ struct Lane<'a> {
     offset: f64,
     /// How many lanes go this way along the piece.
     count: usize,
+}
+
+/// One side of a pair of converging arms. The normal points away from
+/// the other arm, independent of the driving side.
+struct ForkApproach {
+    other: usize,
+    normal: (f64, f64),
+}
+
+fn fork_approaches(
+    lanes: &[Lane],
+    pieces: &[Piece],
+    arms: &FnvHashMap<u64, Option<u64>>,
+    crossing: impl Fn(u64, u64) -> bool,
+) -> FnvHashMap<usize, ForkApproach> {
+    let mut ends = FnvHashMap::<u64, Vec<usize>>::default();
+    for (i, lane) in lanes.iter().enumerate() {
+        let way = pieces[lane.piece].way.id;
+        if lane.nodes.len() == 2 && arms.contains_key(&way) && !crossing(way, lane.nodes[1].id) {
+            ends.entry(lane.nodes[1].id).or_default().push(i);
+        }
+    }
+    let mut joins = FnvHashMap::default();
+    for (id, pair) in ends {
+        let &[a, b] = pair.as_slice() else { continue };
+        let foot = |i: usize| arms[&pieces[lanes[i].piece].way.id];
+        match (foot(a), foot(b)) {
+            (Some(end), None) | (None, Some(end)) if end == id => (),
+            _ => continue,
+        }
+        for (i, other) in [(a, b), (b, a)] {
+            let p = lanes[i].nodes[0];
+            let q = lanes[i].nodes[1];
+            let r = lanes[other].nodes[0];
+            let Some((nx, nz)) = unit((p.z - q.z) as f64, (q.x - p.x) as f64) else {
+                continue;
+            };
+            let sign = (nx * (p.x - r.x) as f64 + nz * (p.z - r.z) as f64).signum();
+            joins.insert(
+                i,
+                ForkApproach {
+                    other,
+                    normal: (nx * sign, nz * sign),
+                },
+            );
+        }
+    }
+    joins
+}
+
+// When the next junction is close, link() can offer both arms the same
+// turn across one another. Keep a shared side turn on its own side only.
+// Never take away the only way forward or a turn unique to one approach.
+fn separate_fork_turns(segments: &mut [Segment], i: usize, join: &ForkApproach) {
+    if segments[i].next.len() < 2 {
+        return;
+    }
+    let (nx, nz) = join.normal;
+    let mut turns = std::mem::take(&mut segments[i].next);
+    let allowed = |t: &Turn| {
+        if !segments[join.other].next.iter().any(|o| o.lane == t.lane) {
+            return true;
+        }
+        let points = &segments[t.lane].points;
+        let Some((a, b)) = points.get(t.entry).zip(points.get(t.entry + 1)) else {
+            return true;
+        };
+        unit(b.x - a.x, b.z - a.z)
+            .is_none_or(|(dx, dz)| nx * dx + nz * dz >= -std::f64::consts::FRAC_1_SQRT_2)
+    };
+    if turns.iter().any(allowed) {
+        turns.retain(allowed);
+    }
+    segments[i].next = turns;
 }
 
 /// How many lanes a way carries along it and against it, as far as its width has room.
@@ -797,6 +888,7 @@ impl CarNetwork {
             None,
             None,
             None,
+            &FnvHashMap::default(),
             world,
             surface_y,
             built,
@@ -817,6 +909,7 @@ impl CarNetwork {
         heads: Option<&SignalIndex>,
         painted: Option<&RoadMarkingIndex>,
         crossings: Option<&CrossingPlan>,
+        fork_arms: &FnvHashMap<u64, Option<u64>>,
         world: &XZBBox,
         surface_y: impl Fn(&ProcessedWay, i32, i32) -> i32,
         built: impl Fn(i32, i32) -> bool,
@@ -895,7 +988,14 @@ impl CarNetwork {
         let mut lanes: Vec<Lane> = Vec::new();
         for (p, piece) in pieces.iter().enumerate() {
             let two_way = piece.oneway == 0;
-            let (along, against) = lanes_each_way(piece.way, piece.lanes, piece.oneway);
+            // At a tight one-way fork the two arms share the available
+            // width. Keep cars on the centre of each arm, clear of the wall.
+            let half = if fork_arms.contains_key(&piece.way.id) {
+                0
+            } else {
+                piece.lanes
+            };
+            let (along, against) = lanes_each_way(piece.way, half, piece.oneway);
             let first = lanes.len();
             for (count, backward) in [(along, false), (against, true)] {
                 let nodes: Vec<&ProcessedNode> = if backward {
@@ -926,10 +1026,39 @@ impl CarNetwork {
             }
         }
 
+        // Only a new two-to-one join leading into a narrow fork. Junctions
+        // and level crossings have their own rules for entering a lane.
+        let mut merges = FnvHashSet::default();
+        let mut joins = FnvHashMap::default();
+        if !fork_arms.is_empty() {
+            joins = fork_approaches(&lanes, &pieces, fork_arms, |way, id| {
+                break_at(way, id).is_some()
+            });
+            let entries: FnvHashSet<_> = lanes
+                .iter()
+                .filter(|lane| {
+                    let way = pieces[lane.piece].way.id;
+                    fork_arms.contains_key(&way) && break_at(way, lane.nodes[0].id).is_none()
+                })
+                .map(|lane| lane.nodes[0].id)
+                .collect();
+            for lane in &lanes {
+                let id = lane.nodes[lane.nodes.len() - 1].id;
+                if lane.count > 1
+                    && !lane.two_way
+                    && entries.contains(&id)
+                    && !junction(id)
+                    && break_at(pieces[lane.piece].way.id, id).is_none()
+                {
+                    merges.insert(id);
+                }
+            }
+        }
         let upstream = (UPSTREAM_M * scale).max(6.0);
         let mut segments: Vec<Segment> = lanes
             .iter()
-            .map(|lane| {
+            .enumerate()
+            .map(|(index, lane)| {
                 let piece = &pieces[lane.piece];
                 let highway = piece.way.tags["highway"].as_str();
                 let speed = step_speed(limit_kmh(highway, &piece.way.tags) * LIMIT_SHARE, scale);
@@ -937,13 +1066,27 @@ impl CarNetwork {
                     let cap = step_speed(kmh, scale);
                     (cap < speed).then_some(cap)
                 };
-                let path = Path::new(fitted_lane_line(
+                let mut line = fitted_lane_line(
                     &lane.nodes,
                     lane.offset,
                     lane_floor(piece.lanes, lane.offset, lane.count, lane.two_way),
                     drives_on_left,
                     &built,
-                ));
+                );
+                // The mapped centrelines meet at one point. Keep the lanes
+                // half a lane width either side of the divider as they meet.
+                if let Some(join) = joins.get(&index) {
+                    let offset = (0.5 * MIN_LANE_WIDTH as f64 * size).min(piece.lanes as f64 * 0.5);
+                    let shift = |p: (f64, f64), d: f64| (p.0 + d * join.normal.0, p.1 + d * join.normal.1);
+                    let blocked = |x, z| !world.contains(&XZPoint::new(x, z)) || built(x, z);
+                    let target = shift(line[1], offset);
+                    if [0.0, CAR_HALF_WIDTH * size].into_iter().all(|d| {
+                        leg_is_clear(shift(line[0], d), shift(target, d), &blocked)
+                    }) {
+                        line[1] = target;
+                    }
+                }
+                let path = Path::new(line);
                 let first = lane.nodes[0].id;
                 let end = lane.nodes[lane.nodes.len() - 1];
                 let last = end.id;
@@ -954,6 +1097,10 @@ impl CarNetwork {
                     || end.z - world.min_z() < 3
                     || world.max_z() - end.z < 3;
                 let turns_back = lane.reverse.is_some() && arms(last) <= 1 && !edge;
+                let y_at = |s: f64| {
+                    let (x, z) = path.point_at(s);
+                    (surface_y(piece.way, x.floor() as i32, z.floor() as i32) + 1) as f64
+                };
                 // Lanes stop short of a junction's lanes, so turning cars cut across it.
                 let trim = |id: u64| {
                     if junction(id) {
@@ -973,6 +1120,16 @@ impl CarNetwork {
                 if let Some(b) = leaves {
                     from = from.max(b.exit(forward));
                 }
+                let merging = merges.contains(&last);
+                let converge = 0.5 * MERGE_GAP * size;
+                if merging {
+                    // Leave room to converge, without cutting across a slope or
+                    // making link() skip this approach as a short connector.
+                    let wait = (to - converge).max(from + SHORT_LANE);
+                    if wait < to && (y_at(wait) - y_at(to)).abs() <= 1.0 {
+                        to = wait;
+                    }
+                }
                 if let Some(b) = meets {
                     to = to.min(path.length() - b.stop(forward) - Holds::Cars.reach() * size);
                     // Where a junction lies close before the tracks the lane begins within
@@ -989,6 +1146,22 @@ impl CarNetwork {
                     (from, to) = ((mid - 1.0).max(0.0), (mid + 1.0).min(path.length()));
                 }
 
+                // Keep the junction's stop line, but follow a steep fork ramp
+                // to its foot. Turning from several steps up would carry the
+                // car through the air over the lower road. Never extend across
+                // a level crossing.
+                let signal_end = to;
+                if let Some(&Some(foot)) = fork_arms.get(&piece.way.id) {
+                    if foot == first && leaves.is_none() && (y_at(0.0) - y_at(from)).abs() > 1.0 {
+                        from = 0.0;
+                    }
+                    if foot == last && meets.is_none() && (y_at(path.length()) - y_at(to)).abs() > 1.0 {
+                        to = path.length();
+                    }
+                }
+
+                let slow_end = junction(last) || turns_back || meets.is_some() || merging;
+                let merge_entry = merges.contains(&first) && fork_arms.contains_key(&piece.way.id);
                 // (distance along, stop group, cap) for every point the lane must have.
                 let mut marks: Vec<(f64, Stop, Option<i32>)> = vec![
                     (
@@ -1003,17 +1176,20 @@ impl CarNetwork {
                     (
                         to,
                         None,
-                        if junction(last) || turns_back || meets.is_some() {
+                        if slow_end {
                             capped(LANE_END_KMH)
                         } else {
                             None
                         },
                     ),
                 ];
-                if (junction(last) || turns_back || meets.is_some())
-                    && to - from > LANE_END_REACH + 2.0
-                {
+                if slow_end && to - from > LANE_END_REACH + 2.0 {
                     marks.push((to - LANE_END_REACH, None, None));
+                }
+                // On a steep approach the first point may be directly to the
+                // side. Keep the next forward target within sight of both cars.
+                if merge_entry && from + converge < to {
+                    marks.push((from + converge, None, None));
                 }
                 if meets.is_some() {
                     // A car stands on the lane's end with its front at the line; a bus or a
@@ -1081,7 +1257,7 @@ impl CarNetwork {
                         let front = if let Some(line) = painted {
                             line - LINE_GAP * scale.max(0.5)
                         } else if k == lane.nodes.len() - 1 {
-                            to
+                            signal_end
                         } else {
                             path.at[k] - STOP_BACK * scale.max(0.5)
                         };
@@ -1109,10 +1285,6 @@ impl CarNetwork {
                     }
                 }
 
-                let y_at = |s: f64| {
-                    let (x, z) = path.point_at(s);
-                    (surface_y(piece.way, x.floor() as i32, z.floor() as i32) + 1) as f64
-                };
                 let mut stations: Vec<(f64, Stop, Option<i32>)> = Vec::new();
                 for &(s, stop, cap) in &merged {
                     if let Some(&(prev, _, _)) = stations.last() {
@@ -1147,6 +1319,7 @@ impl CarNetwork {
                     arcs,
                     next: Vec::new(),
                     into_junction: junction(last) || meets.is_some(),
+                    merge_entry,
                     crossing: meets.map(|b| b.crossing),
                     turns_back,
                     stub: false,
@@ -1172,6 +1345,9 @@ impl CarNetwork {
             },
             |kmh| step_speed(kmh, scale),
         );
+        for (index, join) in joins {
+            separate_fork_turns(&mut segments, index, &join);
+        }
         segments.iter_mut().for_each(pace);
         let cars = place_cars(&segments, scale);
         let spots = spots(&segments, scale);
@@ -1181,6 +1357,7 @@ impl CarNetwork {
         }
         Self {
             segments,
+            parking: Parking::plan(elements, scale, world, &surface_y, &built),
             cars,
             by_way,
             spots,
@@ -1202,9 +1379,9 @@ impl CarNetwork {
     /// For 1.21.1, which draws a model by number: each respawn colour's number, in the order
     /// of the `colours` storage.
     pub fn model_numbers_storage(&self, number: &mut impl FnMut(&str) -> i32) -> String {
-        let lists: Vec<String> = KINDS
-            .iter()
-            .map(|&(kind, _)| {
+        let lists: Vec<String> = self
+            .kinds()
+            .map(|kind| {
                 let list: Vec<String> = respawn_colours(kind.colours())
                     .iter()
                     .map(|c| number(&vehicle_models::item_model(&kind.look(c))).to_string())
@@ -1226,9 +1403,9 @@ impl CarNetwork {
             self.accel(),
             SPOT_CELL as i32,
         );
-        let colours: Vec<String> = KINDS
-            .iter()
-            .map(|&(kind, _)| {
+        let colours: Vec<String> = self
+            .kinds()
+            .map(|kind| {
                 let list: Vec<String> = respawn_colours(kind.colours())
                     .iter()
                     .map(|c| format!("\"{}\"", colour_name(c)))
@@ -1276,7 +1453,10 @@ impl CarNetwork {
                     .next
                     .iter()
                     .map(|t| {
-                        let crossing = if t.crossing {
+                        let crossing = if self.segments[t.lane].merge_entry {
+                            // A timeout must not release both cars at once.
+                            format!(",j:2b,gk:1b{}", self.gate(t))
+                        } else if t.crossing {
                             // Over a level crossing a car waits for room past it for as
                             // long as it takes, rather than be left on the tracks.
                             let keep_clear = if seg.crossing.is_some() { ",gk:1b" } else { "" };
@@ -1316,11 +1496,58 @@ impl CarNetwork {
         out
     }
 
+    /// Where traffic checks the actual blocks, even when the map says the road continues.
+    fn road_checks(&self) -> Vec<(String, String)> {
+        let k = self.size;
+        // Front of the car after this step, in the same thousandths as its speed.
+        let mut road =
+            String::from("scoreboard players operation #scan arnis.car = #c arnis.car\n");
+        let mut support = String::new();
+        let gap = "if block ~ ~-0.1 ~ #arnis:car_pass if block ~ ~-1.1 ~ #arnis:car_pass if block ~ ~-2.1 ~ #arnis:car_pass";
+        for (tag, length) in ["!arnis.car.long", "arnis.car.long"]
+            .into_iter()
+            .zip(TRAFFIC_LENGTHS)
+        {
+            let axle = 0.3 * length * k;
+            let _ = writeln!(
+                road,
+                "execute if entity @s[tag={tag}] run scoreboard players add #scan arnis.car {}",
+                (length * k * 500.0).round() as i32
+            );
+            let _ = writeln!(
+                support,
+                "execute if entity @s[tag={tag}] rotated as @s positioned ^ ^ ^{axle:.2} {gap} positioned ^ ^ ^-{back:.2} {gap} run tag @s add arnis.car.fallen",
+                back = 2.0 * axle
+            );
+        }
+        road.push_str(
+            "execute store result entity @s data.probe double 0.001 run scoreboard players get #scan arnis.car\n\
+             function arnis:cars/probe with entity @s data\n",
+        );
+        support.push_str(
+            "execute unless entity @s[tag=arnis.car.fallen] run return 0\n\
+             tag @s add arnis.car.still\n\
+             tag @s remove arnis.car.gate\n\
+             tag @s remove arnis.car.held\n\
+             tag @s remove arnis.car.cross\n\
+             data modify entity @s data merge value {c:0,q:0}\n\
+             scoreboard players set #b arnis.car 1\n\
+             function arnis:cars/brake_switch\n",
+        );
+        vec![
+            ("data/arnis/function/cars/look/road.mcfunction".into(), road),
+            (
+                "data/arnis/function/cars/look/support.mcfunction".into(),
+                support,
+            ),
+        ]
+    }
+
     /// The pack functions that depend on the size of the cars: what a driver checks ahead.
     pub fn look_functions(&self, walkers: bool) -> Vec<(String, String)> {
         let k = self.size;
         let d = |m: f64| format!("{:.2}", m * k);
-        let mut out = Vec::new();
+        let mut out = self.road_checks();
         let mut dispatch = format!(
             "# Right in front, closer than the look ahead below starts: wait. Two on one spot, as\n\
              # where two lanes merge into one, do not see each other there: the newer one waits.\n\
@@ -1562,16 +1789,41 @@ impl CarNetwork {
             "data/arnis/function/cars/gate_queue.mcfunction".to_string(),
             gate,
         ));
+        let reach = d(furthest);
+        let has_merges = self.segments.iter().any(|s| s.merge_entry);
+        // One car leaves the gate at a time. A car already moving
+        // into the same lane has priority over the next arrival.
+        let merge = if has_merges {
+            format!(
+                "$execute if data entity @s data{{j:2b}} positioned $(x) $(y) $(z) if entity \
+                 @e[type=marker,tag=arnis.car,tag=!arnis.car.gate,tag=!arnis.car.driven,tag=!arnis.car.parked,\
+                 distance=..{},nbt={{data:{{s:$(s)}}}}] run return run function arnis:cars/gated\n",
+                d(MERGE_GAP)
+            )
+        } else {
+            String::new()
+        };
+        // A queue probe looking back from the entry can also see both
+        // cars waiting side by side. pick sets s to the outgoing lane
+        // before either moves. Exclude only peers still at this merge.
+        let waiting = if has_merges {
+            format!(
+                "$execute if data entity @s data{{j:2b}} positioned $(x) $(y) $(z) run tag \
+                 @e[type=marker,tag=arnis.car.way,tag=arnis.car.gate,tag=!arnis.car.driven,tag=!arnis.car.parked,\
+                 distance=..{reach},nbt={{data:{{s:$(s),j:2b}}}}] remove arnis.car.way\n"
+            )
+        } else {
+            String::new()
+        };
         out.push((
             "data/arnis/function/cars/gate_at.mcfunction".to_string(),
             format!(
-                "# The cars standing about the lane out of the junction and heading its way, this one\n\
+                "{merge}# The cars standing about the lane out of the junction and heading its way, this one\n\
                  # left out: those gate_queue looks for.\n\
                  $execute positioned $(x) $(y) $(z) as @e[type=marker,tag=arnis.car.still,distance=..{reach},y_rotation=$(gy)] run tag @s add arnis.car.way\n\
                  tag @s remove arnis.car.way\n\
-                 $execute positioned $(x) $(y) $(z) rotated $(gr) 0 run function arnis:cars/gate_queue\n\
+                 {waiting}$execute positioned $(x) $(y) $(z) rotated $(gr) 0 run function arnis:cars/gate_queue\n\
                  $execute positioned $(x) $(y) $(z) run tag @e[type=marker,tag=arnis.car.way,distance=..{reach}] remove arnis.car.way\n",
-                reach = d(furthest),
             ),
         ));
 
@@ -1642,11 +1894,9 @@ impl CarNetwork {
     /// so the pack can turn them up, the brake lights, which take no light from where they
     /// are. The colour comes in as its name, `red`.
     pub fn body_functions(&self) -> Vec<(String, String)> {
-        let k = self.size as f32;
-        KINDS
-            .iter()
-            .map(|&(kind, _)| {
-                let name = kind.name();
+        self.variants()
+            .map(|(kind, size, name)| {
+                let k = size as f32;
                 let model = kind.model();
                 let (width, height) = kind.hitbox();
                 let item = vehicle_models::item_model_named(model, "$(colour)");
@@ -1656,11 +1906,11 @@ impl CarNetwork {
                      $summon item_display $(x) $(y) $(z) {{Tags:[\"arnis.car.part\",\"arnis.car.tail\"],teleport_duration:2,view_range:{VIEW_RANGE}f,{}}}\n",
                     width * k,
                     height * k,
-                    vehicle_models::display_snbt(model, &item, self.size, false, LIFT, ""),
+                    vehicle_models::display_snbt(model, &item, size, false, LIFT, ""),
                     vehicle_models::display_snbt(
                         model,
                         &vehicle_models::brake_item_model(model),
-                        self.size,
+                        size,
                         false,
                         0.0,
                         ",brightness:{sky:7,block:7}",
@@ -1729,9 +1979,12 @@ impl CarNetwork {
 
     /// Every look a car can have, for the resource pack.
     pub fn java_looks(&self) -> Vec<Look> {
-        all_bodies()
-            .into_iter()
-            .map(|(kind, colour)| kind.look(colour))
+        self.kinds()
+            .flat_map(|kind| {
+                kind.colours()
+                    .iter()
+                    .map(move |&(colour, _)| kind.look(colour))
+            })
             .collect()
     }
 
@@ -1761,8 +2014,9 @@ impl CarNetwork {
 
     /// The functions, predicates and block tags that let a rider drive a car themselves.
     pub fn driving_files(&self, chase: Option<&Chase>) -> Vec<(String, String)> {
-        let kinds: Vec<_> = KINDS.iter().map(|&(kind, _)| kind.driving_body()).collect();
+        let kinds: Vec<_> = self.kinds().map(Kind::driving_body).collect();
         let mut out = super::driving::pack_files(&kinds, self.size, self.scale, chase.is_some());
+        out.extend(self.parking_functions());
         if let Some(chase) = chase {
             let setup = super::police::Setup {
                 size: self.size,
@@ -1817,14 +2071,14 @@ impl CarNetwork {
     /// The function that says where a rider sits in the car of the box it runs as.
     pub fn seat_function(&self) -> (String, String) {
         let mut text = String::new();
-        for (kind, _) in KINDS {
+        for (kind, size, name) in self.variants() {
             let (ahead, eye) = kind.seat();
             let _ = writeln!(
                 text,
                 "execute if entity @s[tag=arnis.k_{}] run data modify storage arnis:cars seat set value {{f:{:.2}d,u:{:.2}d}}",
-                kind.name(),
-                ahead * self.size,
-                (eye * self.size - RIDER_EYE_OVER_SEAT).max(0.0),
+                name,
+                ahead * size,
+                (eye * size - RIDER_EYE_OVER_SEAT).max(0.0),
             );
         }
         (
@@ -1859,6 +2113,9 @@ impl CarNetwork {
                     "n": bedrock_addon::list(next),
                     "v": seg.speed,
                 });
+                if seg.merge_entry {
+                    lane["merge"] = json!(MERGE_GAP * self.size);
+                }
                 let caps: Vec<i32> = seg
                     .points
                     .iter()
@@ -1904,6 +2161,7 @@ impl CarNetwork {
             "accel": self.accel(),
             "lanes": lanes,
             "start": start,
+            "parking": self.parking.bedrock_data(self.size),
             "spots": self
                 .spots
                 .iter()
@@ -1921,6 +2179,7 @@ impl CarNetwork {
                 "look": LOOK.map(|(at, r, close)| json!([at, r, close])),
                 "same_way": SAME_WAY_DEG,
                 "long_extra": LONG_EXTRA,
+                "traffic_lengths": TRAFFIC_LENGTHS,
                 "stacked": STACKED,
                 "close_ahead": [CLOSE_AHEAD.0, CLOSE_AHEAD.1],
                 "long_close_ahead": [LONG_CLOSE_AHEAD.0, LONG_CLOSE_AHEAD.1],
@@ -1943,27 +2202,29 @@ impl CarNetwork {
     /// Every body a car can have on Bedrock, each with a seat; with `police`, the police
     /// car too, with its light bar.
     pub fn bedrock_bodies(&self, police: bool) -> Vec<Body> {
-        let mut out: Vec<Body> = all_bodies()
-            .into_iter()
-            .map(|(kind, colour)| {
-                let (ahead, eye) = kind.seat();
-                let (width, height) = kind.hitbox();
-                let cm = |v: f64| (v * 100.0).round() / 100.0;
-                Body {
-                    name: body_name(kind, colour),
-                    fleet: Fleet::Car,
-                    look: kind.look(colour),
-                    size: self.size,
-                    ride: Some(crate::bedrock_addon::Ride {
-                        ahead: cm(ahead * self.size),
-                        up: cm((eye * self.size - RIDER_EYE_OVER_SEAT).max(0.0)
-                            - crate::vehicle_models::LIFT),
-                        width: cm(f64::from(width) * self.size),
-                        height: cm(f64::from(height) * self.size),
-                        camera_radius: None,
-                    }),
-                    parts: Vec::new(),
-                }
+        let mut out: Vec<Body> = self
+            .variants()
+            .flat_map(|(kind, size, name)| {
+                kind.colours().iter().map(move |&(colour, _)| {
+                    let (ahead, eye) = kind.seat();
+                    let (width, height) = kind.hitbox();
+                    let cm = |v: f64| (v * 100.0).round() / 100.0;
+                    Body {
+                        name: format!("car_{name}_{}", colour_name(colour)),
+                        fleet: Fleet::Car,
+                        look: kind.look(colour),
+                        size,
+                        ride: Some(crate::bedrock_addon::Ride {
+                            ahead: cm(ahead * size),
+                            up: cm((eye * size - RIDER_EYE_OVER_SEAT).max(0.0)
+                                - crate::vehicle_models::LIFT),
+                            width: cm(f64::from(width) * size),
+                            height: cm(f64::from(height) * size),
+                            camera_radius: None,
+                        }),
+                        parts: Vec::new(),
+                    }
+                })
             })
             .collect();
         if police {
@@ -1997,12 +2258,12 @@ impl CarNetwork {
     /// What the Bedrock script needs to let players drive the cars: the driving's numbers
     /// and each kind's size; with `chase`, the police chase's.
     pub fn bedrock_drive(&self, chase: Option<&Chase>) -> serde_json::Value {
-        let kinds: serde_json::Map<String, serde_json::Value> = KINDS
-            .iter()
-            .map(|&(kind, _)| {
+        let kinds: serde_json::Map<String, serde_json::Value> = self
+            .variants()
+            .map(|(kind, size, name)| {
                 (
-                    kind.name().to_string(),
-                    super::driving::bedrock_kind(&kind.driving_body(), self.size),
+                    name,
+                    super::driving::bedrock_kind(&kind.driving_body(), size),
                 )
             })
             .collect();
@@ -2026,6 +2287,10 @@ impl CarNetwork {
 
     /// Places the cars whose lanes come from this way.
     pub fn place_way(&self, editor: &mut WorldEditor, way: u64) {
+        self.parking.place_grid(editor, way, self.size);
+        if editor.format() == crate::world_editor::WorldFormat::BedrockMcWorld {
+            return;
+        }
         for &c in self.by_way.get(&way).into_iter().flatten() {
             let car = &self.cars[c];
             let seg = &self.segments[car.segment];
@@ -2166,6 +2431,8 @@ impl Kind {
             Kind::Pickup => "pickup",
             Kind::Truck => "truck",
             Kind::Bus => "bus",
+            Kind::Formula => "formula",
+            Kind::Gt => "gt",
         }
     }
 
@@ -2177,6 +2444,8 @@ impl Kind {
             Kind::Pickup => &PICKUP_COLOURS,
             Kind::Truck => &TRUCK_COLOURS,
             Kind::Bus => &BUS_COLOURS,
+            Kind::Formula => parking::FORMULA_COLOURS,
+            Kind::Gt => parking::GT_COLOURS,
         }
     }
 
@@ -2214,6 +2483,8 @@ impl Kind {
             Kind::Pickup => (0.95, 1.28),
             Kind::Truck => (2.7, 1.95),
             Kind::Bus => (3.9, 2.0),
+            Kind::Formula => (0.1, 1.02),
+            Kind::Gt => (0.1, 1.05),
         }
     }
 
@@ -2231,12 +2502,14 @@ impl Kind {
             Kind::Pickup => (2.8, 1.6),
             Kind::Truck => (4.2, 2.7),
             Kind::Bus => (5.2, 2.6),
+            Kind::Formula => (2.7, 1.15),
+            Kind::Gt => (2.5, 1.35),
         }
     }
 
     /// Length and width at 1:1, mirrors left out: what the kind's model is built to, what
     /// a stop line's points are placed by and the tests of queues and look-aheads go by.
-    fn size_m(self) -> (f64, f64) {
+    const fn size_m(self) -> (f64, f64) {
         match self {
             Kind::Sedan => (4.6, 1.82),
             Kind::Hatchback => (4.0, 1.76),
@@ -2247,6 +2520,8 @@ impl Kind {
             Kind::Pickup => (5.3, 1.95),
             Kind::Truck => (7.6, 2.4),
             Kind::Bus => (10.0, 2.5),
+            Kind::Formula => (5.25, 2.0),
+            Kind::Gt => (4.75, 2.0),
         }
     }
 
@@ -2262,6 +2537,8 @@ impl Kind {
             Kind::Pickup => "car_pickup",
             Kind::Truck => "car_truck",
             Kind::Bus => "car_bus",
+            Kind::Formula => "car_formula",
+            Kind::Gt => "car_gt",
         }
     }
 
@@ -2281,21 +2558,15 @@ fn all_bodies() -> Vec<(Kind, &'static str)> {
 
 /// Whether a kind parks on lots, decks and at pumps: lorries and buses have depots.
 fn parks(kind: Kind) -> bool {
-    !kind.is_long()
+    !kind.is_long() && !kind.racing()
 }
 
-/// Every look a parked car can have, for the resource pack.
-pub fn parked_looks() -> Vec<Look> {
-    all_bodies()
-        .into_iter()
-        .filter(|&(kind, _)| parks(kind))
-        .map(|(kind, colour)| kind.look(colour))
-        .collect()
+#[cfg(test)]
+fn parked_look(h: u64, headroom: f64) -> Option<Look> {
+    parked_kind(h, headroom).map(|(kind, colour)| kind.look(colour))
 }
 
-/// The car parked where the hash `h` falls, each kind and colour as often as on the road,
-/// at 1:1 and no taller than `headroom` blocks; `None` if none fits.
-pub fn parked_look(h: u64, headroom: f64) -> Option<Look> {
+fn parked_kind(h: u64, headroom: f64) -> Option<(Kind, &'static str)> {
     let fits: Vec<(Kind, u32)> = KINDS
         .iter()
         .copied()
@@ -2306,7 +2577,7 @@ pub fn parked_look(h: u64, headroom: f64) -> Option<Look> {
         return None;
     }
     let kind = pick(&fits, h);
-    Some(kind.look(pick(kind.colours(), h >> 24)))
+    Some((kind, pick(kind.colours(), h >> 24)))
 }
 
 /// `red` for red concrete.
@@ -3292,6 +3563,311 @@ mod tests {
     }
 
     #[test]
+    fn a_one_way_fork_arm_keeps_cars_on_its_centreline() {
+        for sign in ["yes", "-1"] {
+            let way = road(
+                7,
+                vec![node(1, 0, 10, &[]), node(2, 120, 10, &[])],
+                &[("lanes", "2"), ("oneway", sign)],
+            );
+            let arms = std::iter::once((7, None)).collect();
+            let net = CarNetwork::build_with_heads(
+                &[way],
+                1.0,
+                false,
+                false,
+                None,
+                None,
+                None,
+                &arms,
+                &world(),
+                flat,
+                open,
+            );
+            assert_eq!(net.segments.len(), 1);
+            let lane = &net.segments[0].points;
+            assert!(lane.iter().all(|p| (p.z - 10.5).abs() < 0.01));
+            assert_eq!(lane[0].x < lane[lane.len() - 1].x, sign == "yes");
+        }
+    }
+
+    #[test]
+    fn parallel_lanes_take_turns_entering_a_single_fork_arm() {
+        let tags = [
+            ("highway", "primary"),
+            ("oneway", "yes"),
+            ("lanes", "2"),
+            ("width", "8"),
+        ];
+        let ways = [
+            road(1, vec![node(1, 0, 0, &[]), node(2, 60, 0, &[])], &tags),
+            road(2, vec![node(2, 60, 0, &[]), node(3, 80, 0, &[])], &tags),
+            road(3, vec![node(3, 80, 0, &[]), node(4, 280, 0, &[])], &tags),
+        ];
+        let build =
+            |roads: &[ProcessedElement], arms: &_, height: fn(&ProcessedWay, i32, i32) -> i32| {
+                CarNetwork::build_with_heads(
+                    roads,
+                    1.0,
+                    false,
+                    false,
+                    None,
+                    None,
+                    None,
+                    arms,
+                    &world(),
+                    height,
+                    open,
+                )
+            };
+        let ordinary = build(&ways, &FnvHashMap::default(), flat);
+        assert_eq!(ordinary.segments.len(), 6);
+        assert!(ordinary.segments.iter().all(|s| !s.merge_entry));
+        assert!(!ordinary.storage_function().contains("j:2b"));
+        let arms = [(2, None)].into_iter().collect();
+        let fork = build(&ways, &arms, flat);
+        assert_eq!(fork.segments.len(), 5);
+        let data = fork.bedrock_data();
+        for (i, seg) in fork.segments.iter().enumerate() {
+            assert_eq!(seg.merge_entry, seg.way == 2);
+            assert_eq!(
+                data["lanes"][i]["merge"].as_f64(),
+                (seg.way == 2).then_some(MERGE_GAP)
+            );
+            if seg.way == 1 {
+                assert!(seg.points.last().unwrap().x < 58.0);
+                assert_eq!(seg.next.len(), 1);
+                assert!(fork.segments[seg.next[0].lane].merge_entry);
+            }
+        }
+        assert_eq!(fork.storage_function().matches("j:2b,gk:1b").count(), 2);
+
+        // A steep approach must keep its last road step. The first point
+        // ahead, where a car looks for the other, must still be close.
+        let slope = build(
+            &ways,
+            &arms,
+            |w, x, _| if w.id == 1 { (60 - x) / 2 } else { 0 },
+        );
+        for lane in slope.segments.iter().filter(|s| s.way == 1) {
+            let end = lane.points.last().unwrap();
+            assert!(end.x >= 60.0);
+            let turn = &lane.next[0];
+            let target = &slope.segments[turn.lane].points[turn.entry];
+            assert!(target.x > end.x && (target.x - end.x).hypot(target.z - end.z) < MERGE_GAP);
+        }
+
+        // A short approach must not disappear as a side effect of moving its stop.
+        let mut split = ways.to_vec();
+        split[0] = road(1, vec![node(5, 54, 0, &[]), node(2, 60, 0, &[])], &tags);
+        split.push(road(
+            4,
+            vec![node(1, 0, 0, &[]), node(5, 54, 0, &[])],
+            &tags,
+        ));
+        let short = build(&split, &arms, flat);
+        for lane in short.segments.iter().filter(|s| s.way == 4) {
+            assert_eq!(short.segments[lane.next[0].lane].way, 1);
+        }
+    }
+
+    #[test]
+    fn cars_waiting_at_the_same_merge_do_not_block_the_exit_queue() {
+        let tags = [("oneway", "yes"), ("lanes", "2"), ("width", "16")];
+        let ways = [
+            road(1, vec![node(1, -300, 0, &[]), node(2, 60, 0, &[])], &tags),
+            road(2, vec![node(2, 60, 0, &[]), node(3, 100, 0, &[])], &tags),
+        ];
+        let net = CarNetwork::build_with_heads(
+            &ways,
+            3.0,
+            false,
+            false,
+            None,
+            None,
+            None,
+            &[(2, None)].into_iter().collect(),
+            &world(),
+            |w, x, _| {
+                if w.id == 1 {
+                    ((60 - x) / 2).min(6)
+                } else {
+                    i32::from(x >= 65)
+                }
+            },
+            open,
+        );
+        // A step on the way out puts the first backward queue probe
+        // within reach of both cars still standing at the gate.
+        let probe = LOOK[0].1 * net.size;
+        let exit = net.segments.iter().position(|s| s.merge_entry).unwrap();
+        let approaches: Vec<_> = net.segments.iter().filter(|s| s.way == 1).collect();
+        assert_eq!(approaches.len(), 2);
+        for lane in approaches {
+            let turn = &lane.next[0];
+            assert_eq!(turn.lane, exit);
+            assert!(net.gate(turn).contains("gb:1b"));
+            let start = lane.points.last().unwrap();
+            let target = net.segments[exit].points[turn.entry];
+            let gap = (target.x - probe - start.x).hypot(target.z - start.z);
+            assert!(gap.hypot(target.y - start.y) < probe);
+        }
+        let at = net
+            .look_functions(false)
+            .into_iter()
+            .find(|(path, _)| path.ends_with("cars/gate_at.mcfunction"))
+            .unwrap()
+            .1;
+        let (marked, queue) = at.split_once("run function arnis:cars/gate_queue").unwrap();
+        let (before, after) = marked.split_once("run tag @s add arnis.car.way").unwrap();
+        // Already entering traffic still holds the gate. Only other
+        // waiters for this lane are removed before the queue is checked.
+        assert!(before.contains("tag=!arnis.car.gate"));
+        let peers = after
+            .lines()
+            .find(|line| line.contains("tag=arnis.car.gate"))
+            .unwrap();
+        assert!(peers.starts_with("$execute if data entity @s data{j:2b}"));
+        assert!(peers.ends_with("nbt={data:{s:$(s),j:2b}}] remove arnis.car.way"));
+        let reach = |line: &str| {
+            line.split_once("distance=..")
+                .unwrap()
+                .1
+                .split([',', ']'])
+                .next()
+                .unwrap()
+                .parse::<f64>()
+                .unwrap()
+        };
+        assert_eq!(reach(peers), reach(queue));
+    }
+
+    #[test]
+    fn a_turn_does_not_cut_off_the_bottom_of_a_fork_ramp() {
+        let junction = node(2, 20, 10, &[("highway", "traffic_signals")]);
+        for sign in ["yes", "-1"] {
+            let tags = [("lanes", "2"), ("oneway", sign)];
+            let ways = [
+                road(7, vec![node(1, 0, 10, &[]), junction.clone()], &tags),
+                road(8, vec![node(3, 0, 17, &[]), junction.clone()], &tags),
+                road(
+                    9,
+                    vec![junction.clone(), node(4, 100, 10, &[])],
+                    &[("lanes", "4"), ("oneway", sign)],
+                ),
+            ];
+            let arms = [(7, Some(junction.id)), (8, None)].into_iter().collect();
+            let network = CarNetwork::build_with_heads(
+                &ways,
+                1.0,
+                false,
+                true,
+                None,
+                None,
+                None,
+                &arms,
+                &world(),
+                |w, x, _| if w.id == 7 { (20 - x) / 2 } else { 0 },
+                open,
+            );
+            let end = |id| {
+                let lane = &network
+                    .segments
+                    .iter()
+                    .find(|s| s.way == id)
+                    .unwrap()
+                    .points;
+                if sign == "yes" {
+                    lane.last().unwrap()
+                } else {
+                    &lane[0]
+                }
+            };
+            assert_eq!(end(7).y, 1.0);
+            assert_eq!(end(7).x, 20.5);
+            assert!(end(8).x < 19.0, "the level lane keeps its turning room");
+            if sign == "yes" {
+                let ramp = network.segments.iter().find(|s| s.way == 7).unwrap();
+                let stop = ramp
+                    .points
+                    .iter()
+                    .find(|p| p.stop.is_some() && p.holds == Holds::Cars)
+                    .unwrap();
+                assert!(
+                    stop.x + Holds::Cars.reach() < 19.0,
+                    "wait outside the junction"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_side_turn_after_a_merge_stays_on_the_near_arm() {
+        let tags = [("highway", "primary"), ("lanes", "2"), ("oneway", "yes")];
+        let arms = [(7, Some(2)), (8, None)].into_iter().collect();
+        for side in [-1, 1] {
+            let junction = node(2, 20, 10, &[]);
+            let exit = node(4, 32, 10, &[]);
+            let mut ways = [
+                road(7, vec![node(1, 0, 10, &[]), junction.clone()], &tags),
+                road(
+                    8,
+                    vec![node(3, 0, 10 + side * 7, &[]), junction.clone()],
+                    &tags,
+                ),
+                road(
+                    9,
+                    vec![junction, exit.clone(), node(5, 150, 10, &[])],
+                    &[
+                        ("highway", "primary"),
+                        ("lanes", "4"),
+                        ("width", "13"),
+                        ("oneway", "yes"),
+                    ],
+                ),
+                road(10, vec![exit, node(6, 32, 10 + side * 120, &[])], &tags),
+            ];
+            if side < 0 {
+                ways.swap(0, 1);
+            }
+            let build = |obstacle| {
+                CarNetwork::build_with_heads(
+                    &ways,
+                    1.0,
+                    side < 0,
+                    false,
+                    None,
+                    None,
+                    None,
+                    &arms,
+                    &world(),
+                    |w, x, _| if w.id == 7 { (20 - x) / 2 } else { 0 },
+                    |x, z| obstacle && x == 16 && z == 10 - side,
+                )
+            };
+            let net = build(false);
+            let arm = |way| net.segments.iter().find(|s| s.way == way).unwrap();
+            let leads_to = |way, target| {
+                arm(way)
+                    .next
+                    .iter()
+                    .any(|t| net.segments[t.lane].way == target)
+            };
+            assert!(leads_to(7, 9) && leads_to(8, 9));
+            assert!(leads_to(8, 10) && !leads_to(7, 10));
+            let ramp = arm(7).points.last().unwrap();
+            assert!((ramp.z - 10.5) * f64::from(side) <= -1.0);
+            assert!((arm(8).points.last().unwrap().z - ramp.z).abs() >= 3.0);
+
+            // An obstruction partway along the shifted lane, away from
+            // either end, leaves the original centreline in place.
+            let blocked = build(true);
+            let ramp = blocked.segments.iter().find(|s| s.way == 7).unwrap();
+            assert!(ramp.points.iter().all(|p| p.z == 10.5));
+        }
+    }
+
+    #[test]
     fn cars_keep_to_their_lane_and_never_turn_back_from_one() {
         let way = |id, from: i32, to: i32| {
             road(
@@ -4106,6 +4682,7 @@ mod tests {
                 Some(&heads),
                 None,
                 None,
+                &FnvHashMap::default(),
                 &world(),
                 flat,
                 open,
@@ -4155,6 +4732,7 @@ mod tests {
                 None,
                 Some(&painted),
                 None,
+                &FnvHashMap::default(),
                 &world(),
                 flat,
                 open,
@@ -4255,6 +4833,7 @@ mod tests {
             points,
             next,
             into_junction: false,
+            merge_entry: false,
             crossing: None,
             turns_back: false,
             stub: false,
@@ -4296,6 +4875,7 @@ mod tests {
                     Vec::new(),
                 ),
             ],
+            parking: Parking::default(),
             cars: Vec::new(),
             by_way: FnvHashMap::default(),
             spots: BTreeMap::new(),
@@ -4518,6 +5098,7 @@ mod tests {
                     arcs: vec![0.0, 0.0],
                     next: Vec::new(),
                     into_junction: false,
+                    merge_entry: false,
                     crossing: None,
                     turns_back: false,
                     stub: false,
@@ -4526,6 +5107,7 @@ mod tests {
                     density: 0.0,
                 })
                 .collect(),
+            parking: Parking::default(),
             cars: Vec::new(),
             by_way: FnvHashMap::default(),
             spots: BTreeMap::new(),
@@ -4621,12 +5203,42 @@ mod tests {
     }
 
     #[test]
+    fn traffic_probes_use_world_scale_for_both_body_sizes_but_not_for_block_heights() {
+        for (size, sedan, bus, axle, rear) in [
+            (0.5, 1150, 2500, "0.69", "3.00"),
+            (1.0, 2300, 5000, "1.38", "6.00"),
+            (2.0, 4600, 10000, "2.76", "12.00"),
+        ] {
+            let net =
+                CarNetwork::build(&crossroads(false), size, false, false, &world(), flat, open);
+            let functions = net.road_checks();
+            let road = &functions[0].1;
+            let support = &functions[1].1;
+            assert!(road.contains(&format!(
+                "tag=!arnis.car.long] run scoreboard players add #scan arnis.car {sedan}\n"
+            )));
+            assert!(road.contains(&format!(
+                "tag=arnis.car.long] run scoreboard players add #scan arnis.car {bus}\n"
+            )));
+            assert!(support.contains(&format!("positioned ^ ^ ^{axle} if block ~ ~-0.1 ~")));
+            assert!(support.contains(&format!("positioned ^ ^ ^-{rear} if block ~ ~-0.1 ~")));
+            assert_eq!(support.matches("if block ~ ~-2.1 ~").count(), 4);
+            let data = net.bedrock_data();
+            assert_eq!(
+                data["rules"]["traffic_lengths"],
+                serde_json::json!([4.6, 10.0])
+            );
+            assert_eq!(data["size"], size);
+        }
+    }
+
+    #[test]
     fn the_look_functions_scale_with_the_cars() {
         let net = CarNetwork::build(&crossroads(false), 2.0, false, false, &world(), flat, open);
         let looks = net.look_functions(false);
         // Look's eight, the dispatch, conflict and its sixteen ways through, the gate's two,
-        // clear and ease.
-        assert_eq!(looks.len(), 2 * 8 + 1 + 1 + PATH_SLICES + 2 + 2);
+        // clear, ease, road and support.
+        assert_eq!(looks.len(), 2 * 8 + 1 + 1 + PATH_SLICES + 2 + 4);
         let h0 = &looks
             .iter()
             .find(|(p, _)| p.ends_with("h0.mcfunction"))
@@ -4701,6 +5313,7 @@ mod tests {
     /// drive, and under a deck only those that fit.
     #[test]
     fn parked_cars_are_road_cars_that_fit_their_space() {
+        let pool = CarNetwork::build(&[], 1.0, false, false, &world(), flat, open).parked_looks();
         let mut seen = HashMap::new();
         for h in 0..20_000u64 {
             let h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -4717,11 +5330,25 @@ mod tests {
                 "{}",
                 low.model
             );
-            assert!(parked_looks().contains(&look));
+            assert!(pool.contains(&look));
         }
         assert_eq!(seen.len(), 7);
         assert!(seen["car_sedan"] > seen["car_city"]);
         assert!(parked_look(1, 1.0).is_none());
+    }
+
+    #[test]
+    fn a_second_player_approaching_the_same_bay_cannot_spawn_another_hitbox() {
+        let net = CarNetwork::build(&[], 1.0, false, false, &world(), flat, open);
+        let (_, near) = net
+            .parking_functions()
+            .into_iter()
+            .find(|(path, _)| path.ends_with("/near.mcfunction"))
+            .unwrap();
+        assert!(near.starts_with(
+            "execute if entity @e[type=interaction,tag=arnis.bay,distance=..0.02] run return 0\n"
+        ));
+        assert!(near.contains("run summon interaction"));
     }
 
     #[test]
@@ -5474,13 +6101,50 @@ mod tests {
     }
 
     #[test]
+    fn race_cars_have_bodies_and_seats_without_any_traffic_or_respawn_slots() {
+        let elements = [road(
+            5,
+            vec![node(1, -200, 0, &[]), node(2, 200, 0, &[])],
+            &[
+                ("highway", "raceway"),
+                ("sport", "motor"),
+                ("surface", "asphalt"),
+            ],
+        )];
+        let net = CarNetwork::build(&elements, 1.0, false, false, &world(), flat, open);
+        assert!(net.java_looks().iter().any(|l| l.model == "car_formula"));
+        for k in ["formula", "gt"] {
+            assert!(net
+                .bedrock_bodies(false)
+                .iter()
+                .any(|b| b.name.starts_with(&format!("car_{k}_")) && b.ride.is_some()));
+            assert!(net.seat_function().1.contains(&format!("arnis.k_{k}]")));
+            assert!(!net.kind_function().1.contains(k));
+        }
+        let blocked = CarNetwork::build(&elements, 1.0, false, false, &world(), flat, |_, _| true);
+        assert!(!blocked
+            .java_looks()
+            .iter()
+            .any(|l| l.model == "car_formula"));
+    }
+
+    #[test]
     fn every_car_body_has_a_model_of_its_kind_s_size_with_brake_lights() {
         let net = CarNetwork::build(&crossroads(false), 2.0, false, false, &world(), flat, open);
         let bodies = net.bedrock_bodies(false);
-        assert_eq!(bodies.len(), all_bodies().len());
         let names: FnvHashSet<&str> = bodies.iter().map(|b| b.name.as_str()).collect();
         assert_eq!(names.len(), bodies.len(), "names are unique");
-        for (kind, _) in KINDS {
+        assert_eq!(bodies.len(), all_bodies().len() + net.parked_looks().len());
+        for body in &bodies {
+            if let Some(name) = body.name.strip_prefix("car_park_") {
+                assert!(names.contains(format!("car_{name}").as_str()));
+                assert_eq!(body.size, 1.0);
+                assert!(body.ride.is_some());
+            } else {
+                assert_eq!(body.size, 2.0);
+            }
+        }
+        for kind in net.kinds().chain([Kind::Formula, Kind::Gt]) {
             let model = vehicle_models::model(kind.model());
             assert!(model.has_brake(), "{kind:?}");
             let [lo, hi] = model.meta().bounds;
@@ -5530,6 +6194,7 @@ mod tests {
                 None,
                 None,
                 crossings,
+                &FnvHashMap::default(),
                 &scene::world(),
                 flat,
                 open,
@@ -5630,6 +6295,7 @@ mod tests {
             None,
             None,
             Some(&plan),
+            &FnvHashMap::default(),
             &scene::world(),
             flat,
             open,
@@ -5688,6 +6354,7 @@ mod tests {
                 None,
                 None,
                 Some(&plan),
+                &FnvHashMap::default(),
                 &scene::world(),
                 flat,
                 open,

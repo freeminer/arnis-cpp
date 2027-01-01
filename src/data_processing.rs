@@ -356,7 +356,7 @@ fn process_element(
     rail_tunnel_points: &mut Vec<railways::RailTunnelPoint>,
     tunnel_internal_endpoints: &highways::TunnelInternalEndpoints,
     tunnel_portals: &highways::TunnelPortalMap,
-    tunnel_cells: &mut Vec<highways::HighwayTunnelCell>,
+    road_work: &mut highways::RoadWork,
     part_groups: &PartGroups,
     relation_part_groups: &RelationPartGroups,
     group_members: &FnvHashMap<u64, Vec<u64>>,
@@ -430,6 +430,9 @@ fn process_element(
             {
                 blueprint::generate_outline(editor, way);
             } else if way.tags.contains_key("building") || way.tags.contains_key("building:part") {
+                if raceways::spans::draw(editor, way, road_mask, flood_fill_cache, args) {
+                    return;
+                }
                 // parts of one building share a style seed so untagged parts match
                 let group_seed = part_groups.get(&way.id).copied().unwrap_or(way.id);
                 let ctx = building_context(
@@ -480,7 +483,7 @@ fn process_element(
                     tunnel_internal_endpoints,
                     tunnel_portals,
                     tunnel_footprint,
-                    tunnel_cells,
+                    road_work,
                     road_markings,
                     building_footprints,
                 );
@@ -708,7 +711,11 @@ fn process_element(
                 crossings.place(editor, node);
             }
             if node.tags.contains_key("door") || node.tags.contains_key("entrance") {
-                doors::generate_doors(editor, node);
+                // A tunnel entrance is at the portal, below the surface.
+                // A standalone door here would hang over the open cut.
+                if !tunnel_portals.is_open_end((node.x, node.z)) {
+                    doors::generate_doors(editor, node);
+                }
             } else if node.tags.get("natural").map(String::as_str) == Some("tree")
                 && !node.tags.contains_key(christmas::REPLACED_TAG)
             {
@@ -766,7 +773,7 @@ fn process_element(
                     tunnel_internal_endpoints,
                     tunnel_portals,
                     tunnel_footprint,
-                    tunnel_cells,
+                    road_work,
                     road_markings,
                     building_footprints,
                 );
@@ -1488,20 +1495,14 @@ pub fn generate_world_with_options(
     let first_map_id = if let Some(unit) = one_world.and_then(|run| run.unit.as_ref()) {
         // A piece of a job has its own range, as pieces build side by side.
         unit.first_map_id
-    } else if world_format == WorldFormat::JavaAnvil {
-        let layout = crate::world_utils::WorldLayout::of(&output_path);
-        crate::map_item::next_map_id(&layout.maps_dir(&output_path))
+    } else if world_format == WorldFormat::JavaAnvil && (place_branding || args.signage.enabled()) {
+        crate::map_item::begin_map_ids(&output_path)?
     } else {
         crate::map_item::FIRST_MAP_ID
     };
     let first_decal_id = first_map_id
-        + if wants_map_item {
-            2
-        } else if place_branding {
-            1
-        } else {
-            0
-        };
+        .checked_add(i32::from(wants_map_item) + i32::from(place_branding))
+        .ok_or(crate::map_item::NO_MAP_IDS)?;
     // Road markings, ski runs and their board decals read the whole job's region.
     let sign_region = {
         let job = ground.anchor().unwrap_or(&llbbox);
@@ -1510,7 +1511,8 @@ pub fn generate_world_with_options(
             (job.min().lng() + job.max().lng()) / 2.0,
         )
     };
-    // Motorway guide signs read the job's country, like the region above.
+    // Signs, paint and traffic share the job's driving side. A sign
+    // region can include countries with different traffic rules.
     let guide_style = {
         let job = ground.anchor().unwrap_or(&llbbox);
         crate::element_processing::guide_signs::Style::at(
@@ -1518,25 +1520,27 @@ pub fn generate_world_with_options(
             (job.min().lng() + job.max().lng()) / 2.0,
         )
     };
-    let mut signage_ctx: Option<Arc<signage::SignageContext>> = (world_format
-        == WorldFormat::JavaAnvil)
-        .then(|| {
-            signage::build_context(
-                &elements,
-                args,
-                llbbox,
-                first_decal_id,
-                sign_region,
-                guide_style,
-                &xzbbox,
-            )
-        })
-        .flatten()
-        .map(Arc::new);
+    let mut signage_ctx: Option<Arc<signage::SignageContext>> =
+        (world_format == WorldFormat::JavaAnvil && args.signage.enabled())
+            .then(|| {
+                signage::build_context(
+                    &elements,
+                    args,
+                    llbbox,
+                    first_decal_id,
+                    sign_region,
+                    guide_style,
+                    &xzbbox,
+                )
+            })
+            .transpose()?
+            .map(Arc::new);
     if let (Some(t), Some(_)) = (signage_start, signage_ctx.as_ref()) {
         eprintln!("[BENCHMARK] signage_prepass_ms={}", t.elapsed().as_millis());
     }
     if let Some(ctx) = &signage_ctx {
+        // A piece must fit its reservation before saving any frames that use these ids.
+        crate::map_item::check_decal_ids(&ctx.registry)?;
         editor.set_signage(Arc::clone(ctx));
         println!(
             "  Signage: {} distinct decals ({} map tiles), {} named intersections",
@@ -1673,10 +1677,12 @@ pub fn generate_world_with_options(
     if one_world.is_some() {
         highway_connectivity.meet_at_edge_of(own_rect.clone());
     }
+    let drives_on_left = guide_style.drives_on_left();
     let road_markings = road_markings::RoadMarkingIndex::build_with(
         &elements,
         args.scale,
         sign_region,
+        drives_on_left,
         args.road_detail.paints_crossings(),
         // A One World piece sees only its clipped share of the signalised crossings.
         one_world.is_none() || args.road_detail == road_detail::RoadDetail::Max,
@@ -1692,7 +1698,7 @@ pub fn generate_world_with_options(
 
     // Collect underground railway centerline points for post-ground-fill air carving (phase 2).
     let mut rail_tunnel_points: Vec<railways::RailTunnelPoint> = Vec::new();
-    let mut tunnel_cells: Vec<highways::HighwayTunnelCell> = Vec::new();
+    let mut road_work = highways::RoadWork::default();
 
     // Set ground reference in the editor to enable elevation-aware block placement
     editor.set_ground(Arc::clone(&ground));
@@ -1712,6 +1718,9 @@ pub fn generate_world_with_options(
     allotments::prepare(&mut elements, args.scale);
     mobile_homes::prepare(&mut elements, args.scale);
     fortifications::mark_castle_grounds(&mut elements, args.scale);
+    if args.mode != GenerationMode::Blueprint {
+        raceways::spans::mark(&mut elements, args.scale);
+    }
     buildings::levels_around::mark(&mut elements, args.scale, one_world.is_some());
     // Nested areas render correctly only if the smallest one writes first.
     sort_ground_fill_areas(&mut elements);
@@ -1761,6 +1770,8 @@ pub fn generate_world_with_options(
     // posts or a part bridging the street, which the road runs on under.
     let wall_footprints = Arc::new(wall_footprints);
     editor.set_wall_footprints(Arc::clone(&wall_footprints));
+    let mapped_roofs = crate::element_processing::rooftops::MappedRoofs::collect(&elements);
+    editor.mapped_roofs = mapped_roofs.clone();
     // And the water it stops at, block for block.
     let water_areas = Arc::new(flood_fill_cache.collect_water_areas(&elements, &clip_bbox));
     editor.set_water_areas(Arc::clone(&water_areas));
@@ -1924,6 +1935,9 @@ pub fn generate_world_with_options(
     editor.set_playground_clutter(Arc::clone(&playground_clutter));
     let clear_corridors = Arc::new(aerialways::clear_corridors(&elements, &xzbbox));
     editor.set_clear_corridors(Arc::clone(&clear_corridors));
+    let runoff =
+        crate::ground_generation::raceway_runoff(&elements, &clip_bbox, args.scale).map(Arc::new);
+    editor.raceway_runoff = runoff.clone();
     // Ski runs, planned whole so their snow, aisles and poles agree across the tiles.
     let piste_index = {
         let height = |x: i32, z: i32| editor.get_ground_level(x, z);
@@ -1990,7 +2004,7 @@ pub fn generate_world_with_options(
             crate::element_processing::traffic_lights::SignalIndex::build_beside(
                 &elements,
                 args.scale,
-                sign_region.drives_on_left(),
+                drives_on_left,
                 &road_mask,
                 &mapped_paths,
                 crate::element_processing::traffic_lights::Ground {
@@ -2134,6 +2148,16 @@ pub fn generate_world_with_options(
         one_world.is_some().then_some(&own_rect),
     );
 
+    if args.terrain() {
+        highway_connectivity.plan_continuations(
+            &elements,
+            &editor,
+            &tunnel_portals,
+            &bridge_structures,
+            args.scale,
+        );
+    }
+
     // Resolved before the 3D archetypes so they never claim a landmark's element.
     let relief = editor.elevation_blocks_per_meter();
     let mut landmarks = skylights::with_taken(&ground_skylights, &mut elements, |elements| {
@@ -2169,7 +2193,6 @@ pub fn generate_world_with_options(
                 args,
                 landmarks.suppressed(),
                 entries.held(),
-                llbbox,
             )
         })
     });
@@ -2236,7 +2259,6 @@ pub fn generate_world_with_options(
     // stand open, built as the traffic lights are then.
     let crossings = {
         use crate::element_processing::level_crossings::{CrossingPlan, Draw};
-        let drives_on_left = sign_region.drives_on_left();
         let post_ground = crate::element_processing::traffic_lights::Ground {
             stands: &|x, z| post_stands(&editor, &wall_footprints, x, z),
             lane: &|x, z| carriageway.contains(x, z),
@@ -2289,11 +2311,12 @@ pub fn generate_world_with_options(
         let net = crate::element_processing::cars::CarNetwork::build_with_heads(
             &elements,
             args.scale,
-            sign_region.drives_on_left(),
+            drives_on_left,
             extras.traffic_lights,
             traffic_signals.as_deref().filter(|s| s.cycling()),
             Some(&road_markings),
             crossings.as_deref(),
+            &bridge_structures.fork_arms,
             &xzbbox,
             |way, x, z| surfaces.y_at(way, x, z),
             // Where the road stops short of a building, a mapped sidewalk or a verge, the
@@ -2320,7 +2343,7 @@ pub fn generate_world_with_options(
             crate::element_processing::pedestrians::WalkNetwork::build(
                 &elements,
                 args.scale,
-                sign_region.drives_on_left(),
+                drives_on_left,
                 extras.traffic_lights,
                 crossings.as_deref().map_or(&[], |c| c.walk_stops()),
                 &xzbbox,
@@ -2334,16 +2357,10 @@ pub fn generate_world_with_options(
         editor.set_walk_probe(Arc::clone(probe));
     }
     extras.pedestrians = walk_network.is_some();
-    // Java places the cars as the roads are built; Bedrock's add-on brings them in itself.
-    let placed_cars = car_network
-        .clone()
-        .filter(|_| world_format == WorldFormat::JavaAnvil);
-    if let Some(cars) = &placed_cars {
+    // A tile either writes Java displays or records the occupied bays for the Bedrock add-on.
+    if let Some(cars) = &car_network {
         editor.set_car_network(Arc::clone(cars));
     }
-    // With moving vehicles on Java, parked cars are the same models as the moving ones.
-    let parked_car_models = extras.cars && world_format == WorldFormat::JavaAnvil;
-    editor.set_parked_car_models(parked_car_models);
     // Boats float on the water as it was built, so it is read back along their routes.
     let ship_plan = extras
         .cars
@@ -2446,7 +2463,7 @@ pub fn generate_world_with_options(
             extras.police,
         );
         looks.extend(ship_plan.iter().flat_map(|plan| plan.possible_looks()));
-        let parked = parked_looks(parked_car_models);
+        let parked = parked_looks(car_network.as_deref());
         // Numbered before any display is written, so a world gets the same numbers each run.
         if !java_version.item_models() {
             crate::java_version::set_model_numbers(Some(crate::java_version::ModelNumbers::new(
@@ -2526,6 +2543,12 @@ pub fn generate_world_with_options(
         crate::element_processing::stadiums::prescan(&elements, args, &taken)
     };
     let stadium_suppressed = stadiums.suppressed();
+    let pitch_levels =
+        (one_world.is_none() && args.mode == GenerationMode::GeoTerrain).then(|| {
+            stadiums.pitch_levels(&editor, |x, z| {
+                road_mask.contains(x, z) || rail_mask.contains(x, z)
+            })
+        });
     let ground_skylights = Arc::new(if ground_skylights.is_empty() {
         Default::default()
     } else {
@@ -2855,6 +2878,7 @@ pub fn generate_world_with_options(
             tile_editor.set_junctions(Arc::clone(&road_junctions));
             tile_editor.set_kerb_strips(Arc::clone(&kerb_strips));
             tile_editor.set_wall_footprints(Arc::clone(&wall_footprints));
+            tile_editor.mapped_roofs = mapped_roofs.clone();
             tile_editor.set_water_areas(Arc::clone(&water_areas));
             if let Some(doors) = &replaced_doors {
                 tile_editor.set_replaced_doors(Arc::clone(doors));
@@ -2867,6 +2891,7 @@ pub fn generate_world_with_options(
             tile_editor.set_mapped_cranes(Arc::clone(&mapped_cranes));
             tile_editor.set_playground_clutter(Arc::clone(&playground_clutter));
             tile_editor.set_clear_corridors(Arc::clone(&clear_corridors));
+            tile_editor.raceway_runoff = runoff.clone();
             tile_editor.set_pistes(Arc::clone(&piste_index));
             if !ground_skylights.is_empty() {
                 tile_editor.set_skylights(Arc::clone(&ground_skylights));
@@ -2890,10 +2915,9 @@ pub fn generate_world_with_options(
             if let Some(plan) = &crossings {
                 tile_editor.set_crossings(Arc::clone(plan));
             }
-            if let Some(cars) = &placed_cars {
+            if let Some(cars) = &car_network {
                 tile_editor.set_car_network(Arc::clone(cars));
             }
-            tile_editor.set_parked_car_models(parked_car_models);
             if let Some(heights) = &rail_heights {
                 tile_editor.set_rail_heights(Arc::clone(heights));
             }
@@ -2904,10 +2928,13 @@ pub fn generate_world_with_options(
                 tile_bounds.max_z - 1,
             );
             tile_editor.set_stations(Arc::clone(&stations));
+            if let Some(levels) = &pitch_levels {
+                levels.register(&mut tile_editor);
+            }
             stations.register_levels(&mut tile_editor);
 
             let mut tile_rail_tunnel_points: Vec<railways::RailTunnelPoint> = Vec::new();
-            let mut tile_tunnel_cells: Vec<highways::HighwayTunnelCell> = Vec::new();
+            let mut tile_road_work = highways::RoadWork::default();
 
             highways::note_squares(
                 &mut tile_editor,
@@ -2975,7 +3002,7 @@ pub fn generate_world_with_options(
                     &mut tile_rail_tunnel_points,
                     &tunnel_internal_endpoints,
                     &tunnel_portals,
-                    &mut tile_tunnel_cells,
+                    &mut tile_road_work,
                     &part_groups,
                     &relation_parts,
                     &group_members,
@@ -3070,10 +3097,7 @@ pub fn generate_world_with_options(
                     &mut tile_editor,
                     &tile_rail_tunnel_points,
                 );
-                lights.extend(highways::carve_highway_tunnel_interior(
-                    &mut tile_editor,
-                    &tile_tunnel_cells,
-                ));
+                lights.extend(tile_road_work.finish(&mut tile_editor));
                 highways::light_tunnels(&mut tile_editor, &lights, args.post_apocalyptic);
                 stations::carve_voids(&mut tile_editor, &tile_station_voids);
             }
@@ -3105,7 +3129,7 @@ pub fn generate_world_with_options(
                 tile_idx,
                 tile_editor.into_world(),
                 tile_rail_tunnel_points,
-                tile_tunnel_cells,
+                tile_road_work,
                 tile_road_overrides,
                 tile_station_voids,
                 tile_transparent_to_snow,
@@ -3166,7 +3190,7 @@ pub fn generate_world_with_options(
                         tile_idx,
                         tile_world,
                         tile_rail_tunnel_points,
-                        tile_tunnel_cells,
+                        tile_road_work,
                         tile_road_overrides,
                         tile_station_voids,
                         tile_transparent_to_snow,
@@ -3277,7 +3301,7 @@ pub fn generate_world_with_options(
                                     .into_iter()
                                     .filter(|p| tiles[tile_idx].contains(p.0, p.1)),
                             );
-                            tunnel_cells.extend(tile_tunnel_cells);
+                            road_work.extend(tile_road_work);
                             station_voids.extend(
                                 tile_station_voids
                                     .into_iter()
@@ -3331,6 +3355,9 @@ pub fn generate_world_with_options(
         drop(elements);
     } else {
         // Small area: sequential processing along the original code path.
+        if let Some(levels) = &pitch_levels {
+            levels.register(&mut editor);
+        }
         stations.register_levels(&mut editor);
         let elements_count: usize = elements.len();
         // A way's flood fill is read by the way itself and by every relation
@@ -3467,7 +3494,7 @@ pub fn generate_world_with_options(
                 &mut rail_tunnel_points,
                 &tunnel_internal_endpoints,
                 &tunnel_portals,
-                &mut tunnel_cells,
+                &mut road_work,
                 &part_groups,
                 &relation_parts,
                 &group_members,
@@ -3593,12 +3620,7 @@ pub fn generate_world_with_options(
         if !rail_tunnel_points.is_empty() {
             lights = railways::carve_rail_tunnel_interior(&mut editor, &rail_tunnel_points);
         }
-        if !tunnel_cells.is_empty() {
-            lights.extend(highways::carve_highway_tunnel_interior(
-                &mut editor,
-                &tunnel_cells,
-            ));
-        }
+        lights.extend(road_work.finish(&mut editor));
         highways::light_tunnels(&mut editor, &lights, args.post_apocalyptic);
         stations::carve_voids(&mut editor, &station_voids);
     }
@@ -3997,7 +4019,7 @@ pub fn generate_world_with_options(
                 crossings.as_deref(),
                 extras.police,
             ),
-            &parked_looks(parked_car_models),
+            &parked_looks(car_network.as_deref()),
         );
         if extras.police {
             vehicle_pack.extend(crate::element_processing::police::sound_files());
@@ -4172,12 +4194,10 @@ fn pack_looks(
 }
 
 /// Every look a parked car can have, when parked cars are models.
-fn parked_looks(models: bool) -> Vec<crate::vehicle_models::Look> {
-    if models {
-        crate::element_processing::cars::parked_looks()
-    } else {
-        Vec::new()
-    }
+fn parked_looks(
+    net: Option<&crate::element_processing::cars::CarNetwork>,
+) -> Vec<crate::vehicle_models::Look> {
+    net.map_or_else(Vec::new, |cars| cars.parked_looks())
 }
 
 /// Puts the boats on the routes whose water turned out to carry them.

@@ -100,6 +100,8 @@ static MODELS: &[Model] = &[
     model!("car_pickup", brake),
     model!("car_truck", brake),
     model!("car_bus", brake),
+    model!("car_formula", brake),
+    model!("car_gt", brake),
     model!("car_police", brake),
     model!("police_bar_off"),
     model!("police_bar_a"),
@@ -119,6 +121,7 @@ static MODELS: &[Model] = &[
     model!("train_ice_cab"),
     model!("train_ice_mid"),
     model!("train_loco"),
+    model!("train_shunter"),
     model!("freight_container_40"),
     model!("freight_container_2x20"),
     model!("freight_flat"),
@@ -938,8 +941,8 @@ mod tests {
                 "air_put" => include_str!(
                     "../assets/minecraft/datapack_extras/data/arnis/function/trains/air_put.mcfunction"
                 ),
-                "step" => include_str!(
-                    "../assets/minecraft/datapack_extras/data/arnis/function/cars/step.mcfunction"
+                "carry" => include_str!(
+                    "../assets/minecraft/datapack_extras/data/arnis/function/cars/carry.mcfunction"
                 ),
                 _ => include_str!(
                     "../assets/minecraft/datapack_extras/data/arnis/function/cars/claim.mcfunction"
@@ -961,7 +964,7 @@ mod tests {
         );
         let up = format!("rotated $(h) $(p) positioned ^ ^{LIFT} ^");
         assert_eq!(pack("air_put").matches(&up).count(), 3);
-        assert!(pack("step").contains(&format!(
+        assert!(pack("carry").contains(&format!(
             "run tp @e[tag=arnis.car.go,tag=arnis.car.lift,distance=..0.1] ~ ~{LIFT} ~"
         )));
         assert!(pack("claim").contains(&format!("positioned ~ ~{LIFT} ~ as @e[tag=arnis.car.lift")));
@@ -1218,7 +1221,7 @@ mod tests {
         moving.push(Look::plain("plane_light", "w", "minecraft:white_concrete"));
         moving.push(Look::plain("car_sedan", "red", "minecraft:red_concrete"));
         moving.push(Look::plain("train_tram_cab", "x", "minecraft:red_concrete"));
-        let parked = crate::element_processing::cars::parked_looks();
+        let parked = crate::element_processing::cars::parking::parked_looks(true);
         (moving, parked)
     }
 

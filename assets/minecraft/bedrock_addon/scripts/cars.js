@@ -2,6 +2,7 @@
 // speeds are thousandths of a block per step and a step is every second tick. The rules
 // Arnis writes into the Java pack come in the data; the rest are the pack's own numbers.
 import { Bits, ahead, distance, lowered, numbers, randInt, raised, turnBetween, warn, yawOf } from "./util.js";
+import { bottomSlab, passable, wall } from "./wheel.js";
 
 const FAMILY = "arnis_car";
 /** Police cars are looked for further out: they come from out of sight to chase someone. */
@@ -17,6 +18,11 @@ const SPEED_MAX = 255;
 const DRIVE_REACH = 96;
 /** A car placed at the start appears once a player comes this close. */
 const PLACE_REACH = 104;
+// Lots can dwarf the traffic network. Only visit nearby cells and spread
+// the cost of bringing in a dense garage across multiple steps.
+const BAY_REACH = 48;
+const BAY_CELL = 64;
+const BAY_BATCH = 12;
 /** Standing this many steps with nothing to wait for is stuck. */
 const STUCK = 600;
 /** A new car starts no closer to a player than this, and this far from other cars. */
@@ -63,6 +69,8 @@ export class Cars {
     this.cars = new Map();
     this.grid = new Map();
     this.placed = new Bits("arnis:cars_placed", this.start.length);
+    this.parking = data.parking ?? {};
+    this.bayBits = new Map();
     this.steps = 0;
   }
 
@@ -93,7 +101,7 @@ export class Cars {
     const turns = numbers(raw.n);
     const next = [];
     for (let k = 0; k + 2 < turns.length; k += 3) next.push([turns[k], turns[k + 1], turns[k + 2]]);
-    lane = { n, x, y, z, caps, next, speed: raw.v };
+    lane = { n, x, y, z, caps, next, speed: raw.v, merge: raw.merge ?? 0 };
     this.lanes[s] = lane;
     // Read once, the lists are only memory.
     delete raw.p;
@@ -109,6 +117,7 @@ export class Cars {
   step(players) {
     this.steps++;
     this.gather(players);
+    if (this.steps % 4 === 1) this.parkedBays(players);
     for (const car of [...this.cars.values()]) {
       if (!car.drives || !this.cars.has(car.id)) continue;
       // Someone drives it, it stands parked, or it pulls over for the police.
@@ -182,12 +191,17 @@ export class Cars {
   }
 
   adopt(e) {
+    // Cars originally parked in a bay have no lane, even after driving,
+    // unloading their chunk and loading it again.
+    const bay = e.getDynamicProperty("arnis:bay") === true;
+    const parked = e.getDynamicProperty("arnis:parked") === true;
+    const driven = e.getDynamicProperty("arnis:driven") === true;
     const s = e.getDynamicProperty("arnis:s");
     const i = e.getDynamicProperty("arnis:i");
     const p = e.getDynamicProperty("arnis:p");
     const valid =
       Number.isInteger(s) && s >= 0 && s < this.raw.length && Number.isInteger(i) && typeof p === "number";
-    if (!valid || i < 0 || i >= this.lane(s).n) {
+    if (bay ? !(parked || driven) : !valid || i < 0 || i >= this.lane(s).n) {
       e.remove();
       return undefined;
     }
@@ -197,12 +211,16 @@ export class Cars {
       e,
       id: e.id,
       police,
-      driven: police || e.getDynamicProperty("arnis:driven") === true,
-      parked: !police && e.getDynamicProperty("arnis:parked") === true,
+      driven: police || driven,
+      parked: !police && parked,
+      race: bay && (e.typeId.startsWith("arnis:car_formula_") || e.typeId.startsWith("arnis:car_gt_")),
+      full: bay && e.typeId.startsWith("arnis:car_park_"),
+      home: bay && e.getDynamicProperty("arnis:home") === true,
       s,
       i,
       p,
       j: e.getDynamicProperty("arnis:j") === true,
+      fallen: e.getDynamicProperty("arnis:fallen") === true,
       long: this.isLong(e),
       x: at.x,
       y: at.y,
@@ -215,8 +233,61 @@ export class Cars {
       ws: e.getProperty(SPEED) ?? 0,
       n: tieBreak(e.id),
     };
-    this.enter(car);
+    if (!bay) this.enter(car);
     return car;
+  }
+
+  /** One persistent bit per occupied bay. A driven car never leaves a copy
+   * behind in the lot. Failed spawns and unloaded chunks can be retried. */
+  parkedBays(players) {
+    for (const { location } of players) {
+      let left = BAY_BATCH;
+      const cx = Math.floor(location.x / BAY_CELL);
+      const cz = Math.floor(location.z / BAY_CELL);
+      for (let x = cx - 1; x <= cx + 1 && left; x++) {
+        for (let z = cz - 1; z <= cz + 1 && left; z++) {
+          const key = `${x}_${z}`;
+          const bays = this.parking[key];
+          if (!bays) continue;
+          let placed = this.bayBits.get(key);
+          if (!placed) {
+            placed = new Bits(`arnis:bays_${key}`, bays.length);
+            this.bayBits.set(key, placed);
+          }
+          let changed = false;
+          let complete = true;
+          for (let i = 0; i < bays.length; i++) {
+            if (placed.has(i)) continue;
+            complete = false;
+            if (!left) break;
+            const [bx, y, bz, yaw, name] = bays[i];
+            const at = { x: bx, y, z: bz };
+            if (distance(location, at) > BAY_REACH || !this.loaded(at)) continue;
+            left--;
+            let e;
+            try {
+              e = this.dim.spawnEntity(`arnis:${name}`, raised(at), { initialRotation: yaw });
+              e.setDynamicProperty("arnis:bay", true);
+              e.setDynamicProperty("arnis:home", true);
+              e.setDynamicProperty("arnis:parked", true);
+              const car = this.adopt(e);
+              this.cars.set(car.id, car);
+              this.index(car);
+              placed.add(i);
+              changed = true;
+            } catch (error) {
+              if (e?.isValid) e.remove();
+              warn("placing a parked car", error);
+            }
+          }
+          if (changed) placed.save();
+          if (complete) {
+            delete this.parking[key];
+            this.bayBits.delete(key);
+          }
+        }
+      }
+    }
   }
 
   index(car) {
@@ -289,9 +360,85 @@ export class Cars {
     return this.rules.long_kinds.some((kind) => type.includes(`car_${kind}_`));
   }
 
+  /** Chunks may unload between the car census and a block read. Unknown is never air. */
+  block(x, y, z) {
+    try {
+      return this.dim.getBlock({ x: Math.floor(x), y: Math.floor(y), z: Math.floor(z) });
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Leave room for the lane's interpolation between steps, including slab ramps. */
+  gap(at) {
+    for (let i = 0; i < 3; i++) {
+      if (!passable(this.block(at.x, at.y - 0.1 - i, at.z))) return false;
+    }
+    return true;
+  }
+
+  obstructed(x, y, z) {
+    const here = this.block(x, y, z);
+    if (!here || wall(here)) return true;
+    const over = this.block(x, y + 1.1, z);
+    return !passable(over) && !bottomSlab(over);
+  }
+
+  /** Sweep the lane in the direction the car is about to move, including after a turn. */
+  blocked(car, length) {
+    const dx = car.tx - car.x;
+    const dy = car.ty - car.y;
+    const dz = car.tz - car.z;
+    const span = Math.hypot(dx, dy, dz);
+    if (span < 1e-6) return false;
+    // Walk back from the next bumper position. Never extrapolate the
+    // current pitch past a short bend or a change of grade.
+    const probe = length * 0.5 + car.c / 1000;
+    for (let d = Math.min(probe, span); d > 1e-6; d -= 0.8) {
+      const t = d / span;
+      if (this.obstructed(car.x + dx * t, car.y + dy * t, car.z + dz * t)) return true;
+    }
+    return false;
+  }
+
+  /** Stay below the old lane after a collapse. A player can still take the wheel. */
+  fall(car) {
+    if (!car.fallen) {
+      car.e.setDynamicProperty("arnis:fallen", true);
+      car.fallen = true;
+      car.c = 0;
+      car.q = 0;
+      car.b = 1;
+      car.e.setProperty(BRAKE, true);
+      this.wheels(car, 0);
+    }
+    if (++car.q >= STUCK) return this.despawn(car);
+    let y = car.y;
+    const steps = 1 + Number(car.q >= 2) + Number(car.q >= 4) + Number(car.q >= 6);
+    for (let i = 0; i < steps; i++) {
+      const below = this.block(car.x, y - 0.5, car.z);
+      if (!below) break;
+      if (!passable(below)) {
+        y = Math.floor(y - 0.5) + (bottomSlab(below) ? 0.5 : 1);
+        break;
+      }
+      y -= 0.5;
+    }
+    if (y === car.y) return;
+    const from = { x: car.x, y: car.y, z: car.z };
+    car.y = y;
+    this.glide.move(car.e, from, car, car.yaw);
+  }
+
   drive(car, players) {
     car.live = true;
     const k = this.k;
+    const length = this.rules.traffic_lengths[car.long ? 1 : 0] * k;
+    // One block read on an intact lane. A car bridges small holes between its axles.
+    if (car.fallen || (this.gap(car) && this.gap(ahead(car, car.yaw, 0.3 * length)) &&
+        this.gap(ahead(car, car.yaw, -0.3 * length)))) {
+      return this.fall(car);
+    }
     let t = car.v;
     const half = Math.floor(car.v / 2);
     const quarter = Math.floor(car.v / 4);
@@ -323,9 +470,24 @@ export class Cars {
     if (players.some((p) => p.walks && blocks(p))) {
       t = 0;
     }
+    // At a two-to-one join both drivers can have a clear lane ahead.
+    // Wait for the one already moving into the shared lane. A car still
+    // waiting at its own gate cannot block the other.
+    const gap = car.j && this.lane(car.s).merge;
+    if (t >= 1 && gap) {
+      const target = { x: car.tx, y: car.ty, z: car.tz };
+      const entering = (o) => o.s === car.s && !o.j && !o.driven && !o.parked;
+      if (this.any(target, gap, car, entering)) {
+        t = 0;
+      } else {
+        car.j = false;
+        car.e.setDynamicProperty("arnis:j", false);
+      }
+    }
     // Gentle on the throttle, firm on the brake.
     const was = car.c;
     car.c = Math.min(car.c + this.accel, t);
+    if (car.c > 0 && this.blocked(car, length)) car.c = 0;
     // Standing for a minute is stuck: it leaves and another car comes.
     car.q = car.c >= 1 ? 0 : car.q + 1;
     if (car.q >= STUCK) {
@@ -391,7 +553,7 @@ export class Cars {
     const [s, i, crossing] = next[randInt(0, 999) % next.length];
     car.s = s;
     car.i = i;
-    car.j = crossing === 1;
+    car.j = crossing === 1 || this.lane(s).merge > 0;
     this.enter(car);
     this.save(car);
     return true;
@@ -487,8 +649,8 @@ export class Cars {
       if (!players.some((p) => distance(p.location, at) <= PLACE_REACH) || !this.loaded(at)) continue;
       this.placed.add(idx);
       changed = true;
-      // Another car got there first.
-      if (this.any(at, 3 * this.k)) continue;
+      // Another car got there first, or a wall overlaps the planned lane.
+      if (this.any(at, 3 * this.k) || this.obstructed(x, y, z) || this.gap(at)) continue;
       try {
         const car = this.spawn(this.bodies[body], at, s, i, pace);
         // Already on its way, as the Java pack places it.
@@ -529,7 +691,7 @@ export class Cars {
       const at = player.location;
       let near = 0;
       for (const car of this.cars.values()) {
-        if (distance(at, car) <= DRIVE_REACH) near++;
+        if (!car.home && !car.race && distance(at, car) <= DRIVE_REACH) near++;
       }
       for (let tries = 0; tries < RESPAWN_TRIES && near < this.rules.near; tries++) {
         const cx = Math.floor(at.x / size) + randInt(-RESPAWN_CELLS, RESPAWN_CELLS);
@@ -544,7 +706,7 @@ export class Cars {
         if (!this.loaded(spot)) continue;
         if (players.some((p) => distance(p.location, spot) <= RESPAWN_CLEAR)) continue;
         if (!players.some((p) => distance(p.location, spot) <= DRIVE_REACH)) continue;
-        if (this.any(spot, RESPAWN_GAP)) continue;
+        if (this.any(spot, RESPAWN_GAP) || this.obstructed(spot.x, spot.y, spot.z) || this.gap(spot)) continue;
         const kind = this.pickKind();
         const colours = this.colours[kind];
         const colour = colours[randInt(0, 9999) % colours.length];
