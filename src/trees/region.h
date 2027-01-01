@@ -91,6 +91,7 @@ struct SlotSelection
 struct MappedSelection
 {
 	SlotSelection selected;
+	int wanted_height = 0;
 	std::vector<std::size_t> own_models;
 	std::vector<std::size_t> community_models;
 };

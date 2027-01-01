@@ -66,6 +66,12 @@ struct TerrainWays
 	std::vector<std::vector<std::pair<double, double>>> graded;
 };
 
+struct MeasuredShores
+{
+	std::vector<std::vector<std::pair<double, double>>> canals;
+	std::vector<std::vector<std::pair<double, double>>> beaches;
+};
+
 struct TerrainHints
 {
 	std::vector<PeakHint> peaks;
@@ -78,6 +84,7 @@ struct TerrainHints
 	std::vector<StationHint> stations;
 	bool overture_follows{};
 	SurfaceBuildings buildings;
+	MeasuredShores shores;
 };
 
 struct PeakChannel;
@@ -139,16 +146,19 @@ std::optional<PeakHint> peak_from_tags(
 		double latitude, double longitude, const tags_t &tags);
 std::vector<PeakHint> peaks_in(const osm_parser::RawOsmDocument &data);
 std::vector<PeakHint> peaks_in(const std::vector<ProcessedElement> &elements);
-std::vector<TallModel> tall_models_in(const osm_parser::RawOsmDocument &data);
+std::vector<TallModel> tall_models_in(
+		const osm_parser::RawOsmDocument &data, bool include_buildings = true);
 std::vector<TallModel> landmark_tall_models_in(const osm_parser::RawOsmDocument &data,
 		const geographic::LLBBox &bbox, std::optional<double> rotation = std::nullopt);
 // Tall OSM buildings and masts that can exceed the vanilla build ceiling.
 std::vector<TallModel> tall_structures_in(const osm_parser::RawOsmDocument &data,
-		double scale, const overture::OvertureHints *overture_hints = nullptr);
+		double scale, const overture::OvertureHints *overture_hints = nullptr,
+		bool include_buildings = true);
 std::vector<std::vector<std::pair<double, double>>> graded_ways_in(
 		const osm_parser::RawOsmDocument &data, bool include_roads);
 TerrainWays terrain_ways_in(
 		const osm_parser::RawOsmDocument &data, bool include_graded, bool include_roads);
+MeasuredShores measured_shores_in(const osm_parser::RawOsmDocument &data);
 std::vector<std::pair<double, double>> bored_ways_in(
 		const osm_parser::RawOsmDocument &data);
 std::vector<StationHint> station_hints_in(const osm_parser::RawOsmDocument &data);
@@ -157,9 +167,10 @@ TerrainHints terrain_hints_in(const osm_parser::RawOsmDocument &data, double sca
 		bool include_models, bool include_structures, bool overture_follows = false);
 TerrainHints terrain_hints_in(const osm_parser::RawOsmDocument &data, double scale,
 		bool include_models, bool include_structures, bool overture_follows,
-		bool include_graded, bool include_roads);
+		bool include_graded, bool include_roads, bool include_buildings = true);
 TerrainHints overture_terrain_hints_in(const osm_parser::RawOsmDocument &data,
-		double scale, const ::arnis::overture::OvertureData &overture_data);
+		double scale, const ::arnis::overture::OvertureData &overture_data,
+		bool include_buildings = true);
 bool may_pass_vanilla(double height_m, double scale);
 std::vector<std::pair<std::size_t, std::size_t>> bore_water_cells(
 		const ::arnis::land_cover::LandCoverData &cover, const geographic::LLBBox &bbox,

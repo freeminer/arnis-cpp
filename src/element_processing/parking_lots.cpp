@@ -518,12 +518,26 @@ void generate_parking_lot(WorldEditor &editor, const ProcessedWay &way, const Ar
 		if (!mapped.empty())
 			palette = mapped;
 	}
+	// Keep mapped trunks in an unpainted bed. A reserved bed is excluded from
+	// the stall grid below, so neither its marking nor a lamp replaces the tree.
+	const bool asphalt =
+			std::find(palette.begin(), palette.end(),
+					block_definitions::GRAY_CONCRETE_POWDER) != palette.end();
+	const auto plant = [&](int x, int z) {
+		if (!asphalt)
+			return false;
+		const auto soil = editor.mapped_tree_bed(x, z);
+		if (!soil)
+			return false;
+		editor.set_block(*soil, x, 0, z, std::nullopt, std::nullopt);
+		return true;
+	};
 	for (std::size_t i = 1; i < way.nodes.size(); ++i) {
 		const auto &a = way.nodes[i - 1];
 		const auto &b = way.nodes[i];
 		for (const auto &[x, y, z] : bresenham_line(a.x, 0, a.z, b.x, 0, b.z)) {
 			(void)y;
-			if (!in_hole(holes, x, z))
+			if (!in_hole(holes, x, z) && !plant(x, z))
 				editor.set_block(surfaces::semirandom_surface(x, z, palette), x, 0, z,
 						std::vector<Block>(
 								outline_surface.begin(), outline_surface.end()),
@@ -534,7 +548,7 @@ void generate_parking_lot(WorldEditor &editor, const ProcessedWay &way, const Ar
 	std::vector<std::pair<int, int>> lot;
 	lot.reserve(area->size());
 	for (const auto &[x, z] : *area) {
-		if (editor.nested_area_owns(x, z) || in_hole(holes, x, z))
+		if (editor.nested_area_owns(x, z) || in_hole(holes, x, z) || plant(x, z))
 			continue;
 		lot.emplace_back(x, z);
 		editor.set_block(surfaces::semirandom_surface(x, z, palette), x, 0, z,

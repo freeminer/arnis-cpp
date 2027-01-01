@@ -108,6 +108,9 @@ public:
 
 	static RoadMarkingIndex build(const std::vector<ProcessedElement> &elements,
 			double scale, decals::SignRegion region);
+	static RoadMarkingIndex build_with(const std::vector<ProcessedElement> &elements,
+			double scale, decals::SignRegion region, bool drives_on_left, bool crossings,
+			bool vote);
 	const WayMarks *way(std::uint64_t id) const;
 	const std::vector<StopLine> *stop_lines(std::uint64_t id) const;
 	const std::vector<IslandRow> *islands(std::uint64_t id) const;

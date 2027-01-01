@@ -7,7 +7,9 @@
 #include "../assets_root.h"
 #include "../data_processing.h"
 #include "../element_processing/cars.h"
+#include "../element_processing/fm_driving.h"
 #include "../element_processing/trains.h"
+#include "fm_ride_assets.h"
 #include "../landmarks.h"
 #include "../world_utils.h"
 #include "../world_editor/floor_state.h"
@@ -344,7 +346,8 @@ bool install_runtime_extras(const std::filesystem::path &world, const Args &args
 		std::optional<int> sea_y,
 		const std::vector<std::pair<std::string, std::string>> *walk_functions,
 		const std::vector<std::pair<std::string, std::string>> *crossing_functions,
-		const std::vector<std::pair<std::string, std::string>> *ride_functions)
+		const std::vector<std::pair<std::string, std::string>> *ride_functions,
+		const element_processing::fm_police::Chase *police_chase)
 {
 	if (!args.java() || args.one_world_enabled() || world.empty())
 		return true;
@@ -665,13 +668,42 @@ bool install_runtime_extras(const std::filesystem::path &world, const Args &args
 			return false;
 	}
 	if (moving_cars) {
+		for (const auto &[path, contents] : element_processing::fm_driving::block_tags())
+			if (!write_text(target_root / path, contents, error))
+				return false;
 		for (const auto &[path, contents] : cars->datapack_functions(pedestrians))
+			if (!write_text(target_root / path, contents, error))
+				return false;
+		for (const auto &[path, contents] : cars->driving_functions(enabled.police))
 			if (!write_text(target_root / path, contents, error))
 				return false;
 		for (const auto &[path, contents] :
 				{cars->kind_function(), cars->seat_function()})
 			if (!write_text(target_root / path, contents, error))
 				return false;
+		if (enabled.police && police_chase) {
+			const auto setup = cars->police_setup(*police_chase);
+			for (const auto &[path, contents] :
+					element_processing::fm_police::java_runtime_functions(setup))
+				if (!write_text(target_root / path, contents, error))
+					return false;
+			const auto append_function = [&](const std::filesystem::path &path,
+												 const std::string &line) {
+				std::ifstream input(path);
+				std::string contents;
+				if (input)
+					contents.assign(std::istreambuf_iterator<char>(input),
+							std::istreambuf_iterator<char>());
+				contents += line;
+				return write_text(path, contents, error);
+			};
+			if (!append_function(target_root / "data/arnis/function/cars/load.mcfunction",
+						"function arnis:cars/police/load\n") ||
+					!append_function(
+							target_root / "data/arnis/function/cars/tick.mcfunction",
+							"function arnis:cars/police/tick\n"))
+				return false;
+		}
 	}
 	if (moving_trains) {
 		for (const auto &[path, contents] : trains->datapack_functions(rail_y))
@@ -711,8 +743,6 @@ bool install_runtime_extras(const std::filesystem::path &world, const Args &args
 std::vector<std::pair<std::string, std::string>> ride_datapack_functions(
 		const std::vector<fm::Ride> &rides)
 {
-	if (rides.empty())
-		return {};
 	constexpr std::int64_t view = 192;
 	constexpr std::size_t poses_per_line = 128;
 	struct Path
@@ -757,6 +787,16 @@ std::vector<std::pair<std::string, std::string>> ride_datapack_functions(
 		files.emplace_back("data/arnis/function/rides/" + std::move(name) + ".mcfunction",
 				std::move(body));
 	};
+	for (const auto &[name, body] : fm_ride_assets::FUNCTIONS) {
+		if (name == "load")
+			load.assign(body);
+		else if (name == "tick")
+			tick.assign(body);
+		else
+			add_file(std::string(name), std::string(body));
+	}
+	files.emplace_back("data/arnis/advancement/rides/board.json",
+			std::string(fm_ride_assets::BOARD_ADVANCEMENT));
 	add_file("place",
 			"$execute positioned $(x) $(y) $(z) if loaded ~ ~ ~ if entity @a[distance=..192] run function arnis:rides/d$(id) with storage arnis:ride part\n");
 	std::unordered_map<const std::vector<fm::RidePose> *, Path> paths;

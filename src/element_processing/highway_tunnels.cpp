@@ -5,6 +5,7 @@
 #include <limits>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include "../bresenham.h"
@@ -13,7 +14,9 @@
 #include "../water_depth.h"
 #include "../world_editor/floor_state.h"
 #include "bridges.h"
+#include "buildings.h"
 #include "highways.h"
+#include "public_space.h"
 #include "surfaces.h"
 #include "tunnel_grade.h"
 
@@ -53,6 +56,30 @@ Block shell_block(int x, int y, int z)
 		   : h % 100 < 18 ? MOSSY_STONE_BRICKS
 						  : STONE_BRICKS;
 }
+
+bool strictly_inside_ring(const ProcessedWay &area, int x, int z)
+{
+	if (area.nodes.size() < 4)
+		return false;
+	bool inside = false;
+	for (std::size_t i = 1; i < area.nodes.size(); ++i) {
+		const auto &a = area.nodes[i - 1];
+		const auto &b = area.nodes[i];
+		const long double cross = (static_cast<long double>(x) - a.x) * (b.z - a.z) -
+								  (static_cast<long double>(z) - a.z) * (b.x - a.x);
+		if (cross == 0 && x >= std::min(a.x, b.x) && x <= std::max(a.x, b.x) &&
+				z >= std::min(a.z, b.z) && z <= std::max(a.z, b.z))
+			return false;
+		if ((a.z > z) != (b.z > z)) {
+			const long double crossing_x =
+					a.x + static_cast<long double>(z - a.z) * (b.x - a.x) / (b.z - a.z);
+			if (x < crossing_x)
+				inside = !inside;
+		}
+	}
+	return inside;
+}
+
 int half_width(const std::string &type, double scale)
 {
 	double metres = (type == "motorway" || type == "trunk")					   ? 4.0
@@ -310,10 +337,15 @@ RoadBores plan_road_tunnels(const std::vector<ProcessedElement> &elements,
 		end_ids.insert(way->nodes.back().id);
 	}
 	std::unordered_map<std::uint64_t, std::unordered_set<std::uint64_t>> meeting;
+	std::unordered_set<std::uint64_t> building_nodes;
 	auto collect_meetings = [&](const ProcessedWay &way) {
 		for (const auto &node : way.nodes)
-			if (end_ids.contains(node.id))
+			if (end_ids.contains(node.id)) {
 				meeting[node.id].insert(way.id);
+				if (way.tags.contains("building") && way.tags.get("building") != "no" &&
+						!buildings::is_underground_building(way.tags))
+					building_nodes.insert(node.id);
+			}
 	};
 	for (const auto &element : elements) {
 		if (element.is_way())
@@ -478,6 +510,8 @@ RoadBores plan_road_tunnels(const std::vector<ProcessedElement> &elements,
 			}
 			const auto len = cells[piece.way].size();
 			TunnelRoadBore result;
+			result.building = {building_nodes.contains(way.nodes.front().id),
+					building_nodes.contains(way.nodes.back().id)};
 			result.road_y.reserve(len);
 			result.shut.reserve(len);
 			for (std::size_t j = 0; j < len; ++j) {
@@ -511,10 +545,12 @@ int TunnelApproach::offset(int distance_from_start) const
 {
 	int drop = 0;
 	for (const auto &claim : claims)
-		if (claim)
+		if (claim) {
+			const int distance = std::abs(distance_from_start - claim->anchor);
 			drop = std::max(
-					drop, claim->drop - std::abs(distance_from_start - claim->anchor) /
-												std::max(1, claim->run));
+					drop, std::min(claim->drop - distance / std::max(1, claim->run),
+								  claim->span - distance));
+		}
 	return -std::max(0, drop);
 }
 
@@ -568,16 +604,64 @@ TunnelInternalEndpoints collect_tunnel_internal_endpoints(
 	// the generated bbox and must not ramp back to the surface at its edge.
 	std::unordered_map<std::pair<int, int>, std::uint64_t, TunnelPointHash> owner;
 	TunnelInternalEndpoints shared;
-	for (const auto &e : elements)
-		if (e.is_way() && renders_as_highway_tunnel(e.as_way())) {
-			const auto &w = e.as_way();
-			for (const auto &node : w.nodes) {
-				const auto point = std::pair{node.x, node.z};
-				auto [it, inserted] = owner.emplace(point, w.id);
-				if (!inserted && it->second != w.id)
-					shared.insert(point);
+	std::unordered_map<std::uint64_t, std::vector<const ProcessedNode *>> driveways;
+	std::vector<const ProcessedWay *> garages;
+	for (const auto &e : elements) {
+		if (!e.is_way())
+			continue;
+		const auto &w = e.as_way();
+		if (!renders_as_highway_tunnel(w)) {
+			if (w.tags.get("parking") == "underground" && w.nodes.size() >= 4 &&
+					w.nodes.front().id == w.nodes.back().id)
+				garages.push_back(&w);
+			if (w.tags.get("highway") == "service" && w.nodes.size() >= 2) {
+				const auto *a = &w.nodes.front();
+				const auto *b = &w.nodes.back();
+				for (const auto &[entry, end] : {std::pair{a, b}, std::pair{b, a}}) {
+					if (!end->tags.contains("entrance") &&
+							end->tags.get("amenity") != "parking_entrance")
+						driveways[entry->id].push_back(end);
+				}
 			}
+			continue;
 		}
+		for (const auto &node : w.nodes) {
+			const auto point = std::pair{node.x, node.z};
+			auto [it, inserted] = owner.emplace(point, w.id);
+			if (!inserted && it->second != w.id)
+				shared.insert(point);
+		}
+	}
+
+	// Underground garage driveways end inside the mapped garage outline. Keep
+	// those ends at tunnel depth so the ramp does not cut through its roof.
+	TunnelInternalEndpoints parking_ends;
+	if (!driveways.empty()) {
+		for (const auto *garage : garages) {
+			bool has_driveway = false;
+			for (const auto &node : garage->nodes) {
+				const auto found = driveways.find(node.id);
+				if (found == driveways.end())
+					continue;
+				has_driveway = true;
+				for (const auto *end : found->second)
+					if (strictly_inside_ring(*garage, end->x, end->z))
+						parking_ends.emplace(end->x, end->z);
+			}
+			if (!has_driveway)
+				continue;
+		}
+	}
+	// A surface highway continuing from the driveway takes precedence over the
+	// garage endpoint, matching the Rust planner's public-network rule.
+	if (!parking_ends.empty()) {
+		for (const auto &e : elements) {
+			if (!e.is_way() || !e.as_way().tags.contains("highway"))
+				continue;
+			for (const auto &node : e.as_way().nodes)
+				parking_ends.erase({node.x, node.z});
+		}
+	}
 	TunnelInternalEndpoints result;
 	for (const auto &e : elements) {
 		if (!e.is_way() || !renders_as_highway_tunnel(e.as_way()))
@@ -592,6 +676,7 @@ TunnelInternalEndpoints collect_tunnel_internal_endpoints(
 				result.insert(point);
 		}
 	}
+	result.insert(parking_ends.begin(), parking_ends.end());
 	return result;
 }
 
@@ -713,7 +798,38 @@ TunnelPortalMap collect_tunnel_portals(const std::vector<ProcessedElement> &elem
 						distance +
 								static_cast<int>(way_bresenham_len(*surface[index]) - 1));
 			}
-			const int drop = std::min(wanted_here, available);
+			int drop = std::min(wanted_here, available);
+			// A bridge's last row reaches beyond its endpoint by half the deck
+			// width. A short connector can therefore be entirely on the deck; only
+			// the remaining clear length is available for descending to the bore.
+			for (const auto &branch : branches) {
+				if (branch.empty())
+					continue;
+				const auto [index, at_start, distance] = branch.back();
+				const auto &way = *surface[index];
+				const auto &end = at_start ? way.nodes.back() : way.nodes.front();
+				const std::pair tip{end.x, end.z};
+				const auto landing = bridges.landing_y(tip.first, tip.second);
+				if (!landing)
+					continue;
+				const int branch_distance =
+						distance + static_cast<int>(way_bresenham_len(way) - 1);
+				const auto junction = ends.find(tip);
+				if (junction == ends.end())
+					continue;
+				for (const auto other_index : junction->second) {
+					const auto &deck = *surface[other_index];
+					if (!bridges.lookup_member(deck.id))
+						continue;
+					const auto deck_highway = surface_highway_type(deck);
+					if (!deck_highway || !is_carriageway(*deck_highway))
+						continue;
+					const int deck_half =
+							highway_block_range(*deck_highway, deck.tags, scale);
+					const int remaining = std::max(0, branch_distance - deck_half);
+					drop = std::min(drop, portal_ground - *landing + remaining);
+				}
+			}
 			if (drop <= 0)
 				continue;
 			const int run = std::clamp(available / drop, 1, RAMP_RUN);
@@ -722,7 +838,40 @@ TunnelPortalMap collect_tunnel_portals(const std::vector<ProcessedElement> &elem
 					const auto &candidate = *surface[index];
 					const int last = static_cast<int>(way_bresenham_len(candidate) - 1);
 					const int anchor = at_start ? -distance : last + distance;
-					portals.ways_[candidate.id].push({anchor, drop, run});
+					int span = drop * run;
+					if (distance == 0 && last >= span && run > 1 &&
+							candidate.tags.get("highway") == "service" &&
+							element_processing::public_space::at_grade(candidate)) {
+						const int half =
+								highway_block_range("service", candidate.tags, scale);
+						int t = 0;
+						for (std::size_t k = 1; k + 1 < candidate.nodes.size(); ++k) {
+							const auto &a = candidate.nodes[k - 1];
+							const auto &node = candidate.nodes[k];
+							t += std::max(std::abs(node.x - a.x), std::abs(node.z - a.z));
+							const int room = std::abs(t - anchor) - half;
+							if (room >= span || room <= drop + half)
+								continue;
+							const auto junction = ends.find({node.x, node.z});
+							if (junction == ends.end())
+								continue;
+							const bool service_or_track_arm = std::any_of(
+									junction->second.begin(), junction->second.end(),
+									[&](std::size_t arm_index) {
+										const auto &arm = *surface[arm_index];
+										const auto type = arm.tags.get("highway");
+										return arm.id != candidate.id &&
+											   (type == "track" || type == "service") &&
+											   element_processing::public_space::at_grade(
+													   arm) &&
+											   (arm.nodes.front().id == node.id ||
+													   arm.nodes.back().id == node.id);
+									});
+							if (service_or_track_arm)
+								span = room;
+						}
+					}
+					portals.ways_[candidate.id].push({anchor, drop, run, span});
 				}
 			portals.nodes_[portal] = drop;
 		}
@@ -866,6 +1015,46 @@ std::vector<TunnelLight> carve_highway_tunnel_interior(
 			SNOW_LAYER, MOSS_BLOCK, FARMLAND};
 	const std::vector<Block> road_wl{AIR, STONE, STONE_BRICKS, CRACKED_STONE_BRICKS,
 			MOSSY_STONE_BRICKS, WATER, SEA_LANTERN};
+	const auto self_supporting_paving = [](const Block &surface) -> std::optional<Block> {
+		if (surface == GRAY_CONCRETE_POWDER)
+			return CYAN_TERRACOTTA;
+		if (surface == LIGHT_GRAY_CONCRETE_POWDER || surface == GRAVEL)
+			return ANDESITE;
+		return std::nullopt;
+	};
+	const auto is_rail = [](const Block &block) {
+		static const std::vector<Block> rails = [] {
+			std::vector<Block> out{RAIL, POWERED_RAIL, RAIL_NORTH_SOUTH, RAIL_EAST_WEST,
+					RAIL_ASCENDING_EAST, RAIL_ASCENDING_WEST, RAIL_ASCENDING_NORTH,
+					RAIL_ASCENDING_SOUTH, RAIL_NORTH_EAST, RAIL_NORTH_WEST,
+					RAIL_SOUTH_EAST, RAIL_SOUTH_WEST, ADV_RAIL_NORTH_SOUTH,
+					ADV_RAIL_EAST_WEST, ADV_RAIL_DIAGONAL_NE_SW, ADV_RAIL_DIAGONAL_NW_SE,
+					ADV_RAIL_STRAIGHT_0, ADV_RAIL_STRAIGHT_30, ADV_RAIL_STRAIGHT_45,
+					ADV_RAIL_STRAIGHT_60, ADV_RAIL_CURVE_0, ADV_RAIL_CURVE_30,
+					ADV_RAIL_CURVE_45, ADV_RAIL_CURVE_60, ADV_RAIL_SLOPE_UP,
+					ADV_RAIL_SLOPE_DOWN};
+			out.insert(out.end(), ADV_RAIL_SWITCH_LEFT_STRAIGHT.begin(),
+					ADV_RAIL_SWITCH_LEFT_STRAIGHT.end());
+			out.insert(out.end(), ADV_RAIL_SWITCH_RIGHT_STRAIGHT.begin(),
+					ADV_RAIL_SWITCH_RIGHT_STRAIGHT.end());
+			out.insert(out.end(), ADV_RAIL_Y_TURNOUT.begin(), ADV_RAIL_Y_TURNOUT.end());
+			out.insert(out.end(), ADV_RAIL_THREE_WAY_STRAIGHT.begin(),
+					ADV_RAIL_THREE_WAY_STRAIGHT.end());
+			out.insert(out.end(), ADV_RAIL_PERP_CROSSING.begin(),
+					ADV_RAIL_PERP_CROSSING.end());
+			out.insert(out.end(), ADV_RAIL_90_PLUS_CROSSING.begin(),
+					ADV_RAIL_90_PLUS_CROSSING.end());
+			out.insert(out.end(), ADV_RAIL_DIAGONAL_CROSSING.begin(),
+					ADV_RAIL_DIAGONAL_CROSSING.end());
+			out.insert(out.end(), ADV_RAIL_GENTLE_SLOPE.begin(),
+					ADV_RAIL_GENTLE_SLOPE.end());
+			out.insert(out.end(), ADV_RAIL_DIAGONAL_SLOPE.begin(),
+					ADV_RAIL_DIAGONAL_SLOPE.end());
+			return out;
+		}();
+		return std::find(rails.begin(), rails.end(), block) != rails.end();
+	};
+	std::vector<std::tuple<int, int, int>> preserved_tracks;
 	for (const auto &c : cells) {
 		for (int dx = -c.half_width; dx <= c.half_width; ++dx)
 			for (int dz = -c.half_width; dz <= c.half_width; ++dz)
@@ -878,9 +1067,13 @@ std::vector<TunnelLight> carve_highway_tunnel_interior(
 															  c.carve_top));
 					for (int y = c.road_y + 1; y <= top; ++y)
 						editor.set_block_absolute(AIR, x, y, z, carve, std::nullopt);
-					// Clearing a surface cut also removes any undergrowth crown above it.
+					// Preserve exposed road paving where the bore opened the support column.
 					if (!editor.block_exists_absolute(x, top, z)) {
 						const auto above = editor.get_block_absolute(x, top + 1, z);
+						if (top >= c.road_y + 4 && above && is_rail(*above)) {
+							preserved_tracks.emplace_back(x, top, z);
+							continue;
+						}
 						if (above && ground_decoration::is_undergrowth(*above)) {
 							editor.set_block_absolute(AIR, x, top + 1, z, std::nullopt,
 									std::vector<Block>{});
@@ -888,6 +1081,10 @@ std::vector<TunnelLight> carve_highway_tunnel_interior(
 									std::vector<Block>(
 											ground_decoration::stacked_plant_parts()),
 									std::nullopt);
+						} else if (above && top > c.road_y) {
+							if (const auto solid = self_supporting_paving(*above))
+								editor.set_block_absolute(*solid, x, top + 1, z,
+										std::nullopt, std::vector<Block>{*above});
 						}
 					}
 				}
@@ -895,10 +1092,25 @@ std::vector<TunnelLight> carve_highway_tunnel_interior(
 	for (const auto &c : cells)
 		for (int dx = -c.half_width; dx <= c.half_width; ++dx)
 			for (int dz = -c.half_width; dz <= c.half_width; ++dz)
-				if (!beyond_portal(c.faces, c.x + dx, c.z + dz))
+				if (!beyond_portal(c.faces, c.x + dx, c.z + dz)) {
+					const int x = c.x + dx, z = c.z + dz;
+					Block surf = surfaces::semirandom_surface(x, z, c.palette);
+					if (const auto solid = self_supporting_paving(surf)) {
+						const auto below = editor.get_block_absolute(x, c.road_y - 1, z);
+						if (!below || *below == AIR || *below == WATER || *below == LIGHT)
+							surf = *solid;
+					}
 					editor.set_block_absolute(
-							surfaces::semirandom_surface(c.x + dx, c.z + dz, c.palette),
-							c.x + dx, c.road_y, c.z + dz, road_wl, std::nullopt);
+							surf, x, c.road_y, z, road_wl, std::nullopt);
+				}
+	for (const auto &[x, y, z] : preserved_tracks) {
+		const auto above = editor.get_block_absolute(x, y + 1, z);
+		bool clear_below = true;
+		for (int h = y - 3; h <= y; ++h)
+			clear_below = clear_below && !editor.block_exists_absolute(x, h, z);
+		if (above && is_rail(*above) && clear_below)
+			editor.set_block_absolute(ANDESITE, x, y, z);
+	}
 	std::vector<TunnelLight> lights;
 	for (const auto &c : cells)
 		if (c.light)

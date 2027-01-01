@@ -31,6 +31,9 @@ enum class Mode : std::uint8_t
 	Metro,
 	SBahn,
 	Rail,
+	PassengerRail,
+	Freight,
+	Shunt,
 	Water,
 	Air
 };

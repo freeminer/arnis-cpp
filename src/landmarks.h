@@ -30,6 +30,15 @@ struct PalettizedSchematic;
 namespace arnis::landmarks
 {
 
+inline constexpr int MAX_LEVELLED_SPREAD = 16;
+inline constexpr int NEAR_BUILDING = 6;
+inline constexpr int FAR_FROM_BUILDING = 24;
+inline constexpr int MOST_BEYOND_PERCENT = 15;
+
+bool cut_allowed(int over, int height);
+int drawing_height(int height, double scale);
+int drawing_margin(int metres, double scale);
+
 // Static metadata mirrors landmarks.rs.  The schematic path is deliberately
 // kept alongside the placement data so a library client can decide when and
 // how to materialise the model.

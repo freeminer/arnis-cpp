@@ -531,8 +531,16 @@ bool CarriagewayClip::verges() const
 RoadMarkingIndex RoadMarkingIndex::build(const std::vector<ProcessedElement> &elements,
 		double scale, decals::SignRegion region)
 {
+	return build_with(
+			elements, scale, region, decals::drives_on_left(region), true, true);
+}
+
+RoadMarkingIndex RoadMarkingIndex::build_with(
+		const std::vector<ProcessedElement> &elements, double scale,
+		decals::SignRegion region, bool drives_on_left, bool crossings, bool vote)
+{
 	RoadMarkingIndex result;
-	result.drives_on_left = decals::drives_on_left(region);
+	result.drives_on_left = drives_on_left;
 	result.yellow_centre = region == decals::SignRegion::NorthAmerica ||
 						   region == decals::SignRegion::Canada;
 	// Raceway edges are resolved from all source ways before tiles are dispatched,
@@ -968,30 +976,37 @@ RoadMarkingIndex RoadMarkingIndex::build(const std::vector<ProcessedElement> &el
 			}
 		}
 	}
-	std::uint32_t lines = 0, zebras = 0;
-	for (const auto &element : elements) {
-		const auto &tags = element.tags();
-		const bool crossing =
-				tags.get("highway") == "crossing" || tags.get("footway") == "crossing";
-		const bool signalled = signalled_crossing(tags);
-		if (!crossing || !signalled)
-			continue;
-		const auto markings = tags.get("crossing:markings");
-		if (markings == "lines" || markings == "lines:paired" || markings == "dashes" ||
-				markings == "dashes:paired" || markings == "dots")
-			++lines;
-		else if (markings.starts_with("zebra") || markings.starts_with("ladder"))
-			++zebras;
+	if (vote) {
+		std::uint32_t lines = 0, zebras = 0;
+		for (const auto &element : elements) {
+			const auto &tags = element.tags();
+			const bool crossing = tags.get("highway") == "crossing" ||
+								  tags.get("footway") == "crossing";
+			const bool signalled = signalled_crossing(tags);
+			if (!crossing || !signalled)
+				continue;
+			const auto markings = tags.get("crossing:markings");
+			if (markings == "lines" || markings == "lines:paired" ||
+					markings == "dashes" || markings == "dashes:paired" ||
+					markings == "dots")
+				++lines;
+			else if (markings.starts_with("zebra") || markings.starts_with("ladder"))
+				++zebras;
+		}
+		result.signal_crossing_lines =
+				lines + zebras > 0 ? lines > zebras
+								   : (region == decals::SignRegion::Germanic ||
+											 region == decals::SignRegion::UkIreland);
+	} else {
+		result.signal_crossing_lines = region == decals::SignRegion::Germanic ||
+									   region == decals::SignRegion::UkIreland;
 	}
-	result.signal_crossing_lines =
-			lines + zebras > 0 ? lines > zebras
-							   : (region == decals::SignRegion::Germanic ||
-										 region == decals::SignRegion::UkIreland);
 
 	// Dash phase is carried over two-way continuations and same-level links,
 	// rather than restarting at each OSM way boundary.
 	std::vector<Road> roads;
 	std::vector<const ProcessedWay *> crossing_ways;
+	std::unordered_set<std::uint64_t> island_nodes;
 	std::unordered_map<std::uint64_t, std::vector<std::pair<std::size_t, std::size_t>>>
 			node_uses;
 	for (const auto &element : elements) {
@@ -1002,8 +1017,13 @@ RoadMarkingIndex RoadMarkingIndex::build(const std::vector<ProcessedElement> &el
 		if (way.nodes.size() < 2 || !renders_on_surface(way.tags))
 			continue;
 		if (!is_road_class(highway)) {
-			if (is_crossing_way(way.tags))
-				crossing_ways.push_back(&way);
+			if (is_crossing_way(way.tags)) {
+				if (has_island(way.tags) && way.nodes.size() > 2)
+					for (std::size_t ni = 1; ni + 1 < way.nodes.size(); ++ni)
+						island_nodes.insert(way.nodes[ni].id);
+				if (crossings)
+					crossing_ways.push_back(&way);
+			}
 			continue;
 		}
 		const auto range = arnis::highways::highway_block_range(highway, way.tags, scale);
@@ -1022,11 +1042,6 @@ RoadMarkingIndex RoadMarkingIndex::build(const std::vector<ProcessedElement> &el
 	for (const auto *crossing : crossing_ways)
 		for (const auto &node : crossing->nodes)
 			crossing_nodes_for_roads.insert(node.id);
-	std::unordered_set<std::uint64_t> island_nodes;
-	for (const auto *crossing : crossing_ways)
-		if (has_island(crossing->tags) && crossing->nodes.size() > 2)
-			for (std::size_t i = 1; i + 1 < crossing->nodes.size(); ++i)
-				island_nodes.insert(crossing->nodes[i].id);
 	for (const auto &road : roads)
 		for (const auto &node : road.way->nodes)
 			if (crossing_nodes_for_roads.contains(node.id))
@@ -1238,6 +1253,8 @@ RoadMarkingIndex RoadMarkingIndex::build(const std::vector<ProcessedElement> &el
 			if (seen_road_nodes.insert(node.id).second)
 				road_nodes.emplace_back(node.id, &node);
 	for (const auto &[node_id, node_ptr] : road_nodes) {
+		if (!crossings)
+			break;
 		const auto &node = *node_ptr;
 		const auto highway = node.tags.get("highway");
 		if (highway != "crossing" && !describes_crossing(node))

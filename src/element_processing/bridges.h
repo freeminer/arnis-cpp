@@ -110,8 +110,22 @@ std::vector<std::pair<int, int>> way_cells(const ProcessedWay &way);
 
 struct BridgeRampInfo
 {
+	struct Fork
+	{
+		std::pair<int, int> foot;
+		std::pair<float, float> normal;
+		std::pair<float, float> ramp;
+		std::pair<float, float> road;
+		float length{};
+		float half{};
+	};
+
 	std::vector<int> ys;
+	std::optional<Fork> fork;
 	int y_at(std::size_t tds) const;
+	bool beside_road(int x, int z) const;
+	float rail_distance(int x, int z, float px, float pz, float full) const;
+	bool blocks_lane(int x, int z) const;
 };
 
 class BridgeStructureMap
@@ -128,6 +142,11 @@ public:
 
 	const BridgeMemberInfo *lookup_member(std::uint64_t way_id) const;
 	const BridgeRampInfo *lookup_ramp(std::uint64_t way_id) const;
+	const std::unordered_map<std::uint64_t, std::optional<std::uint64_t>> &
+	fork_arms() const
+	{
+		return fork_arms_;
+	}
 	const RailDeckInfo *rail_deck(std::uint64_t way_id) const;
 	std::optional<int> landing_y(int x, int z) const;
 
@@ -144,6 +163,7 @@ private:
 	};
 	std::unordered_map<std::uint64_t, BridgeMemberInfo> members_;
 	std::unordered_map<std::uint64_t, BridgeRampInfo> ramps_;
+	std::unordered_map<std::uint64_t, std::optional<std::uint64_t>> fork_arms_;
 	std::unordered_map<std::uint64_t, RailDeckInfo> rail_decks_;
 	std::unordered_map<std::pair<int, int>, int, LandingHash> landings_;
 };

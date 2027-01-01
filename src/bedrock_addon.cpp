@@ -460,7 +460,7 @@ std::optional<Addon> vehicles(const highways::cars::CarNetwork *cars,
 		const std::function<std::optional<int>(std::uint64_t, int, int)> &rail_y,
 		const std::optional<element_processing::fm_police::Chase> &chase)
 {
-	const bool has_cars = cars && cars->car_count() > 0;
+	const bool has_cars = cars && (cars->car_count() > 0 || cars->has_parked_cars());
 	nlohmann::json data{{"cars", nullptr}, {"trains", nullptr}};
 	std::vector<Body> bodies;
 	bool has_trains = false;

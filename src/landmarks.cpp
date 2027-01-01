@@ -27,7 +27,6 @@
 #include "../../fm_model_footprint.h"
 #include "../../fm_entry_turn.h"
 #include "models_3d/wikidata/wikidata_index.h"
-#include "models_3d/catalogue/client.h"
 
 #include <algorithm>
 #include <array>
@@ -57,9 +56,65 @@
 
 namespace arnis::landmarks
 {
+
+bool cut_allowed(int over, int height)
+{
+	return over <= 0 || (over <= 16 && static_cast<std::int64_t>(over) * 100 <=
+											   static_cast<std::int64_t>(height) * 5);
+}
+
+int drawing_height(int height, double scale)
+{
+	if (!std::isfinite(scale) || scale <= 0.0)
+		return std::max(height, 1);
+	const auto layer = [scale](int y) {
+		const double scaled = std::round(static_cast<double>(y) * scale);
+		return static_cast<int>(
+				std::clamp(scaled, static_cast<double>(std::numeric_limits<int>::min()),
+						static_cast<double>(std::numeric_limits<int>::max())));
+	};
+	return std::max(layer(height), layer(height - 1) + 1);
+}
+
+int drawing_height_with_doors(
+		int height, int ground_y, int top_y, int top_door, double scale)
+{
+	int result = drawing_height(height, scale);
+	if (scale >= 1.0 || top_door == std::numeric_limits<int>::min())
+		return result;
+	const auto foot = [scale](int dy) {
+		const auto offset = [scale](int y) {
+			return static_cast<int>(std::lround(static_cast<double>(y) * scale));
+		};
+		return std::max(offset(dy), offset(dy - 1) + 1);
+	};
+	const int upper = top_door - ground_y;
+	const int roof = top_y - ground_y;
+	const int exposed = foot(upper - 1) + 2;
+	const int covered = foot(std::min(upper, roof - 1) - 1) + 3;
+	return std::max(result, std::max(exposed, covered));
+}
+
+int drawing_margin(int metres, double scale)
+{
+	if (!std::isfinite(scale) || scale <= 0.0)
+		return 0;
+	const double margin = std::ceil(static_cast<double>(metres) * std::min(scale, 1.0));
+	return static_cast<int>(
+			std::clamp(margin, static_cast<double>(std::numeric_limits<int>::min()),
+					static_cast<double>(std::numeric_limits<int>::max())));
+}
+
 namespace
 {
 using Key = std::pair<std::string, std::uint64_t>;
+
+bool falling_block_name(std::string_view name)
+{
+	return name == "anvil" || name == "chipped_anvil" || name == "damaged_anvil" ||
+		   name == "sand" || name == "red_sand" || name == "gravel" ||
+		   name.ends_with("_concrete_powder");
+}
 
 void say_entry_once(std::string key, std::string line)
 {
@@ -233,11 +288,7 @@ std::vector<EntryGround> entry_grounds(const std::vector<const ProcessedElement 
 bool entry_element_modelled(const ProcessedElement &element)
 {
 	const auto qid = trim(tag(element, "wikidata"));
-	if (!qid.empty() && models_3d::lookup_wikidata(qid) != nullptr)
-		return true;
-	static const auto catalogue_index = models_3d::catalogue::load_seed_index();
-	return catalogue_index &&
-		   !catalogue_index->models_for(element.kind(), element.id()).empty();
+	return !qid.empty() && models_3d::lookup_wikidata(qid) != nullptr;
 }
 
 bool entry_relation_keeps_members_whole(const tags_t &tags)
@@ -524,11 +575,6 @@ bool sanitize_entry_drawing(
 			filtered["persistent"] = "true";
 		voxel.properties = BlockWithProperties::intern_properties(std::move(filtered));
 	}
-	const auto falls = [&](std::string_view name) {
-		return name == "anvil" || name == "chipped_anvil" || name == "damaged_anvil" ||
-			   name == "sand" || name == "red_sand" || name == "gravel" ||
-			   name.ends_with("_concrete_powder");
-	};
 	std::map<std::tuple<int, int, int>, std::size_t> at;
 	std::map<std::pair<int, int>, int> lowest;
 	for (std::size_t i = 0; i < document.voxels.size(); ++i) {
@@ -544,7 +590,7 @@ bool sanitize_entry_drawing(
 		if (voxel.resolved_block == block_definitions::AIR)
 			continue;
 		const auto name = base_name(voxel.block);
-		if (!falls(name))
+		if (!falling_block_name(name))
 			continue;
 		const auto below = at.find(std::tuple{voxel.x, voxel.y - 1, voxel.z});
 		const bool held =
@@ -2149,6 +2195,19 @@ void step_entry_doors_out(
 			   schematic.palette[found->second].block == block_definitions::LIGHT ||
 			   names[found->second] == "light";
 	};
+	const auto support_leaf = [&](const EntryCell &from, const EntryCell &to) {
+		const auto [from_x, y, from_z] = from;
+		const auto [to_x, to_y, to_z] = to;
+		if (y <= 0 || to_y != y)
+			return;
+		const EntryCell below{to_x, y - 1, to_z};
+		if (!is_free(below))
+			return;
+		const auto floor = cells.find({from_x, y - 1, from_z});
+		if (floor != cells.end() && rank({from_x, y - 1, from_z}) == 4 &&
+				!falling_block_name(names[floor->second]))
+			cells.insert_or_assign(below, floor->second);
+	};
 	const auto lower_door = [&](const EntryCell &cell) {
 		if (!is_door(cell))
 			return false;
@@ -2209,6 +2268,7 @@ void step_entry_doors_out(
 			continue;
 		for (const auto &leaf : leaves) {
 			const auto [lx, ly, lz] = leaf;
+			support_leaf(leaf, EntryCell{lx + dx, ly, lz + dz});
 			for (const int half : {0, 1}) {
 				const EntryCell here{lx, ly + half, lz};
 				const auto door_block = cells.find(here);
@@ -2348,11 +2408,29 @@ void step_entry_doors_out(
 				const auto slot = found->second;
 				cells.erase(found);
 				for (const int side : {1, -1}) {
-					const EntryCell beside{x + side * dz, y + half, z + side * dx};
-					if (is_free(beside)) {
+					const int sx = side * dz, sz = side * dx;
+					const EntryCell beside{x + sx, y + half, z + sz};
+					const EntryCell next{
+							std::get<0>(step) + sx, y + half, std::get<2>(step) + sz};
+					const bool new_jamb = is_free(beside);
+					if (new_jamb)
 						cells.insert_or_assign(beside, slot);
-						break;
-					}
+					const EntryCell far{std::get<0>(next) + way * dx, y + half,
+							std::get<2>(next) + way * dz};
+					const EntryCell mate{x - sx, y + half, z - sz};
+					const EntryCell ahead{std::get<0>(step) + way * dx, y + half,
+							std::get<2>(step) + way * dz};
+					const auto beside_block = cells.find(beside);
+					const auto ahead_block = cells.find(ahead);
+					const bool bends_back =
+							entry_rank(editor, schematic.palette[slot].block,
+									names[slot]) >= 3 &&
+							beside_block != cells.end() && beside_block->second == slot &&
+							ahead_block != cells.end() && ahead_block->second == slot &&
+							is_door(mate) && facing(mate) == std::pair{dx, dz};
+					if (((new_jamb && rank(far) >= 2) || bends_back) && is_free(next) &&
+							!falling_block_name(names[slot]) && !still_joined(step))
+						cells.insert_or_assign(next, slot);
 				}
 			}
 		}
@@ -2407,6 +2485,64 @@ void pair_entry_doors(const structures::PalettizedSchematic &source,
 		const auto found = grid.find(cell);
 		return found != grid.end() && names[found->second].ends_with("_door");
 	};
+	const auto intact_leaf = [&](const EntryCell &cell) -> std::optional<EntryCell> {
+		const auto lower = original.find(cell);
+		if (lower == original.end() || !is_door(cell, original))
+			return std::nullopt;
+		const auto [x, y, z] = cell;
+		const EntryCell top_cell{x, y + 1, z};
+		const auto upper = original.find(top_cell);
+		if (upper == original.end() || !is_door(top_cell, original))
+			return std::nullopt;
+		const auto lower_props = properties(lower->second);
+		const auto upper_props = properties(upper->second);
+		const auto lower_half = lower_props.find("half");
+		const auto upper_half = upper_props.find("half");
+		const auto lower_hinge = lower_props.find("hinge");
+		const auto upper_hinge = upper_props.find("hinge");
+		const auto lower_facing = lower_props.find("facing");
+		const auto upper_facing = upper_props.find("facing");
+		if ((lower_half != lower_props.end() && lower_half->second != "lower") ||
+				upper_half == upper_props.end() || upper_half->second != "upper" ||
+				names[lower->second] != names[upper->second] ||
+				lower_facing == lower_props.end() || upper_facing == upper_props.end() ||
+				lower_facing->second != upper_facing->second ||
+				lower_hinge == lower_props.end() || upper_hinge == upper_props.end() ||
+				lower_hinge->second != upper_hinge->second)
+			return std::nullopt;
+		const auto image_lower = image.find(cell);
+		const auto image_upper = image.find(top_cell);
+		if (image_lower == image.end() || image_upper == image.end())
+			return std::nullopt;
+		const auto [to_x, to_y, to_z] = image_lower->second;
+		if (image_upper->second != EntryCell{to_x, to_y + 1, to_z})
+			return std::nullopt;
+		const auto turned_lower = cells.find(image_lower->second);
+		const auto turned_upper = cells.find(image_upper->second);
+		if (turned_lower == cells.end() || turned_upper == cells.end() ||
+				turned_lower->second != lower->second ||
+				turned_upper->second != upper->second)
+			return std::nullopt;
+		return image_lower->second;
+	};
+	const auto support_leaf = [&](const EntryCell &from, const EntryCell &to) {
+		const auto [from_x, y, from_z] = from;
+		const auto [to_x, to_y, to_z] = to;
+		if (y <= 0 || to_y != y)
+			return;
+		const EntryCell below{to_x, y - 1, to_z};
+		if (const auto occupied = cells.find(below); occupied != cells.end()) {
+			const auto block = turned.palette[occupied->second].block;
+			if (block != block_definitions::LIGHT && names[occupied->second] != "light")
+				return;
+		}
+		const auto floor = cells.find({from_x, y - 1, from_z});
+		if (floor != cells.end() &&
+				entry_rank(editor, turned.palette[floor->second].block,
+						names[floor->second]) == 4 &&
+				!falling_block_name(names[floor->second]))
+			cells.insert_or_assign(below, floor->second);
+	};
 	const auto facing = [&](std::uint8_t slot) {
 		const auto props = properties(slot);
 		const auto found = props.find("facing");
@@ -2457,15 +2593,25 @@ void pair_entry_doors(const structures::PalettizedSchematic &source,
 		const EntryCell other{x + side.first, y, z + side.second};
 		if (paired.contains(leaf) || !is_door(other, original))
 			continue;
-		paired.insert(other);
-		const auto first = image.find(leaf), second = image.find(other);
-		if (first == image.end() || second == image.end())
+		const auto one = intact_leaf(leaf);
+		const auto two = intact_leaf(other);
+		if (!one || !two)
 			continue;
-		const auto [one_x, one_y, one_z] = first->second;
-		const auto [two_x, two_y, two_z] = second->second;
+		const auto other_props = properties(original.at(other));
+		const auto face_value = [](const auto &props) -> std::optional<std::string_view> {
+			const auto found = props.find("facing");
+			return found == props.end() ? std::nullopt
+										: std::optional<std::string_view>(found->second);
+		};
+		if (names[slot] != names[original.at(other)] ||
+				face_value(other_props) != face_value(leaf_props))
+			continue;
+		paired.insert(other);
+		const auto [one_x, one_y, one_z] = *one;
+		const auto [two_x, two_y, two_z] = *two;
 		const EntryCell wanted{
 				one_x + turned_side.first, one_y, one_z + turned_side.second};
-		if (second->second == wanted)
+		if (*two == wanted)
 			continue;
 		bool already_door = false;
 		for (const auto &[cell, id] : original) {
@@ -2480,6 +2626,7 @@ void pair_entry_doors(const structures::PalettizedSchematic &source,
 		}
 		if (already_door)
 			continue;
+		support_leaf(*two, wanted);
 		std::vector<EntryCell> layers;
 		for (const auto &[cell, id] : original) {
 			(void)id;
@@ -3124,6 +3271,18 @@ void lay_entry_roof_slopes(const structures::PalettizedSchematic &source,
 	}
 	const int height = std::max(source_height, 1);
 	const double cosine = std::sqrt(std::max(0.0, 1.0 - turn.sine * turn.sine));
+	const auto old_column_has_door = [&](const Column &column) {
+		const auto found = old_columns.find(column);
+		if (found == old_columns.end())
+			return false;
+		return std::any_of(
+				found->second.begin(), found->second.end(), [&](const auto &layer) {
+					const auto slot = layer.second;
+					const auto &state = source.palette[slot];
+					return names[slot].ends_with("_door") ||
+						   (state.properties && state.properties->contains("hinge"));
+				});
+	};
 	struct LaidRoof
 	{
 		Column from;
@@ -3142,7 +3301,7 @@ void lay_entry_roof_slopes(const structures::PalettizedSchematic &source,
 		if (sloped == 0)
 			continue;
 		const auto [to_x, to_z] = image_it->second;
-		if (door_columns.contains({to_x, to_z}))
+		if (old_column_has_door(from) || door_columns.contains({to_x, to_z}))
 			continue;
 		const auto layers = old_columns.find(from);
 		if (layers == old_columns.end() || layers->second.empty())
@@ -3388,6 +3547,11 @@ void dress_entry_steps(const structures::PalettizedSchematic &source,
 		return name == "glass" || name == "iron_bars" ||
 			   name.ends_with("_stained_glass") || name.ends_with("_pane");
 	};
+	const auto is_door = [&](std::uint8_t slot) {
+		const auto &state = turned.palette[slot];
+		return names[slot].ends_with("_door") ||
+			   (state.properties && state.properties->contains("hinge"));
+	};
 	const auto add_state = [&](BlockWithProperties state) -> std::optional<std::uint8_t> {
 		for (std::size_t i = 0; i < turned.palette.size(); ++i) {
 			const auto &known = turned.palette[i];
@@ -3423,7 +3587,8 @@ void dress_entry_steps(const structures::PalettizedSchematic &source,
 		const auto behind = [&](Column column) {
 			const auto [x, z] = column;
 			const auto here = get_old(x, y, z);
-			if (!here || is_glassy(*here) || beside_open(was_open, x, z))
+			if (!here || is_glassy(*here) || is_door(*here) ||
+					beside_open(was_open, x, z))
 				return false;
 			const bool beside_glass = std::any_of(
 					cardinal.begin(), cardinal.end(), [&](const auto &offset) {
@@ -3863,8 +4028,10 @@ std::vector<EntryTurnFrame> entry_turn_frames(
 					if (a.turn != b.turn || std::abs(a.lat - b.lat) >= .02 ||
 							std::abs(a.lon - b.lon) >= .05)
 						continue;
-					const double dx_world = anchors[j].first - anchors[i].first;
-					const double dz_world = anchors[j].second - anchors[i].second;
+					const double dx_world =
+							(anchors[j].first - anchors[i].first) / args.scale;
+					const double dz_world =
+							(anchors[j].second - anchors[i].second) / args.scale;
 					const auto [dx_source, dz_source] =
 							rotate(dx_world, dz_world, -relative);
 					const double ax0 = -a.origin[0], ax1 = ax0 + a.size[0];
@@ -3906,8 +4073,10 @@ std::vector<EntryTurnFrame> entry_turn_frames(
 		std::map<std::size_t, std::pair<int, int>> source_at;
 		std::map<std::size_t, std::pair<double, double>> precise_at;
 		for (const auto i : group) {
-			const double dx_world = anchors[i].first - anchors[primary].first;
-			const double dz_world = anchors[i].second - anchors[primary].second;
+			const double dx_world =
+					(anchors[i].first - anchors[primary].first) / args.scale;
+			const double dz_world =
+					(anchors[i].second - anchors[primary].second) / args.scale;
 			const auto [dx_source, dz_source] = rotate(dx_world, dz_world, -relative);
 			precise_at[i] = {dx_source, dz_source};
 			source_at[i] = {static_cast<int>(std::lround(dx_source)),
@@ -4322,6 +4491,113 @@ ComposedColumn compose_columns(const LandmarkModel &model,
 	return out;
 }
 
+int landmark_door_foot(int dy, double scale)
+{
+	const auto offset = [scale](int y) {
+		return static_cast<int>(std::lround(static_cast<double>(y) * scale));
+	};
+	return std::max(offset(dy), offset(dy - 1) + 1);
+}
+
+ComposedColumn compose_columns_with_doors(const WorldEditor &editor,
+		const LandmarkModel &model, const std::vector<ModelColumn> &columns, int ground_y,
+		double scale, const std::vector<BlockWithProperties> &palette)
+{
+	std::vector<std::uint8_t> door_slots(palette.size(), 0);
+	for (std::size_t slot = 0; slot < palette.size(); ++slot) {
+		auto name = editor.block_name(palette[slot].block).value_or(std::string{});
+		if (const auto colon = name.find(':'); colon != std::string::npos)
+			name.erase(0, colon + 1);
+		door_slots[slot] = name.ends_with("_door");
+	}
+	const auto is_door = [&](std::uint8_t slot) {
+		return slot < door_slots.size() && door_slots[slot] != 0;
+	};
+	bool has_door = false;
+	for (const auto &column : columns)
+		for (std::size_t i = 0; i < column.count; ++i)
+			has_door = has_door || is_door(column_voxel(model, column, i).palette_slot);
+	if (scale == 1.0 || !has_door)
+		return compose_columns(model, columns, ground_y, scale, palette);
+
+	std::vector<std::vector<std::uint32_t>> bare_indices(columns.size());
+	std::vector<ModelColumn> bare_columns;
+	bare_columns.reserve(columns.size());
+	for (std::size_t c = 0; c < columns.size(); ++c) {
+		const auto &column = columns[c];
+		auto &indices = bare_indices[c];
+		indices.reserve(column.count);
+		for (std::size_t i = 0; i < column.count; ++i) {
+			const auto index = column.indices[i];
+			if (!is_door(column_voxel(model, column, i).palette_slot))
+				indices.push_back(index);
+		}
+		if (!indices.empty())
+			bare_columns.push_back({indices.data(), indices.size(), column.shared});
+	}
+	auto out = compose_columns(model, bare_columns, ground_y, scale, palette);
+	const auto open = [&](std::optional<std::uint8_t> slot) {
+		return !slot || palette[*slot].block == block_definitions::AIR ||
+			   palette[*slot].block == block_definitions::LIGHT;
+	};
+	std::vector<int> feet;
+	for (const auto &column : columns) {
+		for (std::size_t i = 0; i + 1 < column.count; ++i) {
+			const auto &lower = column_voxel(model, column, i);
+			const auto &upper = column_voxel(model, column, i + 1);
+			if (!is_door(lower.palette_slot) || !is_door(upper.palette_slot) ||
+					upper.y != lower.y + 1)
+				continue;
+			if (i > 0) {
+				const auto &previous = column_voxel(model, column, i - 1);
+				if (is_door(previous.palette_slot) && previous.y + 1 == lower.y)
+					continue;
+			}
+			const int dy = static_cast<int>(lower.y) - ground_y;
+			const int foot = landmark_door_foot(dy, scale);
+			if (std::any_of(feet.begin(), feet.end(), [&](int existing) {
+					return std::abs(foot - existing) == 1 ||
+						   std::abs(foot - existing) == 2;
+				}))
+				continue;
+			feet.push_back(foot);
+			const ModelVoxel *over = nullptr;
+			if (i + 2 < column.count) {
+				const auto &candidate = column_voxel(model, column, i + 2);
+				if (candidate.y == upper.y + 1)
+					over = &candidate;
+			}
+			if (out.layers.empty() || foot < out.low) {
+				const int gap = out.layers.empty() ? 0 : out.low - foot;
+				out.layers.insert(
+						out.layers.begin(), static_cast<std::size_t>(gap), std::nullopt);
+				out.low = foot;
+			}
+			const auto at = static_cast<std::size_t>(foot - out.low);
+			const auto offset = [scale](int y) {
+				return static_cast<int>(std::lround(static_cast<double>(y) * scale));
+			};
+			std::size_t head =
+					static_cast<std::size_t>(std::max(offset(dy + 2) - out.low, 0));
+			head = std::max(head, at + 2);
+			if (over && (at + 2 >= out.layers.size() || open(out.layers[at + 2])))
+				head = std::max(head, at + 3);
+			out.layers.resize(std::max(out.layers.size(), head));
+			if (i > 0 && at > 0) {
+				const auto &under = column_voxel(model, column, i - 1);
+				if (under.y + 1 == lower.y)
+					out.layers[at - 1] = under.palette_slot;
+			}
+			out.layers[at] = lower.palette_slot;
+			out.layers[at + 1] = upper.palette_slot;
+			for (std::size_t layer = at + 2; layer < head; ++layer)
+				out.layers[layer] = over ? std::optional<std::uint8_t>(over->palette_slot)
+										 : std::nullopt;
+		}
+	}
+	return out;
+}
+
 bool sturdy_impl(const WorldEditor &editor, Block block)
 {
 	static constexpr std::string_view thin[] = {"air", "light", "water", "lava", "fire",
@@ -4725,6 +5001,12 @@ NeighbourColumns neighbours_kept(const PrescanResult &plan,
 	NeighbourColumns result(plan.placements.size());
 	if (scale <= 0.0 || !std::isfinite(scale) || !std::isfinite(rotation_degrees))
 		return result;
+	struct DrawnModel
+	{
+		model_footprint::Bounds bounds;
+		std::set<std::pair<int, int>> cells;
+	};
+	std::vector<std::optional<DrawnModel>> drawings(plan.placements.size());
 	for (std::size_t placement_index = 0; placement_index < plan.placements.size();
 			++placement_index) {
 		const auto &placement = plan.placements[placement_index];
@@ -4761,16 +5043,34 @@ NeighbourColumns neighbours_kept(const PrescanResult &plan,
 		}
 		if (drawn.empty())
 			continue;
-		int min_x = std::numeric_limits<int>::max();
-		int min_z = min_x;
-		int max_x = std::numeric_limits<int>::min();
-		int max_z = max_x;
-		for (const auto &[x, z] : drawn) {
-			min_x = std::min(min_x, x);
-			min_z = std::min(min_z, z);
-			max_x = std::max(max_x, x);
-			max_z = std::max(max_z, z);
+		DrawnModel model;
+		model.bounds = {std::numeric_limits<int>::max(), std::numeric_limits<int>::max(),
+				std::numeric_limits<int>::min(), std::numeric_limits<int>::min()};
+		model.cells = std::move(drawn);
+		for (const auto &[x, z] : model.cells) {
+			model.bounds.min_x = std::min(model.bounds.min_x, x);
+			model.bounds.min_z = std::min(model.bounds.min_z, z);
+			model.bounds.max_x = std::max(model.bounds.max_x, x);
+			model.bounds.max_z = std::max(model.bounds.max_z, z);
 		}
+		drawings[placement_index] = std::move(model);
+	}
+	const int deep = std::max(1, static_cast<int>(std::round(scale)));
+	const auto cleared = [&](const std::pair<int, int> &cell) {
+		return std::any_of(drawings.begin(), drawings.end(), [&](const auto &drawing) {
+			return drawing && drawing->bounds.contains(cell.first, cell.second) &&
+				   drawing->cells.contains(cell);
+		});
+	};
+	for (std::size_t placement_index = 0; placement_index < plan.placements.size();
+			++placement_index) {
+		if (!drawings[placement_index])
+			continue;
+		const auto &drawing = *drawings[placement_index];
+		const auto drawn = [&](const std::pair<int, int> &cell) {
+			return drawing.bounds.contains(cell.first, cell.second) &&
+				   drawing.cells.contains(cell);
+		};
 		for (const auto &element : elements) {
 			const auto &tags = element.tags();
 			if ((!tags.contains("building") && !tags.contains("building:part")) ||
@@ -4779,66 +5079,25 @@ NeighbourColumns neighbours_kept(const PrescanResult &plan,
 			const Key key{std::string(element.kind()), element.id()};
 			if (!standing(key))
 				continue;
-			const auto bounds = model_footprint::element_bounds(element);
-			if (!bounds || bounds->min_x > max_x || bounds->max_x < min_x ||
-					bounds->min_z > max_z || bounds->max_z < min_z)
+			const auto element_bounds = model_footprint::element_bounds(element);
+			if (!element_bounds)
 				continue;
-			const auto rings = model_footprint::element_rings(element);
-			if (!rings)
-				continue;
-			const auto area = model_footprint::Area::of(*rings);
-			if (!area)
-				continue;
-			std::set<std::pair<int, int>> walls;
-			auto add_walls = [&](const std::vector<model_footprint::Ring> &ring_set) {
-				for (const auto &ring : ring_set) {
-					if (ring.size() < 2)
-						continue;
-					for (std::size_t i = 0; i < ring.size(); ++i) {
-						const auto &a = ring[i];
-						const auto &b = ring[(i + 1) % ring.size()];
-						for (const auto &[x, unused_y, z] :
-								bresenham::bresenham_line(static_cast<int>(a.first), 0,
-										static_cast<int>(a.second),
-										static_cast<int>(b.first), 0,
-										static_cast<int>(b.second))) {
-							(void)unused_y;
-							walls.emplace(x, z);
-						}
-					}
-				}
-			};
-			add_walls(rings->outer);
-			add_walls(rings->inner);
-			auto holds = [&](const std::pair<int, int> &at) {
-				return walls.contains(at) || area->holds(at.first + 0.5, at.second);
-			};
-			std::vector<std::pair<int, int>> hit;
-			for (const auto &at : drawn)
-				if (holds(at))
-					hit.push_back(at);
-			const double columns = area->size + walls.size() / 2.0 + 1.0;
-			if (2.0 * hit.size() >= columns)
+			const model_footprint::Bounds overlap{
+					std::max(element_bounds->min_x, drawing.bounds.min_x),
+					std::max(element_bounds->min_z, drawing.bounds.min_z),
+					std::min(element_bounds->max_x, drawing.bounds.max_x),
+					std::min(element_bounds->max_z, drawing.bounds.max_z)};
+			if (overlap.min_x > overlap.max_x || overlap.min_z > overlap.max_z)
 				continue;
 			auto &kept = result[placement_index];
-			for (const auto &[x, z] : hit) {
-				bool shut = false;
-				for (const auto &[dx, dz] : {std::pair{1, 0}, std::pair{-1, 0},
-							 std::pair{0, 1}, std::pair{0, -1}}) {
-					const std::pair<int, int> before{x - dx, z - dz};
-					const std::pair<int, int> behind{x + dx, z + dz};
-					if (walls.contains(before) && drawn.contains(before) &&
-							!drawn.contains(behind) && !walls.contains(behind) &&
-							holds(behind)) {
-						shut = true;
-						break;
-					}
-				}
-				if (walls.contains({x, z}) || shut)
-					kept.emplace_back(x, z);
-			}
+			const auto neighbours =
+					model_footprint::walls_among(element, overlap, drawn, cleared, deep);
+			kept.insert(kept.end(), neighbours.begin(), neighbours.end());
 		}
 		std::sort(result[placement_index].begin(), result[placement_index].end());
+		result[placement_index].erase(std::unique(result[placement_index].begin(),
+											  result[placement_index].end()),
+				result[placement_index].end());
 	}
 	return result;
 }
@@ -5403,7 +5662,8 @@ void add_entry_drawings(PrescanResult &plan,
 		const Args &args, const std::filesystem::path &entries_seed,
 		const std::vector<ProcessedElement> *whole_extract_elements)
 {
-	if (!placed(args) || args.scale != 1.0 || !std::isfinite(args.rotation))
+	if (!placed(args) || !std::isfinite(args.scale) || args.scale <= 0.0 ||
+			!std::isfinite(args.rotation))
 		return;
 	const bool has_whole_job =
 			whole_extract_elements && args.one_world_run && args.one_world_run->unit;
@@ -5738,22 +5998,24 @@ void add_entry_drawings(PrescanResult &plan,
 		const auto mean_x = sum_x / static_cast<std::int64_t>(outline.size());
 		const auto mean_z = sum_z / static_cast<std::int64_t>(outline.size());
 		const auto model_point = [&](double x, double z) {
-			const auto [dx, dz] =
-					rotate(x - member_anchor_x, z - member_anchor_z, -geometry_rotation);
+			const auto [dx, dz] = rotate((x - member_anchor_x) / args.scale,
+					(z - member_anchor_z) / args.scale, -geometry_rotation);
 			return std::pair{drawing.origin[0] + dx, drawing.origin[2] + dz};
 		};
 		const auto world_point = [&](int x, int z) {
+			const auto scaled = [&](double value) {
+				return static_cast<int>(std::floor(value * args.scale + 0.5));
+			};
 			if (free_turn) {
 				const auto [dx, dz] = free_turn->apply(x + turn_frame.source_shift_x,
 						z + turn_frame.source_shift_z, turn_frame.source_origin_x,
 						turn_frame.source_origin_z);
-				return std::pair{anchor_x + dx, anchor_z + dz};
+				return std::pair{anchor_x + scaled(dx), anchor_z + scaled(dz)};
 			}
 			const int dx = x - drawing.origin[0];
 			const int dz = z - drawing.origin[2];
 			const auto [rx, rz] = rotate(dx, dz, geometry_rotation);
-			return std::pair{static_cast<int>(std::lround(anchor_x + rx)),
-					static_cast<int>(std::lround(anchor_z + rz))};
+			return std::pair{anchor_x + scaled(rx), anchor_z + scaled(rz)};
 		};
 		const auto [middle_x, middle_z] = model_point(mean_x, mean_z);
 		if (middle_x < 0 || middle_z < 0 || middle_x >= drawing.size[0] ||
@@ -5762,19 +6024,24 @@ void add_entry_drawings(PrescanResult &plan,
 			continue;
 		}
 		std::array<std::pair<double, double>, 4> corners{};
-		const std::array<std::pair<int, int>, 4> model_corners{
-				{{0, 0}, {drawing.size[0] - 1, 0}, {0, drawing.size[2] - 1},
-						{drawing.size[0] - 1, drawing.size[2] - 1}}};
+		// Use the drawing's outer edges here, not the centres of its first and
+		// last cells. At non-unit scale the placed footprint grows/shrinks from
+		// those edges, just as landmarks::place() does for the schematic.
+		const std::array<std::pair<double, double>, 4> model_corners{
+				{{0.0, 0.0}, {static_cast<double>(drawing.size[0]), 0.0},
+						{0.0, static_cast<double>(drawing.size[2])},
+						{static_cast<double>(drawing.size[0]),
+								static_cast<double>(drawing.size[2])}}};
 		for (std::size_t i = 0; i < corners.size(); ++i) {
 			if (free_turn) {
 				const auto [wx, wz] =
-						world_point(model_corners[i].first, model_corners[i].second);
+						world_point(static_cast<int>(model_corners[i].first),
+								static_cast<int>(model_corners[i].second));
 				corners[i] = {static_cast<double>(wx), static_cast<double>(wz)};
 			} else {
-				const double dx = model_corners[i].first - drawing.origin[0];
-				const double dz = model_corners[i].second - drawing.origin[2];
-				const auto [rx, rz] = rotate(dx, dz, geometry_rotation);
-				corners[i] = {member_anchor_x + rx, member_anchor_z + rz};
+				const auto [rx, rz] = rotate(model_corners[i].first,
+						model_corners[i].second, geometry_rotation);
+				corners[i] = {anchor_x + rx * args.scale, anchor_z + rz * args.scale};
 			}
 		}
 		double draw_min_x = corners[0].first, draw_max_x = corners[0].first;
@@ -5869,8 +6136,9 @@ void add_entry_drawings(PrescanResult &plan,
 		}
 		std::sort(grounds.begin(), grounds.end());
 		const auto tenth = grounds.size() / 10;
+		const int max_ground_spread = static_cast<int>(std::floor(2.0 * args.scale)) + 1;
 		if (grounds[grounds.size() - 1 - tenth] - grounds[tenth] >
-						(drawing.levelled ? 16 : 2) &&
+						(drawing.levelled ? 16 : max_ground_spread) &&
 				existing_decision != true) {
 			reject("ground under the drawing is too uneven");
 			continue;
@@ -5984,7 +6252,36 @@ void add_entry_drawings(PrescanResult &plan,
 		dynamic->suppress_half_z = dynamic->prepared_schematic->length / 2.0;
 		dynamic->reach_m = std::max(
 				dynamic->prepared_schematic->width, dynamic->prepared_schematic->length);
-		dynamic->height = drawing.size[1] - drawing.origin[1];
+		int top_y = std::numeric_limits<int>::min();
+		int top_door = std::numeric_limits<int>::min();
+		for (const auto &voxel : dynamic->prepared_schematic->voxels) {
+			top_y = std::max(top_y, static_cast<int>(voxel.y));
+			if (voxel.palette_slot >= dynamic->prepared_schematic->palette.size())
+				continue;
+			auto block_name = editor.block_name(dynamic->prepared_schematic
+														->palette[voxel.palette_slot]
+														.block)
+									  .value_or(std::string{});
+			if (const auto colon = block_name.find(':'); colon != std::string::npos)
+				block_name.erase(0, colon + 1);
+			bool is_door = block_name.ends_with("_door");
+			if (block_name.empty()) {
+				const auto &states =
+						dynamic->prepared_schematic->palette[voxel.palette_slot]
+								.properties;
+				if (states) {
+					const auto half = states->find("half");
+					is_door = half != states->end() &&
+							  (half->second == "lower" || half->second == "upper");
+				}
+			}
+			if (is_door)
+				top_door = std::max(top_door, static_cast<int>(voxel.y));
+		}
+		if (top_y == std::numeric_limits<int>::min())
+			top_y = drawing.size[1] - 1;
+		dynamic->height = drawing_height_with_doors(top_y - drawing.origin[1] + 1,
+				drawing.origin[1], top_y, top_door, args.scale);
 		dynamic->turn = args.rotation;
 		dynamic->drawing_rotation = drawing_rotation;
 		Placement placement;
@@ -6453,8 +6750,9 @@ bool place(WorldEditor &editor, const Placement &placement, double scale,
 				}
 				const int column_base =
 						ground + 1 + scaled_ground_offset(*placement.landmark, scale);
-				auto composed = compose_columns(model, covered->columns,
-						placement.landmark->ground_y, scale, rotated_palette);
+				auto composed =
+						compose_columns_with_doors(editor, model, covered->columns,
+								placement.landmark->ground_y, scale, rotated_palette);
 				const int bottom = column_base + composed.low;
 				const int top = bottom + static_cast<int>(composed.layers.size());
 				const int clear_top = std::max(top,

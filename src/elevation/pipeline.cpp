@@ -1,4 +1,5 @@
 #include "pipeline.h"
+#include "measured_shores.h"
 
 #include "../coordinate_system/geographic/llbbox.h"
 #include "../coordinate_system/transformation.h"
@@ -273,6 +274,16 @@ ProcessedElevationData process_elevation_data(const geographic::LLBBox &bbox,
 		take_out_surface(raw.heights, bbox, terrain_hints.buildings,
 				canopy_data ? canopy_data() : nullptr, land_cover, *raw.source_pixels,
 				meters_per_cell);
+	// Restore measured mapped canals and beaches while native-resolution terrain
+	// and the unsmoothed land-cover grid are both still available. This cannot
+	// be reconstructed from elevation after the land-cover repair has blurred it.
+	if (land_cover && raw.source_pixels && (!seam_pad || *seam_pad == 0)) {
+		const auto restored = measured_shores::restore(terrain_hints.shores, raw.heights,
+				*land_cover, *raw.source_pixels, bbox, meters_per_cell);
+		if (restored)
+			std::clog << "Measured shores: restored " << restored
+					  << " shore cells before land-cover repair\n";
+	}
 
 	if (land_cover) {
 		const double sigma_cells =

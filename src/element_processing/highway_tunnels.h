@@ -54,6 +54,7 @@ struct ApproachClaim
 	int anchor = 0;
 	int drop = 0;
 	int run = 1;
+	int span = 0;
 };
 
 struct TunnelApproach
@@ -68,6 +69,7 @@ struct TunnelRoadBore
 {
 	std::vector<int> road_y;
 	std::vector<bool> shut;
+	std::array<bool, 2> building{};
 };
 
 class TunnelPortalMap

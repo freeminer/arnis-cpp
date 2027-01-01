@@ -352,6 +352,7 @@ const LiverySet &liveries(Kind kind)
 	case Kind::Intercity:
 		return intercity;
 	case Kind::Freight:
+	case Kind::Shunt:
 		return locos;
 	}
 	return regionals;
@@ -386,6 +387,8 @@ CoachKind coach_kind(const Coach &coach)
 					return CoachKind::DeckMid;
 				else if constexpr (std::is_same_v<T, Loco>)
 					return CoachKind::Loco;
+				else if constexpr (std::is_same_v<T, Shunter>)
+					return CoachKind::Shunter;
 				else if constexpr (std::is_same_v<T, IceCab>)
 					return CoachKind::IceCab;
 				else if constexpr (std::is_same_v<T, IceMid>)
@@ -459,6 +462,8 @@ Coach make_coach(CoachKind kind, bool front = false, std::uint8_t variant = 0)
 		return DeckMid{};
 	case CoachKind::Loco:
 		return Loco{};
+	case CoachKind::Shunter:
+		return Shunter{};
 	case CoachKind::IceCab:
 		return IceCab{front};
 	case CoachKind::IceMid:
@@ -527,21 +532,28 @@ std::pair<std::vector<Coach>, std::function<Livery(std::size_t)>> compose_impl(
 		add(CoachKind::DeckCab, false);
 		break;
 	case Kind::Freight:
-		add(CoachKind::Loco);
-		for (std::uint64_t k = 0; k < (short_train ? 4U : 10U); ++k) {
+	case Kind::Shunt: {
+		const bool shunt = kind == Kind::Shunt;
+		add(shunt ? CoachKind::Shunter : CoachKind::Loco);
+		const auto wagons = shunt ? (short_train ? 1U : 2U + roll(seed, 2) % 2U)
+								  : (short_train ? 4U : 8U + roll(seed, 2) % 5U);
+		const auto cargo = roll(seed, 3) % 100U;
+		const bool mixed = shunt || roll(seed, 4) % 2U == 0;
+		for (std::uint64_t k = 0; k < wagons; ++k) {
 			const auto r = roll(seed, 100 + k);
 			const auto variant = static_cast<std::uint8_t>(r >> 8);
-			const auto choice = r % 100;
-			add(choice <= 44	   ? CoachKind::Container
-					: choice <= 74 ? CoachKind::Tank
-								   : CoachKind::Boxcar,
+			const auto choice = mixed ? r % 100U : cargo;
+			add(choice <= 44U		? CoachKind::Container
+					: choice <= 74U ? CoachKind::Tank
+									: CoachKind::Boxcar,
 					false, variant);
 		}
 		break;
 	}
+	}
 	auto livery_for_departure = [kind, seed, base = std::move(base)](
 										std::size_t departure) {
-		if (kind != Kind::Freight)
+		if (kind != Kind::Freight && kind != Kind::Shunt)
 			return base;
 		const auto &freight_liveries = liveries(Kind::Freight);
 		Livery livery =
@@ -584,6 +596,8 @@ double length_m(const Coach &coach)
 		return 26.8;
 	case CoachKind::Loco:
 		return 19.5;
+	case CoachKind::Shunter:
+		return 13.0;
 	case CoachKind::IceCab:
 		return 25.8;
 	case CoachKind::IceMid:
@@ -657,6 +671,9 @@ vehicle_models::Look look(const Coach &coach, const Livery &livery)
 		break;
 	case CoachKind::Loco:
 		model = "train_loco";
+		break;
+	case CoachKind::Shunter:
+		model = "train_shunter";
 		break;
 	case CoachKind::IceCab:
 		model = "train_ice_cab";
@@ -849,6 +866,17 @@ std::vector<Part> parts(const Coach &coach, const Livery &livery)
 		apart(out);
 		return out;
 	}
+	case CoachKind::Shunter: {
+		std::vector<Part> out{box(BLACK, {-1.25f, 1.25f}, {0.05f, 0.75f}, {-5.6f, 5.6f}),
+				box(livery.lower, {-1.42f, 1.42f}, {0.75f, 1.35f}, {-6.1f, 6.1f}),
+				box(livery.body, {-1.34f, 1.34f}, {1.35f, 3.2f}, {-6.35f, -2.0f}),
+				box(livery.body, {-1.34f, 1.34f}, {1.35f, 3.2f}, {2.0f, 6.35f}),
+				box(livery.roof, {-1.38f, 1.38f}, {3.2f, 3.55f}, {-6.4f, 6.4f}),
+				box(livery.stripe, {-1.36f, 1.36f}, {1.35f, 1.62f}, {-6.38f, 6.38f})};
+		append(out, box(livery.door, {-1.36f, 1.36f}, {1.35f, 3.2f}, {-1.9f, 1.9f}));
+		apart(out);
+		return out;
+	}
 	case CoachKind::Container:
 	case CoachKind::Tank:
 	case CoachKind::Boxcar: {
@@ -933,6 +961,8 @@ Doors doors(const Coach &coach)
 						element_processing::plane_bodies::cabin_m(plane->frame) + 1.0),
 				static_cast<float>(layout.eye_height_m + .8), true};
 	}
+	if (std::holds_alternative<Shunter>(coach))
+		return Doors{{0.0f}, {-4.5f, 4.5f}, 3.0, DOOR_BOX_WIDTH, DOOR_BOX_HEIGHT, false};
 	const float length = static_cast<float>(length_m(coach));
 	const auto count =
 			std::max<std::size_t>(1, static_cast<std::size_t>(std::ceil(length / 5.5f)));
@@ -1062,6 +1092,9 @@ std::string key(const Coach &coach, const Livery &livery)
 		break;
 	case CoachKind::Loco:
 		base = "loco";
+		break;
+	case CoachKind::Shunter:
+		base = "shunter";
 		break;
 	case CoachKind::IceCab:
 		base = coach_front(coach) ? "ice_cab_f" : "ice_cab_b";

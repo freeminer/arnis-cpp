@@ -34,10 +34,14 @@
 #include "building_construction.h"
 #include "building_eras.h"
 #include "building_inset.h"
+#include "bridges.h"
+#include "fm_houseboats.h"
+#include "fm_raceway_spans.h"
 #include "fortifications.h"
 #include "building_region.h"
 #include "connected_blocks.h"
 #include "../mapillary/facades.h"
+#include "../mapillary/geometry.h"
 #include "../landmarks.h"
 #include "building_facade.h"
 #include "fm_building_approaches.h"
@@ -4645,6 +4649,7 @@ void place_roof_dormer_windows(WorldEditor &editor,
 }
 
 std::optional<double> parse_building_height_tag(const tags_t &tags);
+std::optional<double> mapped_roof_height(const tags_t &tags);
 
 bool typed_by_use(const tags_t &tags)
 {
@@ -4737,7 +4742,7 @@ std::optional<int> public_storey(const tags_t &tags)
 	const auto shape = read_roof_shape(tags);
 	const double roof = shape.empty() || shape == "flat"
 								? 0.0
-								: parse_meter_tag(tags, "roof:height").value_or(0.0);
+								: mapped_roof_height(tags).value_or(0.0);
 	const double storey = (*height - base - roof - bonus) / count;
 	if (storey < least || storey > 9.0)
 		return std::nullopt;
@@ -4883,6 +4888,10 @@ InferredHeight type_height(const std::string &mapped_type, const tags_t &tags,
 		return pick(true, {{8, 40}, {10, 40}, {12, 20}});
 	if (type == "bungalow" || type == "static_caravan")
 		return pick(false, {{1, 100}});
+	// Keep unmapped houseboats low even when their footprint is too short for
+	// the small-cabin inference path.
+	if (type == "houseboat")
+		return pick(true, {{4, 100}});
 	if (type == "house" || type == "detached" || type == "villa" || type == "farm")
 		return pick(false, {{1, 25}, {2, 55}, {3, 20}});
 	if (type == "semidetached_house")
@@ -5016,7 +5025,15 @@ std::optional<double> parse_building_height_tag(const tags_t &tags)
 	if (it == tags.end())
 		return std::nullopt;
 	const auto height = parse_meter_value(it->second);
-	if (!height || !std::isfinite(*height) || *height > 1000.0)
+	if (!height || !std::isfinite(*height) || std::abs(*height) > 1000.0)
+		return std::nullopt;
+	return height;
+}
+
+std::optional<double> mapped_roof_height(const tags_t &tags)
+{
+	const auto height = parse_meter_tag(tags, "roof:height");
+	if (!height || !std::isfinite(*height) || *height <= 0.0 || *height > 1000.0)
 		return std::nullopt;
 	return height;
 }
@@ -5061,7 +5078,7 @@ std::pair<int, bool> calculate_building_height(const ProcessedWay &element,
 					1.0, effective - (min_level * floor_cycle + ground_floor_bonus));
 		}
 		if (read_roof_shape(element.tags) != "flat")
-			if (const auto roof_height = parse_meter_tag(element.tags, "roof:height"))
+			if (const auto roof_height = mapped_roof_height(element.tags))
 				effective = std::max(effective - std::max(0.0, *roof_height),
 						std::min(is_part ? 1.0 : 3.0, effective));
 		height = std::max((elevated || is_part) ? 1 : 3, int(effective * scale));
@@ -5421,9 +5438,149 @@ int terrain_base_level(WorldEditor &editor, const ProcessedWay &element, int fal
 	return highest.value_or(fallback);
 }
 
+std::optional<ProcessedWay> measured_steeple(
+		WorldEditor &editor, const ProcessedWay &element, const Args &args)
+{
+	const auto &tags = element.tags;
+	const auto base = parse_meter_tag(tags, "arnis:outline:nave_eaves");
+	if (!base || tags.get("building:part") != "roof" ||
+			tags.get("roof:shape") != "pyramidal" || tags.contains("building") ||
+			tags.contains("min_height") || tags.contains("building:min_level") ||
+			tags.contains("layer") || tags.get("wall") == "no")
+		return std::nullopt;
+	const auto building = osm_parser::building_tag(tags, "building");
+	if (!building || !is_religious_type(*building))
+		return std::nullopt;
+	const auto height = parse_building_height_tag(tags);
+	const auto roof_height = mapped_roof_height(tags);
+	if (!height || !roof_height || *roof_height <= 0.0)
+		return std::nullopt;
+	const double top = *height - *roof_height;
+	if (*base <= 0.0 || *base >= top || element.nodes.empty())
+		return std::nullopt;
+
+	// Match the turned footprint's own-frame dimensions rather than rejecting
+	// narrow spires merely because their map-aligned bounding box is diagonal.
+	const double angle = dominant_building_axis_angle(element.nodes);
+	const double cosine = std::cos(angle), sine = std::sin(angle);
+	double min_u = std::numeric_limits<double>::infinity();
+	double max_u = -min_u, min_v = min_u, max_v = -min_u;
+	for (const auto &node : element.nodes) {
+		const double x = node.x, z = node.z;
+		const double u = x * cosine + z * sine;
+		const double v = z * cosine - x * sine;
+		min_u = std::min(min_u, u);
+		max_u = std::max(max_u, u);
+		min_v = std::min(min_v, v);
+		max_v = std::max(max_v, v);
+	}
+	const double long_side = std::max(max_u - min_u + 1.0, max_v - min_v + 1.0);
+	const double short_side = std::min(max_u - min_u + 1.0, max_v - min_v + 1.0);
+	if (short_side <= 0.0 || long_side > 2.0 * short_side ||
+			*roof_height * args.scale < long_side || top * args.scale < 2.0 * long_side)
+		return std::nullopt;
+
+	const int ground = args.terrain_enabled()
+							   ? terrain_base_level(editor, element, args.ground_level)
+							   : args.ground_level;
+	const auto [x, z] = building_eras::outline_centre(element.nodes);
+	int low = ground + static_cast<int>(*base * args.scale);
+	int high = ground + static_cast<int>(top * args.scale);
+	if (high < low)
+		return std::nullopt;
+	bool supported = false;
+	while (const auto y = editor.highest_block_between(x, z, low, high)) {
+		const auto block = editor.get_block_absolute(x, *y, z);
+		if (!block || block->id() != LIGHT.id()) {
+			supported = true;
+			break;
+		}
+		high = *y - 1;
+	}
+	if (!supported)
+		return std::nullopt;
+
+	auto tower = element;
+	tower.tags.insert_or_assign("building:part", "tower");
+	tower.tags.insert_or_assign("min_height", std::to_string(*base));
+	return tower;
+}
+
+std::optional<double> nave_top_m(const ProcessedWay &element, double scale)
+{
+	const auto &tags = element.tags;
+	const auto building = tags.get("building");
+	const bool worship = is_religious_type(building) ||
+						 (building == "yes" && tags.get("amenity") == "place_of_worship");
+	const auto lifted = [&](const char *key) {
+		const auto value = parse_meter_tag(tags, key);
+		return value && *value > 0.0;
+	};
+	if (!worship || tags.contains("building:part") || tags.contains("tower:type") ||
+			is_towerish(element) || lifted("min_height") ||
+			lifted("building:min_level") || element.nodes.size() < 4 ||
+			element.nodes.front().x != element.nodes.back().x ||
+			element.nodes.front().z != element.nodes.back().z)
+		return std::nullopt;
+	const auto height = parse_building_height_tag(tags);
+	if (!height)
+		return std::nullopt;
+	const double storeys = parse_numeric_tag(tags, "building:levels").value_or(0.0);
+	if (storeys * 3.0 >= *height / 2.0)
+		return std::nullopt;
+	double length = 1.0;
+	for (std::size_t i = 0; i < element.nodes.size(); ++i)
+		for (std::size_t j = i + 1; j < element.nodes.size(); ++j) {
+			const double dx =
+					static_cast<double>(element.nodes[i].x) - element.nodes[j].x;
+			const double dz =
+					static_cast<double>(element.nodes[i].z) - element.nodes[j].z;
+			length = std::max(length, std::hypot(dx, dz));
+		}
+	double twice_area = 0.0;
+	for (std::size_t i = 1; i < element.nodes.size(); ++i)
+		twice_area += static_cast<double>(element.nodes[i - 1].x) * element.nodes[i].z -
+					  static_cast<double>(element.nodes[i].x) * element.nodes[i - 1].z;
+	const double width = std::abs(twice_area) * 0.5 / length;
+	if (width <= 0.0 || length < 20.0 * scale || length < 2.2 * width ||
+			*height * scale <= 2.0 * width)
+		return std::nullopt;
+	const double nave = std::max(1.2 * width / scale, 8.0);
+	return nave < *height ? std::optional<double>(nave) : std::nullopt;
+}
+
+int canopy_lift(const bridges::BridgeSurfaceMap &decks,
+		const std::vector<std::pair<int, int>> &cells, int roof_y)
+{
+	int top = roof_y;
+	int limit = std::numeric_limits<int>::max();
+	for (const auto &[x, z] : cells) {
+		const auto span = decks.lane_span_at(x, z);
+		if (!span)
+			continue;
+		for (const int deck : {span->first, span->second}) {
+			if (deck <= roof_y + 1)
+				top = std::max(top, deck + 3);
+			else
+				limit = std::min(limit, deck - 2);
+		}
+	}
+	return top <= limit ? top - roof_y : 0;
+}
+
+Block supported_wall_block(const WorldEditor &editor, Block block, int x, int y, int z)
+{
+	if (block != LIGHT_GRAY_CONCRETE_POWDER)
+		return block;
+	const auto below = editor.get_block_absolute(x, y - 1, z);
+	return !below || below->id() == AIR.id() || below->id() == LIGHT.id() ? SMOOTH_STONE
+																		  : block;
+}
+
 void generate_roof_only_structure(WorldEditor &editor, const ProcessedWay &element,
 		const std::vector<std::pair<int, int>> &cached_floor_area, const Args &args,
-		std::uint64_t seed, bool housing_group)
+		std::uint64_t seed, bool housing_group,
+		const bridges::BridgeSurfaceMap *bridge_surface)
 {
 	const double scale_factor = args.scale;
 	const bool terrain_enabled = args.terrain_enabled();
@@ -5443,11 +5600,14 @@ void generate_roof_only_structure(WorldEditor &editor, const ProcessedWay &eleme
 	} else if (auto it = element.tags.find("building:min_level");
 			   it != element.tags.end()) {
 		if (auto level = parse_i32_tag(element.tags, "building:min_level");
-				level && *level > 0)
+				level && *level > 0 &&
+				static_cast<double>(*level) * floor_cycle <= 1000.0)
 			min_level_offset = scaled_blocks(*level * floor_cycle + 2, scale_factor);
 	} else if (auto it = element.tags.find("layer");
 			   it != element.tags.end() && element.tags.get("building:part") == "roof") {
-		if (auto layer = parse_i32_tag(element.tags, "layer"); layer && *layer > 0)
+		if (auto layer = parse_i32_tag(element.tags, "layer");
+				layer && *layer > 0 &&
+				static_cast<double>(*layer) * floor_cycle <= 1000.0)
 			min_level_offset = scaled_blocks(*layer * floor_cycle, scale_factor);
 	}
 
@@ -5460,21 +5620,24 @@ void generate_roof_only_structure(WorldEditor &editor, const ProcessedWay &eleme
 	const int carport_height = std::max(3, scaled_blocks(3, scale_factor));
 	const Block post = carport ? SPRUCE_FENCE : COBBLESTONE_WALL;
 
-	int roof_thickness = carport ? carport_height : 5;
-	if (const auto height = parse_building_height_tag(element.tags)) {
-		const int total = static_cast<int>(*height * scale_factor);
-		roof_thickness =
-				element.tags.contains("min_height")
-						? std::max(min_level_offset > 0 ? 1 : 3, total - min_level_offset)
+	const auto measured_top = parse_building_height_tag(element.tags);
+	const auto span = [&](int total) {
+		const bool elevated = element.tags.contains("min_height") ||
+							  element.tags.contains("building:min_level");
+		return elevated ? std::max(min_level_offset > 0 ? 1 : 3, total - min_level_offset)
 						: std::max(3, total);
-	} else if (auto levels = parse_i32_tag(element.tags, "building:levels")) {
-		if (!carport || *levels > 1)
-			roof_thickness =
-					std::max(3, scaled_blocks(*levels * floor_cycle + 2, scale_factor));
+	};
+	int roof_thickness = carport ? carport_height : 5;
+	if (measured_top) {
+		roof_thickness = span(static_cast<int>(*measured_top * scale_factor));
+	} else if (auto levels = parse_i32_tag(element.tags, "building:levels");
+			   levels && std::abs(static_cast<double>(*levels)) * floor_cycle <= 1000.0 &&
+			   (!carport || *levels > 1)) {
+		roof_thickness = span(scaled_blocks(*levels * floor_cycle + 2, scale_factor));
 	}
 
 	auto rng = element_rng(seed);
-	const Block roof_block =
+	Block roof_block =
 			roof_block_from_tags(element, rng)
 					.value_or(carport ? (element_rng(seed ^ 0xCA29'0000'0000'0001ULL)
 																.random_bool(.5)
@@ -5487,6 +5650,16 @@ void generate_roof_only_structure(WorldEditor &editor, const ProcessedWay &eleme
 			return parse_roof_type(it->second);
 		return RoofType::Flat;
 	}();
+	if (roof_block == GRAVEL || roof_block == LIGHT_GRAY_CONCRETE_POWDER)
+		roof_block = ANDESITE;
+	if (roof_type == RoofType::Flat && min_level_offset > 0 && roof_thickness == 1 &&
+			!measured_top && bridge_surface) {
+		auto cells = cached_floor_area;
+		const auto ring = building_inset::ring_cells(element.nodes);
+		cells.insert(cells.end(), ring.begin(), ring.end());
+		roof_thickness += canopy_lift(*bridge_surface, cells,
+				start_y_offset + abs_terrain_offset + roof_thickness);
+	}
 
 	if (!carport &&
 			(roof_type == RoofType::Dome || roof_type == RoofType::Hipped ||
@@ -5530,7 +5703,7 @@ void generate_roof_only_structure(WorldEditor &editor, const ProcessedWay &eleme
 		const Block cover = element_rng(seed ^ 0xCA29'0000'0000'0001ULL).random_bool(.5)
 									? SPRUCE_PLANKS
 									: DEEPSLATE_TILES;
-		const auto roof_height = parse_meter_tag(element.tags, "roof:height");
+		const auto roof_height = mapped_roof_height(element.tags);
 		const int rise = roof_height && parse_building_height_tag(element.tags)
 								 ? static_cast<int>(*roof_height * scale_factor)
 								 : 0;
@@ -8523,6 +8696,12 @@ std::optional<std::uint8_t> facade_family_for_material(const std::string &materi
 			normalized == "rendering" || normalized == "limerender" ||
 			normalized == "plastered")
 		return FACADE_RENDERED;
+	// The visible face of ceramic tiles is the glaze. Vinyl siding likewise
+	// takes its finish colour, even when it imitates boards.
+	if (normalized == "tile" || normalized == "tiles" || normalized == "ceramic" ||
+			normalized == "ceramictiles" || normalized == "vinyl" ||
+			normalized == "vinylsiding")
+		return FACADE_RENDERED | FACADE_CONCRETE;
 	if (normalized == "concrete" || normalized == "reinforcedconcrete" ||
 			normalized == "cement" || normalized == "concreteblock" ||
 			normalized == "concreteblocks" || normalized == "panel" ||
@@ -8609,6 +8788,26 @@ bool outline_traces_walls(const tags_t &tags)
 	return false;
 }
 } // namespace
+
+std::optional<Block> houseboat_wall_from_tags(const ProcessedWay &way, ChaCha8Rng &rng)
+{
+	static constexpr std::array<std::string_view, 5> keys{
+			{"building:material", "building:facade:material", "facade:material",
+					"building:walls", "building:cladding"}};
+	for (const auto key : keys) {
+		const auto material = way.tags.get(std::string(key));
+		if (material.empty())
+			continue;
+		if (auto block = get_wall_block_for_material_cpp(material, rng))
+			return block;
+	}
+	return std::nullopt;
+}
+
+std::optional<Block> houseboat_roof_from_tags(const ProcessedWay &way, ChaCha8Rng &rng)
+{
+	return rust_tagged_roof_block(way, false, std::nullopt, rng);
+}
 
 bool is_underground_building(const tags_t &tags)
 {
@@ -9030,8 +9229,7 @@ NeighbourHeights tagged_neighbour_heights(
 		const auto shape_text = read_roof_shape(tags);
 		if (!shape_text.empty() && parse_roof_type(shape_text) == RoofType::Flat)
 			return height;
-		if (const auto rise = parse_meter_tag(tags, "roof:height");
-				rise && std::isfinite(*rise) && *rise > 0.0)
+		if (const auto rise = mapped_roof_height(tags))
 			return std::max(*height - *rise, std::min(*height, 3.0));
 		// Rust infers the roof pitch over the polygon's shorter half-span for a
 		// closed outline. A relation member without a complete ring cannot tell
@@ -9204,7 +9402,7 @@ PartyTops PartyTops::build(const std::vector<ProcessedElement> &elements,
 					   bool open) {
 		if (nodes.size() < 4 || landmark(tags))
 			return;
-		open = open || lifted(tags);
+		open = open || lifted(tags) || osm_parser::open_roof_part(tags);
 		std::vector<std::pair<int, int>> ring;
 		ring.reserve(nodes.size());
 		std::array<int, 4> bounds{std::numeric_limits<int>::max(),
@@ -9271,12 +9469,12 @@ PartyTops PartyTops::build(const std::vector<ProcessedElement> &elements,
 				!roof_shape_tag.empty()
 						? std::optional<RoofType>(parse_roof_type(roof_shape_tag))
 						: std::nullopt;
-		const auto mapped_roof_height = parse_meter_tag(tags, "roof:height");
+		const auto roof_rise = mapped_roof_height(tags);
 		double roof_m = 3.0;
 		if (roof_shape == RoofType::Flat) {
 			roof_m = 3.0;
-		} else if (mapped_roof_height && *mapped_roof_height > 0.0) {
-			roof_m = std::max(3.0, *mapped_roof_height);
+		} else if (roof_rise) {
+			roof_m = std::max(3.0, *roof_rise);
 		} else {
 			const double half_short = std::min(width_m, length_m) * 0.5;
 			double most = std::min(
@@ -9852,6 +10050,12 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 		const building_facade::StreetRanks *street_ranks)
 {
 	const bool marks_only = editor && editor->is_ground_marks_only();
+	if (editor && !marks_only && element.tags.get("arnis:circuit_span") == "yes") {
+		static const CoordinateBitmap empty_roads;
+		element_processing::fm_raceway_spans::draw(*editor, element,
+				road_mask ? *road_mask : empty_roads, flood_fill_cache, args);
+		return std::nullopt;
+	}
 	std::vector<std::pair<int, int>> outline_nodes;
 	outline_nodes.reserve(element.nodes.size());
 	for (const auto &node : element.nodes)
@@ -9889,6 +10093,14 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 			5013364, 204068874, 32920861, 1352374225, 1486731987};
 	if (skip_way_ids.contains(element.id))
 		return std::nullopt;
+	if (const auto nave_top = nave_top_m(element, args.scale)) {
+		element.tags.insert_or_assign(
+				"height", std::to_string(std::round(*nave_top * 10.0) / 10.0));
+		element.tags.erase("roof:height");
+	} else if (editor && !marks_only) {
+		if (auto tower = measured_steeple(*editor, element, args))
+			element = std::move(*tower);
+	}
 	if (arnis::man_made::is_tank_structure(element)) {
 		if (marks_only) {
 			double tank_height_m = parse_building_height_tag(element.tags).value_or(0.0);
@@ -9919,8 +10131,7 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 		return std::nullopt;
 	}
 
-	const int min_level =
-			strict_parse::i32(element.tags.get("building:min_level")).value_or(0);
+	int min_level = strict_parse::i32(element.tags.get("building:min_level")).value_or(0);
 
 	const bool terrain_enabled = args.terrain_enabled();
 	int abs_terrain_offset = (!terrain_enabled) ? args.ground_level : 0;
@@ -9931,6 +10142,10 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 					: (element.tags.contains("building:part")
 									  ? element.tags.get("building:part")
 									  : "yes");
+	const int min_level_floor_cycle = floor_cycle_for(early_building_type, element.tags,
+			housing_group, element.tags.contains("building:levels"));
+	if (std::abs(static_cast<double>(min_level)) * min_level_floor_cycle > 1000.0)
+		min_level = 0;
 	int min_level_offset =
 			min_level > 0
 					? multiply_scale(min_level * floor_cycle_for(early_building_type,
@@ -10014,6 +10229,17 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 	}
 	const bool mobile_home = mobile_homes::claims(element.tags) &&
 							 min_level_offset == 0 && hole_points.empty();
+	if (!marks_only && element.tags.get("building") == "houseboat" &&
+			min_level_offset == 0 && hole_points.empty() &&
+			(!relation_levels || *relation_levels == 1)) {
+		if (auto anchor = element_processing::fm_houseboats::generate(*editor, element,
+					cached_floor_area, start_y_offset + abs_terrain_offset, args,
+					building_passages, terrain_enabled,
+					building_condition_from_tags(element.tags) ==
+							BuildingCondition::Normal,
+					interior_index))
+			return anchor;
+	}
 
 	// Match Rust's early special-structure dispatch order so these elements do
 	// not pass through generic facade, wall, and roof decoration.
@@ -10029,11 +10255,11 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 			editor->set_block(STONE_BRICK_SLAB, x, 5, z);
 		return std::nullopt;
 	}
-	if (element.tags.get("building:part") == "roof") {
+	if (osm_parser::open_roof_part(element.tags)) {
 		if (marks_only)
 			return std::nullopt;
-		generate_roof_only_structure(
-				*editor, element, cached_floor_area, args, visual_seed, housing_group);
+		generate_roof_only_structure(*editor, element, cached_floor_area, args,
+				visual_seed, housing_group, bridge_surface);
 		return std::nullopt;
 	}
 	if (bridge_towers::is_support(element.tags)) {
@@ -10091,8 +10317,8 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 	if (building_tag == "roof") {
 		if (marks_only)
 			return std::nullopt;
-		generate_roof_only_structure(
-				*editor, element, cached_floor_area, args, visual_seed, housing_group);
+		generate_roof_only_structure(*editor, element, cached_floor_area, args,
+				visual_seed, housing_group, bridge_surface);
 		return std::nullopt;
 	}
 	if (building_tag == "bridge" && !element.tags.contains("min_height") &&
@@ -10673,7 +10899,8 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 	const bool has_windows =
 			condition != BuildingCondition::Construction &&
 			condition != BuildingCondition::Ruined && !curtain_glass_category &&
-			category != BuildingCategory::Garage && category != BuildingCategory::Shed &&
+			element.tags.get("window") != "no" && category != BuildingCategory::Garage &&
+			category != BuildingCategory::Shed &&
 			category != BuildingCategory::Greenhouse &&
 			cached_footprint_size > THIN_RING_MAX_CELLS;
 	const DetailTier detail = compute_detail_tier(element, category,
@@ -11083,6 +11310,49 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 	const bool dressed_facade =
 			dressed_fabric(category, era, building_style::building_region(wall_region),
 					wall_region, wall_block, static_cast<int>(storeys), wall_attached);
+	const bool coursed_facade =
+			dressed_facade &&
+			building_style::building_region(wall_region) ==
+					building_style::BuildingRegion::Europe &&
+			building_height >= 4 * floor_cycle && !is_tall_building &&
+			element_rng(group_seed ^ 0xC0A5ED0000000001ULL)
+					.random_bool(wall_region == building_style::MaterialRegion::France ||
+												 era == ArchEra::HistoricOrnate
+										 ? .5
+										 : .15);
+	const auto window_surround_label = element.tags.get("arnis:window_surround");
+	const bool plain_windows = window_surround_label == "plain";
+	const auto arch_stair_for_wall = [](Block wall) -> std::optional<Block> {
+		if (wall == WHITE_CONCRETE || wall == CALCITE || wall == MUSHROOM_STEM ||
+				wall == QUARTZ_BRICKS)
+			return QUARTZ_STAIRS;
+		if (wall == BRICK || wall == STONE_BRICKS || wall == CRACKED_STONE_BRICKS ||
+				wall == CHISELED_STONE_BRICKS || wall == MOSSY_STONE_BRICKS ||
+				wall == COBBLESTONE || wall == MOSSY_COBBLESTONE || wall == ANDESITE ||
+				wall == POLISHED_ANDESITE || wall == SMOOTH_STONE ||
+				wall == LIGHT_GRAY_CONCRETE_POWDER || wall == LIGHT_GRAY_CONCRETE ||
+				wall == DIORITE || wall == POLISHED_DIORITE || wall == GRANITE ||
+				wall == POLISHED_GRANITE || wall == DEEPSLATE ||
+				wall == DEEPSLATE_BRICKS || wall == DEEPSLATE_TILES ||
+				wall == POLISHED_DEEPSLATE || wall == COBBLED_DEEPSLATE ||
+				wall == BLACKSTONE || wall == POLISHED_BLACKSTONE ||
+				wall == POLISHED_BLACKSTONE_BRICKS || wall == MUD_BRICKS ||
+				wall == END_STONE_BRICKS || wall == SANDSTONE ||
+				wall == SMOOTH_SANDSTONE || wall == QUARTZ_BLOCK ||
+				wall == SMOOTH_QUARTZ || wall == NETHER_BRICK ||
+				wall == RED_NETHER_BRICKS)
+			return get_stair_block_for_material(wall);
+		return std::nullopt;
+	};
+	const bool round_heads = dressed_facade && !coursed_facade && !plain_windows &&
+							 condition == BuildingCondition::Normal && has_windows &&
+							 !horizontal_windows && category != BuildingCategory::Tower &&
+							 category != BuildingCategory::GridSkyscraper &&
+							 (window_archetype == WindowArchetype::Portrait ||
+									 window_archetype == WindowArchetype::Wide ||
+									 window_archetype == WindowArchetype::Hooded) &&
+							 osm_parser::is_romanesque(element.tags) &&
+							 arch_stair_for_wall(wall_block).has_value();
 	const bool listed_building =
 			(element.tags.contains("heritage") && element.tags.get("heritage") != "no") ||
 			(element.tags.contains("listed_status") &&
@@ -12243,7 +12513,8 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 	if (min_level_offset == 0 && condition != BuildingCondition::Construction &&
 			condition != BuildingCondition::Ruined &&
 			category != BuildingCategory::Greenhouse &&
-			category != BuildingCategory::Shed && category != BuildingCategory::Garage) {
+			category != BuildingCategory::Shed &&
+			(category != BuildingCategory::Garage || mapped_entrance)) {
 		std::unordered_set<std::pair<int, int>, PairHash> reserved_entrances;
 		for (std::size_t i = 0; i < element.nodes.size(); ++i) {
 			const auto &node = element.nodes[i];
@@ -12359,7 +12630,7 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 			condition != BuildingCondition::Construction &&
 			condition != BuildingCondition::Ruined &&
 			category != BuildingCategory::Greenhouse &&
-			category != BuildingCategory::Shed && category != BuildingCategory::Garage) {
+			category != BuildingCategory::Shed) {
 		const bool corner_entrance =
 				facade_plan.corner && (category == BuildingCategory::Commercial ||
 											  category == BuildingCategory::Hotel ||
@@ -12481,15 +12752,9 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 							ground_floor == GroundFloorKind::Plain &&
 							!is_flat_column(x, z)) {
 						const auto landing_obstructed = [&](int px, int pz) {
-							return !editor->in_bounds(px, pz) ||
-								   editor->on_carriageway(px, pz) ||
-								   editor->on_sunk_street(px, pz) ||
-								   editor->on_wall_footprint(px, pz) ||
-								   editor->on_rail_bed(px, pz) ||
-								   editor->is_barrier(px, pz) ||
-								   editor->water_at(px, pz) ||
-								   editor->at_skylight(px, pz) ||
-								   editor->mapped_trunk_at(px, pz);
+							return editor->on_carriageway(px, pz) ||
+								   element_processing::fm_building_approaches::
+										   drive_obstructed(*editor, px, pz);
 						};
 						const auto landing_reachable = [&](int door_x, int door_z) {
 							const int out_x = door_x + nx, out_z = door_z + nz;
@@ -12736,7 +13001,8 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 	if (min_level_offset == 0 && condition != BuildingCondition::Construction &&
 			condition != BuildingCondition::Ruined &&
 			category != BuildingCategory::Greenhouse &&
-			category != BuildingCategory::Shed && category != BuildingCategory::Garage) {
+			category != BuildingCategory::Shed &&
+			(category != BuildingCategory::Garage || mapped_entrance)) {
 		std::unordered_set<std::pair<int, int>, PairHash> claimed_entrances;
 		for (std::size_t i = 0; i < element.nodes.size(); ++i) {
 			const auto &node = element.nodes[i];
@@ -13213,9 +13479,15 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 							!shallow_diagonal_window &&
 							current_footprint.contains({inset_x, inset_z});
 					if (recessed_window) {
+						if (h > wall_start)
+							chosen = supported_wall_block(*editor, chosen, inset_x,
+									h + abs_terrain_offset, inset_z);
 						editor->set_block_absolute(
 								chosen, inset_x, h + abs_terrain_offset, inset_z);
 					} else {
+						if (h > wall_start)
+							chosen = supported_wall_block(
+									*editor, chosen, bx, h + abs_terrain_offset, bz);
 						editor->set_block_absolute(
 								chosen, bx, h + abs_terrain_offset, bz);
 					}
@@ -14186,8 +14458,6 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 			if (!slot.is_window() || slot.width < 2 ||
 					(column.stepped && slot.width <= 3 && !labelled_window_surround) ||
 					(slot.k != 0 && slot.k != slot.width - 1) ||
-					facade_plan.is_door(column.x, column.z) ||
-					facade_plan.is_door_bay(column.x, column.z, column.nx, column.nz) ||
 					passage_at(effective_passages, column.x, column.z) ||
 					facade_plan.is_party(column.x, column.z) ||
 					is_flat_column(column.x, column.z))
@@ -14227,8 +14497,10 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 					{{"facing", facing}, {"open", "true"}, {"half", "top"}});
 			const bool shopfront =
 					storefront && facade_plan.is_street(column.x, column.z);
-			const int from = shopfront ? lobby_top + 1 : start_y_offset + 1;
-			for (int h = from; h < reveal_top; ++h) {
+			const bool door_column = facade_plan.is_door(column.x, column.z);
+			const int from =
+					shopfront || door_column ? lobby_top + 1 : start_y_offset + 1;
+			for (int h = from; h <= reveal_top; ++h) {
 				const int x = column.x - column.nx, z = column.z - column.nz;
 				const auto pane =
 						editor->get_block_absolute(x, h + abs_terrain_offset, z);
@@ -14242,6 +14514,113 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 				editor->set_block_with_properties_absolute(frame, column.x,
 						h + abs_terrain_offset, column.z, std::vector<Block>{AIR},
 						std::nullopt);
+			}
+		}
+	}
+
+	// Older brick facades and small plain houses receive a continuous sill
+	// under intact wide windows. Check the whole bay before changing any cell:
+	// a party wall, balcony, stepped face, or occupied street edge cancels it.
+	const bool brick_window_sills =
+			wall_block == BRICK && dressed_window_fabric &&
+			(category == BuildingCategory::Residential ||
+					category == BuildingCategory::Default ||
+					category == BuildingCategory::Commercial) &&
+			(era == ArchEra::HistoricOrnate || era == ArchEra::TraditionalPreWar) &&
+			building_height <= 6 * floor_cycle + GROUND_FLOOR_BONUS &&
+			(balcony_band == BalconyBand::Bare ||
+					balcony_band == BalconyBand::Scattered) &&
+			!window_surrounds && !segmental_heads && !piano_nobile &&
+			window_archetype != WindowArchetype::Hooded;
+	const bool house_window_sills =
+			category == BuildingCategory::House && !dressed_window_fabric &&
+			building_height <= 3 * floor_cycle + GROUND_FLOOR_BONUS;
+	const bool complete_window_sills =
+			(brick_window_sills || house_window_sills) &&
+			window_archetype != WindowArchetype::Ribbon &&
+			start_y_offset + grammar_anchor + floor_cycle - 1 + 3 <=
+					start_y_offset + building_height;
+	if (complete_window_sills && !facade_window_columns.empty()) {
+		std::unordered_map<std::pair<int, int>, const FacadeWindowColumn *, PairHash>
+				columns_by_position;
+		for (const auto &column : facade_window_columns)
+			columns_by_position.emplace(std::pair{column.run, column.position}, &column);
+		const auto glazed = [&](const FacadeWindowColumn &column, int h) {
+			const auto pane = editor->get_block_absolute(
+					column.x - column.nx, h + abs_terrain_offset, column.z - column.nz);
+			const auto face = editor->get_block_absolute(
+					column.x, h + abs_terrain_offset, column.z);
+			return pane && (*pane == window_block || *pane == GLASS) &&
+				   (!face || *face == AIR);
+		};
+		const int ground_top = start_y_offset + grammar_anchor + floor_cycle - 1;
+		const int top_h = start_y_offset + building_height;
+		const Block sill_material = category == BuildingCategory::House &&
+													!dressed_window_fabric &&
+													wall_block == WHITE_CONCRETE
+											? SMOOTH_QUARTZ_SLAB
+											: get_slab_block_for_material(window_trim);
+		const auto sill = cached_prop_block(sill_material, {{"type", "top"}});
+		for (const auto &column : facade_window_columns) {
+			const auto slot = column.slot;
+			if (!slot.is_window() || slot.width < 2 || slot.k != 0 || column.stepped ||
+					passage_at(effective_passages, column.x, column.z) ||
+					facade_plan.is_party(column.x, column.z) ||
+					facade_plan.is_door(column.x, column.z) ||
+					is_flat_column(column.x, column.z))
+				continue;
+			const auto [nx, nz] = std::pair{column.nx, column.nz};
+			std::vector<const FacadeWindowColumn *> bay;
+			bool complete = true;
+			for (int i = 0; i < slot.width; ++i) {
+				const auto it =
+						columns_by_position.find({column.run, column.position + i});
+				if (it == columns_by_position.end()) {
+					complete = false;
+					break;
+				}
+				const auto *part = it->second;
+				if (part->slot.kind != BaySlot::Kind::Window ||
+						part->slot.width != slot.width || part->slot.k != i ||
+						part->nx != nx || part->nz != nz || part->stepped ||
+						passage_at(effective_passages, part->x, part->z) ||
+						facade_plan.is_party(part->x, part->z) ||
+						facade_plan.is_door(part->x, part->z)) {
+					complete = false;
+					break;
+				}
+				bay.push_back(part);
+			}
+			if (!complete || bay.size() != static_cast<std::size_t>(slot.width))
+				continue;
+			for (int h = ground_top + 1; h <= top_h - 2; ++h) {
+				if ((h - start_y_offset - grammar_anchor) % floor_cycle != 0)
+					continue;
+				const int y = h + abs_terrain_offset;
+				bool clear = true;
+				for (const auto *part : bay) {
+					const int out_x = part->x + nx, out_z = part->z + nz;
+					const auto trim = editor->get_block_absolute(part->x, y, part->z);
+					const bool intact =
+							!brick_window_sills ||
+							(trim && *trim == window_trim &&
+									(glazed(*part, h + 1) || glazed(*part, h + 2)));
+					if (!intact || !glazed(*part, h + 1) || !glazed(*part, h + 2) ||
+							editor->block_exists_absolute(out_x, y, out_z) ||
+							editor->in_street_clearance(out_x, y, out_z)) {
+						clear = false;
+						break;
+					}
+				}
+				if (!clear)
+					continue;
+				for (const auto *part : bay) {
+					if (brick_window_sills)
+						editor->set_block_absolute(wall_block, part->x, y, part->z,
+								std::vector<Block>{window_trim}, std::nullopt);
+					editor->set_block_with_properties_absolute(sill, part->x + nx, y,
+							part->z + nz, std::vector<Block>{AIR}, std::nullopt);
+				}
 			}
 		}
 	}
@@ -14593,6 +14972,13 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 			return nx >= 0 ? "east" : "west";
 		return nz >= 0 ? "south" : "north";
 	};
+	// Put the meeting stiles of a double door on the inside jambs. The
+	// correct hinge order depends on both the facade normal and ring winding.
+	const auto pair_hinges = [](std::pair<int, int> normal, std::pair<int, int> step) {
+		return step == std::pair{-normal.second, normal.first}
+					   ? std::array<const char *, 2>{"left", "right"}
+					   : std::array<const char *, 2>{"right", "left"};
+	};
 	const auto put_entrance_door = [&](Block base, int x, int z, int nx, int nz,
 										   const char *hinge,
 										   std::optional<int> floor_override =
@@ -14848,6 +15234,16 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 			condition != BuildingCondition::Ruined &&
 			category != BuildingCategory::Greenhouse &&
 			category != BuildingCategory::Shed && category != BuildingCategory::Garage) {
+		std::unordered_set<std::pair<int, int>, PairHash> wall_outline_columns;
+		for (const auto &column : facade_window_columns)
+			wall_outline_columns.emplace(column.x, column.z);
+		const auto inside_entrance_cell = [&](int x, int z) {
+			return own_entrance_footprint.contains({x, z}) &&
+				   !wall_outline_columns.contains({x, z});
+		};
+		const auto wall_entrance_cell = [&](int x, int z) {
+			return wall_outline_columns.contains({x, z});
+		};
 		std::unordered_set<std::pair<int, int>, PairHash> rendered_entrances;
 		bool mapped_entrance_rendered = false;
 		for (std::size_t node_index = 0; node_index < element.nodes.size();
@@ -14899,17 +15295,85 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 			facade_plan.mark_door_column(node.x + entrance_façade->normal.first,
 					node.z + entrance_façade->normal.second);
 			const bool ends_here = before && (!after || before->len >= after->len);
-			const std::pair<int, int> tangent =
+			std::pair<int, int> tangent =
 					ends_here ? std::pair{-entrance_façade->tangent.first,
 										-entrance_façade->tangent.second}
 							  : entrance_façade->tangent;
-			const bool double_door = node.tags.get("entrance") == "main" &&
-									 (category == BuildingCategory::Commercial ||
-											 category == BuildingCategory::Office ||
-											 category == BuildingCategory::Hotel) &&
-									 entrance_façade->len >= 8 &&
-									 (entrance_façade->tangent.first == 0 ||
-											 entrance_façade->tangent.second == 0);
+			bool double_door = node.tags.get("entrance") == "main" &&
+							   (category == BuildingCategory::Commercial ||
+									   category == BuildingCategory::Office ||
+									   category == BuildingCategory::Hotel) &&
+							   entrance_façade->len >= 8 &&
+							   (entrance_façade->tangent.first == 0 ||
+									   entrance_façade->tangent.second == 0);
+			const auto raw_width = node.tags.get("width");
+			const auto garage_width =
+					raw_width.empty() ? std::optional<double>{}
+									  : mapillary::geodesy::parse_length_m(raw_width);
+			const bool mapped_garage =
+					node.tags.get("entrance") == "garage" &&
+					category == BuildingCategory::Garage &&
+					condition == BuildingCondition::Normal &&
+					(raw_width.empty() || (garage_width && std::isfinite(*garage_width) &&
+												  *garage_width >= 1.5));
+			if (mapped_garage) {
+				const int door_floor = start_y_offset + abs_terrain_offset;
+				const auto wall_has = [&](int x, int z) {
+					return std::any_of(facade_window_columns.begin(),
+							facade_window_columns.end(), [&](const auto &column) {
+								return column.x == x && column.z == z &&
+									   column.nx == entrance_façade->normal.first &&
+									   column.nz == entrance_façade->normal.second;
+							});
+				};
+				const auto clear_approach = [&](int x, int z) {
+					if (!editor->in_bounds(x, z))
+						return false;
+					for (const int y : {door_floor + 1, door_floor + 2}) {
+						const auto block = editor->get_block_absolute(x, y, z);
+						if (block && block->id() != AIR.id())
+							return false;
+					}
+					return true;
+				};
+				const int nx = entrance_façade->normal.first;
+				const int nz = entrance_façade->normal.second;
+				const auto fits = [&](int x, int z) {
+					const int bx = x - nx, bz = z - nz;
+					const int fx = x + nx, fz = z + nz;
+					const int grade = start_y_offset - editor->get_ground_level(fx, fz);
+					return wall_has(x, z) && editor->in_bounds(bx, bz) &&
+						   inside_entrance_cell(bx, bz) && !wall_entrance_cell(bx, bz) &&
+						   !passage_at(effective_passages, bx, bz) &&
+						   !passage_at(effective_passages, fx, fz) &&
+						   !element_processing::fm_building_approaches::drive_obstructed(
+								   *editor, fx, fz) &&
+						   grade >= 0 && grade <= 1 && clear_approach(bx, bz) &&
+						   clear_approach(fx, fz);
+				};
+				const auto jamb = [&](int x, int z) {
+					const auto free = [&](int px, int pz) {
+						return !mapped_entrance_nodes.contains({px, pz}) &&
+							   !passage_at(effective_passages, px, pz);
+					};
+					return free(x, z) &&
+						   (wall_has(x, z) ||
+								   (free(x - nx, z - nz) && wall_has(x - nx, z - nz)));
+				};
+				for (const auto step :
+						{tangent, std::pair{-tangent.first, -tangent.second}}) {
+					const int x = node.x + step.first, z = node.z + step.second;
+					if (mapped_entrance_nodes.contains({x, z}) || !fits(node.x, node.z) ||
+							!fits(x, z) ||
+							!jamb(node.x - step.first, node.z - step.second) ||
+							!jamb(x + step.first, z + step.second))
+						continue;
+					tangent = step;
+					double_door = true;
+					break;
+				}
+			}
+			const auto hinges = pair_hinges(entrance_façade->normal, tangent);
 			const auto lower_floor =
 					porch_door_step
 							? std::nullopt
@@ -14918,7 +15382,7 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 									  entrance_façade->normal.second, double_door);
 			bool second_leaf = false;
 			put_entrance_door(door_block, node.x, node.z, entrance_façade->normal.first,
-					entrance_façade->normal.second, "left", lower_floor);
+					entrance_façade->normal.second, hinges[0], lower_floor);
 			if (double_door &&
 					!passage_at(effective_passages, node.x + tangent.first,
 							node.z + tangent.second) &&
@@ -14926,7 +15390,7 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 							node.x + tangent.first, node.z + tangent.second)) {
 				put_entrance_door(door_block, node.x + tangent.first,
 						node.z + tangent.second, entrance_façade->normal.first,
-						entrance_façade->normal.second, "right");
+						entrance_façade->normal.second, hinges[1]);
 				facade_plan.mark_door_column(
 						node.x + tangent.first, node.z + tangent.second);
 				facade_plan.mark_door_column(
@@ -14934,17 +15398,34 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 						node.z + tangent.second + entrance_façade->normal.second);
 				second_leaf = true;
 			}
+			if (!double_door)
+				element_processing::fm_building_approaches::close_mapped_jambs(*editor,
+						node.x, node.z, entrance_façade->normal.first,
+						entrance_façade->normal.second,
+						lower_floor.value_or(start_y_offset) + abs_terrain_offset,
+						facade_plan, effective_passages, wall_block, inside_entrance_cell,
+						wall_entrance_cell,
+						[&](int x, int z) { return is_flat_column(x, z); });
 			interior_entries.push_back(
 					{{node.x + inward.first, node.z + inward.second}, inward});
 			if (!signage_anchor)
 				signage_anchor = building_facade::FacadeAnchor{node.x, node.z,
 						entrance_façade->normal, 0, 0, std::pair{node.x, node.z}};
-			put_threshold(node.x, node.z, entrance_façade->normal.first,
-					entrance_façade->normal.second, lower_floor);
+			if (mapped_garage && min_level_offset == 0)
+				editor->keep_door_approach(node.x, node.z, entrance_façade->normal.first,
+						entrance_façade->normal.second, tangent.first, tangent.second,
+						double_door ? 1 : 0);
+			const bool garage_on_driveway =
+					mapped_garage && double_door &&
+					editor->on_carriageway(node.x + entrance_façade->normal.first,
+							node.z + entrance_façade->normal.second);
+			if (!garage_on_driveway)
+				put_threshold(node.x, node.z, entrance_façade->normal.first,
+						entrance_façade->normal.second, lower_floor);
 			if (!lower_floor)
 				put_garden_walk(node.x, node.z, entrance_façade->normal.first,
 						entrance_façade->normal.second);
-			if (second_leaf)
+			if (second_leaf && !garage_on_driveway)
 				put_threshold(node.x + tangent.first, node.z + tangent.second,
 						entrance_façade->normal.first, entrance_façade->normal.second);
 			mapped_entrance_rendered = true;
@@ -14965,6 +15446,7 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 						signage_anchor = building_facade::FacadeAnchor{
 								door->first, door->second, segment.normal, 0, 0, *door};
 					const auto [door_block, trapdoor_block] = entrance_door_style(true);
+					const auto hinges = pair_hinges(segment.normal, segment.tangent);
 					const auto lower_floor =
 							porch_door_step ? std::nullopt
 											: lower_entry_floor(door->first, door->second,
@@ -14979,7 +15461,7 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 					facade_plan.mark_door_column(door->first + segment.normal.first,
 							door->second + segment.normal.second);
 					put_entrance_door(door_block, door->first, door->second,
-							segment.normal.first, segment.normal.second, "left",
+							segment.normal.first, segment.normal.second, hinges[0],
 							lower_floor);
 					if (double_door &&
 							!passage_at(effective_passages,
@@ -14989,7 +15471,7 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 									door->second + segment.tangent.second)) {
 						put_entrance_door(door_block, door->first + segment.tangent.first,
 								door->second + segment.tangent.second,
-								segment.normal.first, segment.normal.second, "right");
+								segment.normal.first, segment.normal.second, hinges[1]);
 						facade_plan.mark_door_column(door->first + segment.tangent.first,
 								door->second + segment.tangent.second);
 						facade_plan.mark_door_column(door->first + segment.tangent.first +
@@ -15358,10 +15840,11 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 									if (!in_wall(column.x, column.z, nx, nz) ||
 											!in_wall(x2, z2, nx, nz))
 										continue;
+									const auto hinges = pair_hinges({nx, nz}, step);
 									put_entrance_door(SPRUCE_DOOR_LOWER, column.x,
-											column.z, nx, nz, "left");
+											column.z, nx, nz, hinges[0]);
 									put_entrance_door(
-											SPRUCE_DOOR_LOWER, x2, z2, nx, nz, "right");
+											SPRUCE_DOOR_LOWER, x2, z2, nx, nz, hinges[1]);
 									facade_plan.mark_door_column(column.x, column.z);
 									facade_plan.mark_door_column(x2, z2);
 									double_door_placed = true;
@@ -15541,9 +16024,11 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 							if (!in_wall(column.x, column.z, nx, nz) ||
 									!in_wall(x2, z2, nx, nz))
 								continue;
+							const auto hinges = pair_hinges({nx, nz}, step);
 							put_entrance_door(SPRUCE_DOOR_LOWER, column.x, column.z, nx,
-									nz, "left");
-							put_entrance_door(SPRUCE_DOOR_LOWER, x2, z2, nx, nz, "right");
+									nz, hinges[0]);
+							put_entrance_door(
+									SPRUCE_DOOR_LOWER, x2, z2, nx, nz, hinges[1]);
 							facade_plan.mark_door_column(column.x, column.z);
 							facade_plan.mark_door_column(x2, z2);
 							placed_double = true;
@@ -15849,6 +16334,19 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 
 	if (std::get<2>(corner_addup) != 0) {
 		const std::vector<std::pair<int, int>> &floor_area = cached_floor_area;
+		bool founded_over_water = false;
+		if (min_level_offset == 0 && building_type != "boathouse") {
+			const Block support_block =
+					element.tags.get("building") == "houseboat"
+							? DARK_OAK_PLANKS
+							: (has_base_course ? base_course_block : footing_plinth);
+			for (const auto &[x, z] : floor_area) {
+				if (!editor->water_at(x, z))
+					continue;
+				founded_over_water = true;
+				editor->register_support_column(x, z, support_block);
+			}
+		}
 		const bool interior_allowed =
 				args.interior && floor_area.size() >= 24 &&
 				std::find(INTERIOR_EXCLUSIONS.begin(), INTERIOR_EXCLUSIONS.end(),
@@ -16021,8 +16519,13 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 				const bool is_rail_track =
 						rail_passages && rail_passages->track.contains(x, z);
 				if (!is_passage || is_rail_track) {
-					editor->set_block_absolute(
-							floor_block, x, start_y_offset + abs_terrain_offset, z);
+					const std::optional<std::vector<Block>> replacements =
+							founded_over_water ? std::optional<std::vector<Block>>(
+														 std::vector<Block>{WATER})
+											   : std::nullopt;
+					editor->set_block_absolute(floor_block, x,
+							start_y_offset + abs_terrain_offset, z, std::nullopt,
+							replacements);
 				}
 				const int top = start_y_offset + building_height;
 				int top_floor = start_y_offset;
@@ -16829,6 +17332,12 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 			editor->set_block_absolute(floor_block, x,
 					start_y_offset + building_height + abs_terrain_offset + 1, z);
 	}
+	// Publish plain caps too: buildings without an authored/generated roof pass
+	// still provide a real deck for mapped rooftop fixtures.
+	if (!skip_top && (!roof_generated || generated_roof_type == RoofType::Flat) &&
+			element.tags.get("parking") != "rooftop" && editor->mapped_roofs)
+		editor->mapped_roofs->record(roof_area,
+				start_y_offset + building_height + abs_terrain_offset + 1, *editor);
 	const auto building_tag_for_terrace = element.tags.get("building");
 	const bool residential_building_for_terrace =
 			category == BuildingCategory::House ||
@@ -16917,6 +17426,106 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 			settle_stair_corners(*editor, placed_stairs);
 		}
 	}
+	// Rust cuts arch heads into the jambs of lancets and mapped Romanesque
+	// windows, leaving the glazing one block behind the wall face.
+	if ((lancets || round_heads) && condition == BuildingCondition::Normal &&
+			has_windows && !horizontal_windows && category != BuildingCategory::Tower &&
+			category != BuildingCategory::GridSkyscraper) {
+		const auto arch_stair = arch_stair_for_wall(wall_block);
+		if (arch_stair) {
+			using ColumnKey = std::pair<int, int>;
+			std::unordered_map<ColumnKey, ColumnKey, PairHash> cells_along;
+			for (const auto &column : facade_window_columns)
+				cells_along.emplace(ColumnKey{column.run, column.position},
+						ColumnKey{column.x, column.z});
+			const auto normal_facing = [](int nx, int nz) {
+				if (std::abs(nx) >= std::abs(nz))
+					return nx >= 0 ? StairFacing::East : StairFacing::West;
+				return nz >= 0 ? StairFacing::South : StairFacing::North;
+			};
+			const int top = start_y_offset + building_height;
+			const int ground_top = start_y_offset + grammar_anchor + floor_cycle - 1;
+			const int lobby_top = has_lobby_base && is_tall_building &&
+												  building_height >= 15 * floor_cycle &&
+												  finned_curtain
+										  ? ground_top + floor_cycle
+										  : ground_top;
+			for (const auto &column : facade_window_columns) {
+				const auto &slot = column.slot;
+				if (slot.kind != BaySlot::Kind::Window || slot.width < 2 ||
+						(round_heads && column.stepped) ||
+						(column.nx == 0 && column.nz == 0) ||
+						facade_plan.is_door(column.x, column.z) ||
+						passage_at(effective_passages, column.x, column.z) ||
+						facade_plan.is_party(column.x, column.z) ||
+						facade_plan.is_balcony_front(column.x, column.z) ||
+						is_flat_column(column.x, column.z))
+					continue;
+				if (element.tags.contains("building:part") && building_footprints) {
+					const auto foreign = [&](int distance) {
+						const int x = column.x + distance * column.nx;
+						const int z = column.z + distance * column.nz;
+						return building_footprints->contains(x, z) &&
+							   !current_footprint.contains({x, z});
+					};
+					if (foreign(1) || foreign(2))
+						continue;
+				}
+				if (slot.k != 0 && slot.k != slot.width - 1)
+					continue;
+				const int along_x = -column.nz;
+				const int along_z = column.nx;
+				int forward = 0;
+				for (const int step : {1, -1}) {
+					const auto it =
+							cells_along.find({column.run, column.position + step});
+					if (it == cells_along.end())
+						continue;
+					const int dot = (it->second.first - column.x) * along_x +
+									(it->second.second - column.z) * along_z;
+					if (dot != 0) {
+						forward = (dot > 0 ? 1 : -1) * step;
+						break;
+					}
+				}
+				if (forward == 0)
+					continue;
+				const int side = slot.k == 0 ? forward : -forward;
+				const int inward_x = side * along_x;
+				const int inward_z = side * along_z;
+				const auto spring = top_stair(create_stair_with_properties(*arch_stair,
+						opposite(normal_facing(inward_x, inward_z)),
+						StairShape::Straight));
+				const auto glazed_at = [&](int h) {
+					const auto pane = editor->get_block_absolute(column.x - column.nx,
+							h + abs_terrain_offset, column.z - column.nz);
+					const auto face = editor->get_block_absolute(
+							column.x, h + abs_terrain_offset, column.z);
+					return pane &&
+						   (*pane == window_block || *pane == GLASS ||
+								   *pane == shop_display_glass) &&
+						   (!face || *face == AIR);
+				};
+				int rows = 0;
+				for (int h = start_y_offset + 1; h <= top + 1; ++h) {
+					if (h <= top && glazed_at(h)) {
+						++rows;
+						continue;
+					}
+					if (rows >= 3 && (!round_heads || h - rows > lobby_top)) {
+						const int y = h - 1 + abs_terrain_offset;
+						const std::vector<Block> open{AIR, window_block};
+						editor->set_block_with_properties_absolute(
+								spring, column.x, y, column.z, open, std::nullopt);
+						editor->set_block_absolute(window_block, column.x - column.nx, y,
+								column.z - column.nz, std::vector<Block>{AIR},
+								std::nullopt);
+					}
+					rows = 0;
+				}
+			}
+		}
+	}
 	// Rust's final window-detail pass adds a lintel and sill to the ends of
 	// recessed, multi-row panes. Read the actual backing glass so flush windows,
 	// doors, blocked facade columns, and single-row openings remain untouched.
@@ -16993,7 +17602,7 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 			(style_has_chimney || town_flues)) {
 		const int roof_base = start_y_offset + building_height + 1;
 		int scan_height = std::max(64, building_height * 4 + 16);
-		if (const auto mapped_height = parse_meter_tag(element.tags, "roof:height"))
+		if (const auto mapped_height = mapped_roof_height(element.tags))
 			scan_height = std::max(scan_height,
 					static_cast<int>(std::ceil(*mapped_height * args.scale)) + 16);
 		scan_height = std::min(scan_height, 2048);
@@ -17216,6 +17825,9 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 			if (distances.at(cell) >= podium_tower->inset)
 				tower_cells.push_back(cell);
 		const int tower_height = podium_tower->full_height;
+		if (editor->mapped_roofs)
+			editor->mapped_roofs->record(tower_cells,
+					start_y_offset + tower_height + abs_terrain_offset + 1, *editor);
 		if (has_parapet && !tower_cells.empty()) {
 			const auto empty_facade = building_facade::FacadePlan::empty();
 			generate_parapet(*editor, element, tower_cells, empty_facade, start_y_offset,
@@ -17283,6 +17895,13 @@ std::optional<building_facade::FacadeAnchor> generate_buildings(WorldEditor *edi
 			(generated_roof_type == RoofType::Gabled ||
 					generated_roof_type == RoofType::Hipped ||
 					generated_roof_type == RoofType::Pyramidal);
+	// Publish a flat, authored roof deck for mapped roof fixtures. The registry
+	// is shared by tile workers, while each fixture is recorded only when its
+	// exact centre lies inside this roof's rasterized cells.
+	if (roof_generated && generated_roof_type == RoofType::Flat && args.roof &&
+			editor->mapped_roofs)
+		editor->mapped_roofs->record(roof_area,
+				start_y_offset + building_height + abs_terrain_offset + 1, *editor);
 	if (roof_generated && args.roof && !podium_tower && !has_crown &&
 			(!modeled_part_roof || residential_antenna_roof)) {
 		bool green_roof = false;

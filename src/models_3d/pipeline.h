@@ -2,7 +2,6 @@
 #include "provider.h"
 #include "../elevation/cache.h"
 #include "placement_executor.h"
-#include "catalogue/placement.h"
 #include "wikidata/prescan.h"
 #include <cstdint>
 #include <filesystem>
@@ -14,10 +13,6 @@ namespace arnis
 {
 class ProcessedElement;
 struct Args;
-namespace geographic
-{
-class LLBBox;
-}
 }
 namespace arnis::world_editor
 {
@@ -34,7 +29,7 @@ struct ModelDiscovery
 {
 	std::vector<std::pair<std::string, std::uint64_t>> suppressed;
 	std::vector<std::pair<int, int>> deferred_regions;
-	std::size_t wikidata_count = 0, catalogue_count = 0;
+	std::size_t wikidata_count = 0;
 };
 // Library equivalent of Rust's Models3dPipeline.  It deliberately separates
 // discovery from model fetching/voxelization so a mapgen host can keep only
@@ -42,11 +37,11 @@ struct ModelDiscovery
 class Models3dPipeline
 {
 	wikidata::PrescanResult wikidata_;
-	catalogue::PrescanResult catalogue_;
 	// Claims visible before Wikidata is considered (caller-owned claims). Retention
 	// uses this to avoid leaving stale Wikidata claims in `suppressed_`.
 	std::vector<std::pair<std::string, std::uint64_t>> pre_wikidata_suppressed_;
 	std::vector<std::pair<std::string, std::uint64_t>> suppressed_;
+	std::vector<std::pair<std::string, std::uint64_t>> held_;
 
 public:
 	static Models3dPipeline prescan(const std::vector<ProcessedElement> &, double scale,
@@ -54,7 +49,7 @@ public:
 			const std::vector<std::pair<std::string, std::uint64_t>> &already_suppressed =
 					{});
 	static Models3dPipeline prescan(const std::vector<ProcessedElement> &, const Args &,
-			const geographic::LLBBox &, ModelProvider &, catalogue::Client &,
+			ModelProvider &,
 			const std::vector<std::pair<std::string, std::uint64_t>> &already_suppressed =
 					{},
 			const std::vector<std::pair<std::string, std::uint64_t>> &held = {});
@@ -67,7 +62,6 @@ public:
 			const std::vector<std::pair<std::string, std::uint64_t>> &already_suppressed =
 					{});
 	const wikidata::PrescanResult &wikidata() const { return wikidata_; }
-	const catalogue::PrescanResult &catalogue_models() const { return catalogue_; }
 	const std::vector<std::pair<std::string, std::uint64_t>> &suppressed() const
 	{
 		return suppressed_;

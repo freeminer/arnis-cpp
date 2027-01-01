@@ -12,6 +12,7 @@ class BridgeSurfaceMap;
 namespace power
 {
 
+bool rooftop_solar(const tags_t &tags);
 void generate_power(WorldEditor &editor, const ProcessedElement &element);
 void generate_power(WorldEditor &editor, const ProcessedElement &element,
 		const CoordinateBitmap &building_footprints,

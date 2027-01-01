@@ -27,7 +27,8 @@ enum class Kind : std::uint8_t
 	Regional,
 	DoubleDeck,
 	Intercity,
-	Freight
+	Freight,
+	Shunt
 };
 
 enum class CoachKind : std::uint8_t
@@ -44,6 +45,7 @@ enum class CoachKind : std::uint8_t
 	DeckCab,
 	DeckMid,
 	Loco,
+	Shunter,
 	IceCab,
 	IceMid,
 	Container,
@@ -94,6 +96,9 @@ struct DeckMid
 struct Loco
 {
 };
+struct Shunter
+{
+};
 struct IceCab
 {
 	bool front{};
@@ -126,8 +131,8 @@ struct Plane
 
 /// One carriage, mirroring the Rust enum: payloads exist only on variants that use them.
 using Coach = std::variant<TramCab, TramMid, TramShort, MetroCab, MetroMid, SBahnCab,
-		SBahnMid, RegioCab, RegioMid, DeckCab, DeckMid, Loco, IceCab, IceMid, Container,
-		Tank, Boxcar, Ship, Plane>;
+		SBahnMid, RegioCab, RegioMid, DeckCab, DeckMid, Loco, Shunter, IceCab, IceMid,
+		Container, Tank, Boxcar, Ship, Plane>;
 
 /// A train's colours and deterministic freight palette seed.
 struct Livery

@@ -7,6 +7,7 @@
 #include "road_width.h"
 #include "traffic_lights.h"
 #include "fm_police.h"
+#include "fm_driving.h"
 #include "train_bodies.h"
 #include "../vehicle_models.h"
 #include "../clipping.h"
@@ -16,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
 #include <cmath>
 #include <iomanip>
@@ -58,6 +60,7 @@ constexpr double MIN_LEG = 2.0;
 constexpr double ENTRY_TURN_DEG = 135.0;
 constexpr double SHARP_DEG = 100.0;
 constexpr double SHORT_LANE = 3.0;
+constexpr double MERGE_GAP = 8.0;
 constexpr double CROSSING_REACH = 40.0;
 constexpr double LIMIT_SHARE = 0.92;
 constexpr double ACCEL_MPS2 = 2.5;
@@ -68,6 +71,8 @@ constexpr double CLOSE_AHEAD = 0.7, CLOSE_ROUND = 0.65;
 constexpr double LONG_CLOSE_AHEAD = 2.7, LONG_CLOSE_ROUND = 1.4;
 constexpr double STACKED = 1.2;
 constexpr double SAME_WAY_DEG = 67.5;
+constexpr double GATE_SPARE = 0.5;
+constexpr std::uint8_t STOP_GROUP = 3;
 constexpr std::pair<double, double> CROSSING_AT{3.0, 1.7};
 constexpr double RIDER_EYE_OVER_SEAT = 1.02;
 constexpr double CAR_HALF_WIDTH = 0.9;
@@ -109,9 +114,9 @@ constexpr std::array<std::pair<std::string_view, std::uint32_t>, 3> PARK_VAN_COL
 		{{"minecraft:white_concrete", 70}, {"minecraft:light_gray_concrete", 20},
 				{"minecraft:gray_concrete", 10}}};
 constexpr std::array<std::pair<std::string_view, std::uint32_t>, 5> PARK_PICKUP_COLOURS{
-		{{"minecraft:white_concrete", 25}, {"minecraft:black_concrete", 25},
-				{"minecraft:red_concrete", 20}, {"minecraft:blue_concrete", 20},
-				{"minecraft:green_concrete", 10}}};
+		{{"minecraft:white_concrete", 30}, {"minecraft:black_concrete", 25},
+				{"minecraft:gray_concrete", 20}, {"minecraft:red_concrete", 15},
+				{"minecraft:blue_concrete", 10}}};
 
 struct ParkKind
 {
@@ -282,6 +287,12 @@ struct Lane
 	bool backward{};
 	double offset{};
 	std::size_t count{};
+};
+
+struct ForkApproach
+{
+	std::size_t other{};
+	std::pair<double, double> normal;
 };
 
 struct Mark
@@ -659,7 +670,8 @@ CarNetwork CarNetwork::build(const std::vector<ProcessedElement> &elements, doub
 		const std::function<int(const ProcessedWay &, int, int)> &surface_y,
 		const std::function<bool(int, int)> &built,
 		const element_processing::level_crossings::BreakMap *crossings,
-		const SignalIndex *heads, const road_markings::RoadMarkingIndex *painted)
+		const SignalIndex *heads, const road_markings::RoadMarkingIndex *painted,
+		const std::unordered_map<std::uint64_t, std::optional<std::uint64_t>> *fork_arms)
 {
 	std::vector<RoadRef> roads;
 	std::vector<std::pair<const ProcessedWay *, std::pair<int, int>>> found_roads;
@@ -726,8 +738,9 @@ CarNetwork CarNetwork::build(const std::vector<ProcessedElement> &elements, doub
 	for (std::size_t p = 0; p < pieces.size(); ++p) {
 		const auto &piece = pieces[p];
 		const bool two_way = piece.oneway == 0;
-		const auto [along, against] =
-				lanes_each_way(*piece.way, piece.lanes, piece.oneway);
+		const int lane_half =
+				fork_arms && fork_arms->contains(piece.way->id) ? 0 : piece.lanes;
+		const auto [along, against] = lanes_each_way(*piece.way, lane_half, piece.oneway);
 		const std::size_t first = lanes.size();
 		for (const auto &[count, backward] :
 				{std::pair{along, false}, std::pair{against, true}}) {
@@ -743,6 +756,64 @@ CarNetwork CarNetwork::build(const std::vector<ProcessedElement> &elements, doub
 				lanes[first + k].reverse = first + along + std::min(k, against - 1);
 			for (std::size_t k = 0; k < against; ++k)
 				lanes[first + along + k].reverse = first + std::min(k, along - 1);
+		}
+	}
+
+	std::unordered_map<std::size_t, ForkApproach> joins;
+	std::unordered_set<std::uint64_t> merges;
+	if (fork_arms && !fork_arms->empty()) {
+		std::unordered_map<std::uint64_t, std::vector<std::size_t>> ends;
+		for (std::size_t i = 0; i < lanes.size(); ++i) {
+			const auto way = pieces[lanes[i].piece].way->id;
+			if (lanes[i].nodes.size() == 2 && fork_arms->contains(way) &&
+					!(crossings && crossings->contains({way, lanes[i].nodes[1]->id})))
+				ends[lanes[i].nodes[1]->id].push_back(i);
+		}
+		for (const auto &[id, pair] : ends) {
+			if (pair.size() != 2)
+				continue;
+			const auto foot = [&](std::size_t lane) -> std::optional<std::uint64_t> {
+				return fork_arms->at(pieces[lanes[lane].piece].way->id);
+			};
+			const auto a_foot = foot(pair[0]);
+			const auto b_foot = foot(pair[1]);
+			if (!((a_foot && !b_foot && *a_foot == id) ||
+						(!a_foot && b_foot && *b_foot == id)))
+				continue;
+			for (const auto [lane_idx, other_idx] :
+					{std::pair{pair[0], pair[1]}, std::pair{pair[1], pair[0]}}) {
+				const auto *p = lanes[lane_idx].nodes[0];
+				const auto *q = lanes[lane_idx].nodes[1];
+				const auto *r = lanes[other_idx].nodes[0];
+				const auto normal = unit(p->z - q->z, q->x - p->x);
+				if (!normal)
+					continue;
+				const double sign = (normal->first * (p->x - r->x) +
+											normal->second * (p->z - r->z)) > 0.0
+											? 1.0
+									: (normal->first * (p->x - r->x) +
+											  normal->second * (p->z - r->z)) < 0.0
+											? -1.0
+											: 0.0;
+				joins[lane_idx] = {
+						other_idx, {normal->first * sign, normal->second * sign}};
+			}
+		}
+		std::unordered_set<std::uint64_t> entries;
+		for (const auto &lane : lanes) {
+			const auto way = pieces[lane.piece].way->id;
+			if (fork_arms->contains(way) && !lane.nodes.empty() &&
+					!(crossings && crossings->contains({way, lane.nodes.front()->id})))
+				entries.insert(lane.nodes.front()->id);
+		}
+		for (const auto &lane : lanes) {
+			const auto way = pieces[lane.piece].way->id;
+			if (lane.count <= 1 || lane.two_way || lane.nodes.empty())
+				continue;
+			const auto id = lane.nodes.back()->id;
+			if (entries.contains(id) && !is_junction(id) &&
+					!(crossings && crossings->contains({way, id})))
+				merges.insert(id);
 		}
 	}
 
@@ -771,10 +842,41 @@ CarNetwork CarNetwork::build(const std::vector<ProcessedElement> &elements, doub
 			const auto cap = step_speed(kmh, scale);
 			return cap < speed ? std::optional<std::int32_t>(cap) : std::nullopt;
 		};
-		const Path path = make_path(
-				::arnis::highways::cars::fitted_lane_line(lane.nodes, lane.offset,
-						lane_floor(piece.lanes, lane.offset, lane.count, lane.two_way),
-						drives_on_left, built));
+		auto line = ::arnis::highways::cars::fitted_lane_line(lane.nodes, lane.offset,
+				lane_floor(piece.lanes, lane.offset, lane.count, lane.two_way),
+				drives_on_left, built);
+		if (const auto join = joins.find(static_cast<std::size_t>(&lane - lanes.data()));
+				join != joins.end() && line.size() >= 2) {
+			const auto [nx, nz] = join->second.normal;
+			const double offset =
+					std::min(0.5 * MIN_LANE_WIDTH * car_size, piece.lanes * 0.5);
+			const auto shifted = [&](const std::pair<double, double> &p, double amount) {
+				return std::pair{p.first + amount * nx, p.second + amount * nz};
+			};
+			const auto clear = [&](std::pair<double, double> a,
+									   std::pair<double, double> b) {
+				const auto steps = std::max<std::size_t>(
+						static_cast<std::size_t>(std::ceil(
+								std::hypot(b.first - a.first, b.second - a.second))),
+						1);
+				for (std::size_t step = 0; step <= steps; ++step) {
+					const double t = static_cast<double>(step) / steps;
+					const int x = static_cast<int>(
+							std::floor(a.first + (b.first - a.first) * t));
+					const int z = static_cast<int>(
+							std::floor(a.second + (b.second - a.second) * t));
+					if (!world.contains(x, z) || built(x, z))
+						return false;
+				}
+				return true;
+			};
+			const auto target = shifted(line[1], offset);
+			if (clear(line[0], target) &&
+					clear(shifted(line[0], CAR_HALF_WIDTH * car_size),
+							shifted(target, CAR_HALF_WIDTH * car_size)))
+				line[1] = target;
+		}
+		const Path path = make_path(std::move(line));
 		if (lane.nodes.empty()) {
 			Segment empty;
 			empty.reverse = lane.reverse;
@@ -806,6 +908,12 @@ CarNetwork CarNetwork::build(const std::vector<ProcessedElement> &elements, doub
 		const auto *leaves = crossing_at(first_id);
 		const auto *meets = crossing_at(last_id);
 		const bool forward = !lane.backward;
+		const auto y_at = [&](double s) {
+			const auto [x, z] = path.point_at(s);
+			return static_cast<double>(surface_y(way, static_cast<int>(std::floor(x)),
+											   static_cast<int>(std::floor(z))) +
+									   1);
+		};
 		double from = trim(first_id), to = path.length() - trim(last_id);
 		if (leaves)
 			from = std::max(from, leaves->exit(forward));
@@ -818,6 +926,29 @@ CarNetwork CarNetwork::build(const std::vector<ProcessedElement> &elements, doub
 				const double room = (LONG_FRONT_M - CARS_FRONT_M + 1.0) * car_size;
 				from = std::max(0.0, std::min(from, to - room));
 			}
+		}
+		if (fork_arms) {
+			const auto fork = fork_arms->find(way.id);
+			if (fork != fork_arms->end() && fork->second) {
+				if (*fork->second == first_id && !leaves &&
+						std::abs(surface_y(way, lane.nodes.front()->x,
+										 lane.nodes.front()->z) -
+								 surface_y(way, lane.nodes[1]->x, lane.nodes[1]->z)) > 1)
+					from = 0.0;
+				if (*fork->second == last_id && !meets &&
+						std::abs(surface_y(way, lane.nodes.back()->x,
+										 lane.nodes.back()->z) -
+								 surface_y(way, lane.nodes[lane.nodes.size() - 2]->x,
+										 lane.nodes[lane.nodes.size() - 2]->z)) > 1)
+					to = path.length();
+			}
+		}
+		const bool merging = merges.contains(last_id);
+		const double converge = 0.5 * MERGE_GAP * car_size;
+		if (merging) {
+			const double wait = std::max(to - converge, from + SHORT_LANE);
+			if (wait < to && std::abs(y_at(wait) - y_at(to)) <= 1.0)
+				to = wait;
 		}
 		if (to - from < 2.0) {
 			const double mid = std::clamp((from + to) / 2.0, 0.0, path.length());
@@ -832,9 +963,13 @@ CarNetwork CarNetwork::build(const std::vector<ProcessedElement> &elements, doub
 						(is_junction(last_id) || turns_back || meets)
 								? capped(LANE_END_KMH)
 								: std::nullopt}};
-		if ((is_junction(last_id) || turns_back || meets) &&
+		if ((is_junction(last_id) || turns_back || meets || merging) &&
 				to - from > LANE_END_REACH + 2.0)
 			marks.push_back({to - LANE_END_REACH, std::nullopt, std::nullopt});
+		const bool merge_entry =
+				fork_arms && merges.contains(first_id) && fork_arms->contains(way.id);
+		if (merge_entry && from + converge < to)
+			marks.push_back({from + converge, std::nullopt, std::nullopt});
 		if (meets) {
 			constexpr double CARS_FRONT_M = 2.65;
 			constexpr double LONG_FRONT_M = 5.0;
@@ -918,12 +1053,6 @@ CarNetwork CarNetwork::build(const std::vector<ProcessedElement> &elements, doub
 				merged.push_back(mark);
 			}
 		}
-		const auto y_at = [&](double s) {
-			const auto [x, z] = path.point_at(s);
-			return static_cast<double>(surface_y(way, static_cast<int>(std::floor(x)),
-											   static_cast<int>(std::floor(z))) +
-									   1);
-		};
 		std::vector<Mark> stations;
 		for (const auto &mark : merged) {
 			if (!stations.empty())
@@ -936,6 +1065,7 @@ CarNetwork CarNetwork::build(const std::vector<ProcessedElement> &elements, doub
 		if (meets)
 			segment.crossing = meets->crossing;
 		segment.into_junction = is_junction(last_id) || meets;
+		segment.merge_entry = merge_entry;
 		segment.turns_back = turns_back;
 		segment.speed = speed;
 		segment.density = density(highway) * 2.0 / (lane.count + 1.0);
@@ -958,10 +1088,79 @@ CarNetwork CarNetwork::build(const std::vector<ProcessedElement> &elements, doub
 		tidy(segment, U_TURN_RADIUS_M * vehicle_size);
 	link(segments, lanes, world, [scale](double kmh) { return step_speed(kmh, scale); },
 			{STUB_M * scale, SCRAP_M * scale, U_TURN_RADIUS_M * vehicle_size});
+	for (const auto &[index, join] : joins) {
+		if (index >= segments.size() || join.other >= segments.size() ||
+				segments[index].next.size() < 2)
+			continue;
+		const auto allowed = [&](const Turn &turn) {
+			const auto &other = segments[join.other].next;
+			if (std::none_of(other.begin(), other.end(), [&](const Turn &candidate) {
+					return candidate.lane == turn.lane;
+				}))
+				return true;
+			if (turn.lane >= segments.size())
+				return true;
+			const auto &points = segments[turn.lane].points;
+			if (turn.entry + 1 >= points.size())
+				return true;
+			const auto direction = unit(points[turn.entry + 1].x - points[turn.entry].x,
+					points[turn.entry + 1].z - points[turn.entry].z);
+			return !direction || join.normal.first * direction->first +
+												 join.normal.second * direction->second >=
+										 -std::numbers::sqrt2 / 2.0;
+		};
+		auto &turns = segments[index].next;
+		if (std::any_of(turns.begin(), turns.end(), allowed))
+			turns.erase(std::remove_if(turns.begin(), turns.end(),
+								[&](const Turn &turn) { return !allowed(turn); }),
+					turns.end());
+	}
 	for (auto &segment : segments)
 		pace(segment);
 	CarNetwork result;
 	result.cars_ = place_cars(segments, scale);
+	for (const auto &spot : raceways::starting_grid(elements, scale, world)) {
+		const auto way_it = std::find_if(elements.begin(), elements.end(),
+				[&](const auto &e) { return e.is_way() && e.as_way().id == spot.way; });
+		if (way_it == elements.end())
+			continue;
+		const auto &way = way_it->as_way();
+		const bool formula = spot.slot % 2 == 0;
+		const std::array<std::string_view, 3> formula_colours{"minecraft:red_concrete",
+				"minecraft:cyan_concrete", "minecraft:yellow_concrete"};
+		const std::array<std::string_view, 3> gt_colours{"minecraft:blue_concrete",
+				"minecraft:orange_concrete", "minecraft:green_concrete"};
+		const auto &colours = formula ? formula_colours : gt_colours;
+		const std::string colour(colours[(spot.slot / 2) % colours.size()]);
+		const std::string model = formula ? "car_formula" : "car_gt";
+		const double x = static_cast<double>(spot.x) + 0.5;
+		const double z = static_cast<double>(spot.z) + 0.5;
+		const int y = surface_y(way, spot.x, spot.z);
+		const double car_size = std::clamp(scale, 0.4, 3.0);
+		const double radians = spot.yaw * std::numbers::pi / 180.0;
+		const double sin = std::sin(radians), cos = std::cos(radians);
+		const double length = formula ? 5.25 : 4.75;
+		bool clear = true;
+		for (const double longitudinal : {-0.45, 0.0, 0.45}) {
+			for (const double lateral : {-0.4, 0.0, 0.4}) {
+				const int bx = static_cast<int>(std::floor(
+						x +
+						(lateral * 2.0 * cos - longitudinal * length * sin) * car_size));
+				const int bz = static_cast<int>(std::floor(
+						z +
+						(lateral * 2.0 * sin + longitudinal * length * cos) * car_size));
+				if (!world.contains(bx, bz) || built(bx, bz) ||
+						surface_y(way, bx, bz) != y) {
+					clear = false;
+					break;
+				}
+			}
+			if (!clear)
+				break;
+		}
+		if (clear)
+			result.grid_cars_.push_back({spot.way, y + 1, x, z, spot.yaw, model, colour});
+	}
 	for (std::size_t i = 0; i < result.cars_.size(); ++i)
 		result.by_way_[segments[result.cars_[i].segment].way].push_back(i);
 	result.segments_ = std::move(segments);
@@ -1542,6 +1741,17 @@ std::string_view vehicle_model_name(VehicleKind kind)
 		return "car_bus";
 	}
 	return "car_sedan";
+}
+
+std::optional<VehicleKind> vehicle_kind_for_model(std::string_view model)
+{
+	for (const auto &[kind, weight] : KINDS) {
+		(void)weight;
+		if (kind != VehicleKind::Truck && kind != VehicleKind::Bus &&
+				vehicle_model_name(kind) == model)
+			return kind;
+	}
+	return std::nullopt;
 }
 
 std::span<const std::pair<std::string_view, std::uint32_t>> vehicle_colours(
@@ -2187,8 +2397,16 @@ std::map<std::pair<int, int>, std::vector<std::pair<std::size_t, std::size_t>>> 
 
 } // namespace
 
-void place_parked_model(world_editor::WorldEditor &editor, int x, int y, int z,
-		std::uint8_t rotation, std::uint64_t seed, int max_height)
+bool CarNetwork::has_parked_cars() const
+{
+	if (!grid_cars_.empty())
+		return true;
+	std::lock_guard lock(bedrock_parking_->mutex);
+	return !bedrock_parking_->cars.empty();
+}
+
+void CarNetwork::park(world_editor::WorldEditor &editor, int x, int y, int z, double yaw,
+		std::uint64_t seed, int max_height) const
 {
 	const double headroom = max_height == std::numeric_limits<int>::max()
 									? std::numeric_limits<double>::max()
@@ -2200,17 +2418,26 @@ void place_parked_model(world_editor::WorldEditor &editor, int x, int y, int z,
 		return static_cast<double>((seed >> shift) & 0xffu) / 255.0 - 0.5;
 	};
 	const double flip = ((seed >> 16) & 1u) == 0 ? 0.0 : 180.0;
-	const float yaw =
-			static_cast<float>(double(rotation & 3u) * 90.0 + flip + unit(40) * 5.0);
-	const double px = double(x) + 0.5 + unit(48) * 0.3;
-	const double pz = double(z) + 0.5 + unit(56) * 0.3;
-	auto extra = vehicle_models::display_nbt(
+	const double parked_yaw = yaw + flip + unit(40) * 5.0;
+	const double px = static_cast<double>(x) + 0.5 + unit(48) * 0.3;
+	const double pz = static_cast<double>(z) + 0.5 + unit(56) * 0.3;
+	if (editor.format() == 1) {
+		std::lock_guard lock(bedrock_parking_->mutex);
+		bedrock_parking_->cars.push_back(
+				{px, pz, parked_yaw, y, look->model, look->colours[0]});
+		return;
+	}
+	auto nbt = vehicle_models::display_nbt(
 			look->model, vehicle_models::parked_item_model(*look), 1.0, false);
-	extra["Rotation"] = nlohmann::json::array({yaw, 0.0f});
-	extra["Tags"] = nlohmann::json::array({"arnis.parked"});
-	extra["view_range"] = 2.0f;
-	editor.add_entity_exact("minecraft:item_display", px, y, pz,
-			static_cast<std::int64_t>(seed >> 1), std::move(extra));
+	nbt["Rotation"] = nlohmann::json::array({parked_yaw, 0.0});
+	const auto kind =
+			look->model.starts_with("car_") ? look->model.substr(4) : look->model;
+	nbt["Tags"] = nlohmann::json::array({"arnis.parked", "arnis.bay_" + kind,
+			std::string("arnis.paint_") + colour_name(look->colours[0]),
+			"arnis.car.full"});
+	nbt["view_range"] = 2.0;
+	editor.add_entity_exact(
+			"minecraft:item_display", px, y, pz, 0x5041524b, std::move(nbt));
 }
 
 std::vector<vehicle_models::Look> parked_looks()
@@ -2236,6 +2463,27 @@ std::vector<vehicle_models::Look> java_looks()
 					vehicle_models::Look::plain(std::string(vehicle_model_name(kind)),
 							colour_name(colour), std::string(colour)));
 		}
+	}
+	return result;
+}
+
+std::vector<vehicle_models::Look> CarNetwork::parked_looks() const
+{
+	// Parked vehicles are selected by stable coordinate hashes during structure
+	// placement, so include the complete palette even if this extract has no grid.
+	auto result = ::arnis::highways::cars::parked_looks();
+	if (!grid_cars_.empty()) {
+		for (const auto &[model, colours] :
+				std::array<std::pair<std::string_view, std::array<std::string_view, 3>>,
+						2>{{{"car_formula",
+									{"minecraft:red_concrete", "minecraft:cyan_concrete",
+											"minecraft:yellow_concrete"}},
+						{"car_gt",
+								{"minecraft:blue_concrete", "minecraft:orange_concrete",
+										"minecraft:green_concrete"}}}})
+			for (const auto colour : colours)
+				result.push_back(vehicle_models::Look::plain(
+						std::string(model), colour_name(colour), std::string(colour)));
 	}
 	return result;
 }
@@ -2287,6 +2535,65 @@ std::vector<std::pair<std::string, std::string>> CarNetwork::datapack_functions(
 		storage << kind_name(kind) << ":[" << colour_list(vehicle_colours(kind)) << ']';
 	}
 	storage << "}\n" << std::fixed;
+	const auto gate_metadata = [this](const Turn &turn) {
+		std::string result;
+		if (turn.lane >= segments_.size())
+			return result;
+		const auto &lane = segments_[turn.lane];
+		if (turn.entry >= lane.points.size() || turn.entry >= lane.arcs.size())
+			return result;
+		const auto &entry = lane.points[turn.entry];
+		std::optional<std::pair<double, double>> heading;
+		for (std::size_t i = turn.entry + 1; i < lane.points.size() && !heading; ++i)
+			heading = unit(lane.points[i].x - entry.x, lane.points[i].z - entry.z);
+		for (std::size_t i = turn.entry; i > 0 && !heading; --i)
+			heading =
+					unit(entry.x - lane.points[i - 1].x, entry.z - lane.points[i - 1].z);
+		if (heading) {
+			const double yaw = -std::atan2(heading->first, heading->second) * 180.0 /
+							   std::numbers::pi;
+			const auto wrap = [](double angle) {
+				return std::fmod(angle + 540.0, 360.0) - 180.0;
+			};
+			std::ostringstream value;
+			value << ",gr:" << std::fixed << std::setprecision(1) << yaw << "f,gy:\""
+				  << wrap(yaw - SAME_WAY_DEG) << ".." << wrap(yaw + SAME_WAY_DEG) << '\"';
+			result += value.str();
+			if (turn.entry > 0)
+				result += ",gb:1b";
+		}
+		const auto reaches = [](bool long_vehicle) {
+			double length = 0.0;
+			for (const auto &[kind, weight] : KINDS) {
+				(void)weight;
+				if (is_long(kind) == long_vehicle)
+					length = std::max(length, driving_size(kind).first);
+			}
+			return length * 0.5;
+		};
+		for (const auto &[field, long_vehicle] :
+				{std::pair{"gc", false}, std::pair{"gl", true}}) {
+			const double room = (reaches(long_vehicle) + GATE_SPARE) * size_;
+			const double from = lane.arcs[turn.entry];
+			for (std::size_t i = turn.entry;
+					i < lane.points.size() && i < lane.arcs.size(); ++i) {
+				if (lane.arcs[i] - from >= room)
+					break;
+				const auto &point = lane.points[i];
+				if (!point.stop ||
+						(point.holds && ((long_vehicle && *point.holds == 1) ||
+												(!long_vehicle && *point.holds == 2))))
+					continue;
+				result += "," + std::string(field) + ":" + std::to_string(*point.stop) +
+						  "b";
+				if (*point.stop == STOP_GROUP && lane.crossing &&
+						result.find(",gx:") == std::string::npos)
+					result += ",gx:" + std::to_string(*lane.crossing);
+				break;
+			}
+		}
+		return result;
+	};
 	for (std::size_t begin = 0; begin < segments_.size(); begin += LANES_PER_LINE) {
 		const auto end = std::min(segments_.size(), begin + LANES_PER_LINE);
 		storage << "data modify storage arnis:cars batch set value [";
@@ -2320,8 +2627,17 @@ std::vector<std::pair<std::string, std::string>> CarNetwork::datapack_functions(
 				if (i)
 					storage << ',';
 				storage << "{s:" << turn.lane << ",i:" << turn.entry;
-				if (turn.crossing)
-					storage << ",j:1b";
+				if (turn.lane < segments_.size()) {
+					const auto &next = segments_[turn.lane];
+					if (next.merge_entry)
+						storage << ",j:2b,gk:1b" << gate_metadata(turn);
+					else if (turn.crossing) {
+						storage << ",j:1b";
+						if (segment.crossing)
+							storage << ",gk:1b";
+						storage << gate_metadata(turn);
+					}
+				}
 				storage << '}';
 			}
 			storage << "],v:" << segment.speed << '}';
@@ -2362,6 +2678,69 @@ std::vector<std::pair<std::string, std::string>> CarNetwork::datapack_functions(
 		value << std::fixed << std::setprecision(2) << metres * size_;
 		return value.str();
 	};
+	const auto half_length = [](bool long_vehicle) {
+		double length = 0.0;
+		for (const auto &[kind, weight] : KINDS) {
+			(void)weight;
+			if (is_long(kind) == long_vehicle)
+				length = std::max(length, driving_size(kind).first);
+		}
+		return length * 0.5;
+	};
+	const double gate_round = std::get<1>(LOOK.front());
+	double gate_furthest = 0.0;
+	std::ostringstream gate_queue;
+	gate_queue
+			<< "# Room past the junction ahead for this whole car, short of anyone standing there?\n"
+			<< "# Looked for along the lane out of it, from where this car joins it, among the cars\n"
+			<< "# gate_at marked.\n";
+	for (const bool own_long : {false, true}) {
+		for (const bool held_long : {false, true}) {
+			const std::string tag = held_long ? "tag=arnis.car.way,tag=arnis.car.long"
+											  : "tag=arnis.car.way";
+			const std::string who =
+					own_long ? "tag=arnis.car.long" : "tag=!arnis.car.long";
+			const double own = half_length(own_long);
+			const double held = half_length(held_long);
+			const double on = 2.0 * own + held + GATE_SPARE;
+			const double back = own + held;
+			for (const auto &[reach, sign, only] : {std::tuple{on, "", ""},
+						 std::tuple{back, "-", "if data entity @s data{gb:1b} "}}) {
+				for (double at = gate_round; at - gate_round < reach;
+						at += 2.0 * gate_round) {
+					gate_queue << "execute " << only << "if entity @s[" << who
+							   << "] positioned ^ ^ ^" << sign << distance(at)
+							   << " if entity @e[type=marker," << tag << ",distance=.."
+							   << distance(gate_round)
+							   << "] run return run function arnis:cars/gated\n";
+					gate_furthest = std::max(gate_furthest, at + gate_round);
+				}
+			}
+		}
+	}
+	out.emplace_back("data/arnis/function/cars/gate_queue.mcfunction", gate_queue.str());
+	const std::string gate_reach = distance(gate_furthest);
+	const bool has_merges = std::any_of(segments_.begin(), segments_.end(),
+			[](const Segment &segment) { return segment.merge_entry; });
+	std::ostringstream gate_at;
+	if (has_merges)
+		gate_at << "$execute if data entity @s data{j:2b} positioned $(x) $(y) $(z) if entity "
+				<< "@e[type=marker,tag=arnis.car,tag=!arnis.car.gate,tag=!arnis.car.driven,tag=!arnis.car.parked,distance=.."
+				<< distance(MERGE_GAP)
+				<< ",nbt={data:{s:$(s)}}] run return run function arnis:cars/gated\n";
+	gate_at << "# The cars standing about the lane out of the junction and heading its way, this one\n"
+			<< "# left out: those gate_queue looks for.\n"
+			<< "$execute positioned $(x) $(y) $(z) as @e[type=marker,tag=arnis.car.still,distance=.."
+			<< gate_reach << ",y_rotation=$(gy)] run tag @s add arnis.car.way\n"
+			<< "tag @s remove arnis.car.way\n";
+	if (has_merges)
+		gate_at << "$execute if data entity @s data{j:2b} positioned $(x) $(y) $(z) run tag "
+				<< "@e[type=marker,tag=arnis.car.way,tag=arnis.car.gate,tag=!arnis.car.driven,tag=!arnis.car.parked,distance=.."
+				<< gate_reach << ",nbt={data:{s:$(s),j:2b}}] remove arnis.car.way\n";
+	gate_at << "$execute positioned $(x) $(y) $(z) rotated $(gr) 0 run function arnis:cars/gate_queue\n"
+			<< "$execute positioned $(x) $(y) $(z) run tag @e[type=marker,tag=arnis.car.way,distance=.."
+			<< gate_reach << "] remove arnis.car.way\n";
+	out.emplace_back("data/arnis/function/cars/gate_at.mcfunction", gate_at.str());
 	std::ostringstream dispatch;
 	dispatch
 			<< "# Close traffic and cars on the same spot are handled before the look-ahead.\n"
@@ -2521,7 +2900,164 @@ std::vector<std::pair<std::string, std::string>> CarNetwork::datapack_functions(
 					body.str());
 		}
 	}
+	if (size_ != 1.0) {
+		for (const auto &park_kind : PARK_KINDS) {
+			const auto kind = vehicle_kind_for_model(park_kind.model);
+			if (!kind)
+				continue;
+			const std::string name = "park_" + std::string(kind_name(*kind));
+			const auto [width, height] = hitbox(*kind);
+			for (const char *prefix : {"", "ov121/"}) {
+				std::ostringstream body;
+				const auto model = park_kind.model;
+				const auto item = vehicle_models::item_model_named(model, "$(colour)");
+				body << "$summon interaction $(x) $(y) $(z) {Tags:[\"arnis.car.part\",\"arnis.k_"
+					 << name << "\"],width:" << std::fixed << std::setprecision(2)
+					 << width << "f,height:" << height << "f}\n"
+					 << "$execute positioned $(x) $(y) $(z) run summon item_display ~ ~"
+					 << vehicle_models::LIFT << " ~ {"
+					 << vehicle_models::display_snbt(model, item, 1.0, false,
+								vehicle_models::LIFT,
+								",Tags:[\"arnis.car.part\",\"arnis.car.lift\"],teleport_duration:2,view_range:3f")
+					 << "}\n$summon item_display $(x) $(y) $(z) {"
+					 << vehicle_models::display_snbt(model,
+								vehicle_models::brake_item_model(model), 1.0, false, 0.0,
+								",Tags:[\"arnis.car.part\",\"arnis.car.tail\"],teleport_duration:2,view_range:3f,brightness:{sky:7,block:7}")
+					 << "}\n";
+				out.emplace_back(std::string(prefix) + "data/arnis/function/cars/body/" +
+										 name + ".mcfunction",
+						body.str());
+			}
+		}
+	}
+	if (!grid_cars_.empty()) {
+		for (const auto &[name, model, width, height] :
+				{std::tuple{"formula", "car_formula", 2.7, 1.15},
+						std::tuple{"gt", "car_gt", 2.5, 1.35}}) {
+			for (const char *prefix : {"", "ov121/"}) {
+				std::ostringstream body;
+				body << "$summon interaction $(x) $(y) $(z) {Tags:[\"arnis.car.part\",\"arnis.k_"
+					 << name << "\"],width:" << std::fixed << std::setprecision(2)
+					 << width * size << "f,height:" << height * size << "f}\n"
+					 << std::setprecision(3);
+				const auto item = vehicle_models::item_model_named(model, "$(colour)");
+				body << "$execute positioned $(x) $(y) $(z) run summon item_display ~ ~"
+					 << vehicle_models::LIFT << " ~ {"
+					 << vehicle_models::display_snbt(model, item, size_, false,
+								vehicle_models::LIFT,
+								",Tags:[\"arnis.car.part\",\"arnis.car.lift\"],teleport_duration:2,view_range:3f")
+					 << "}\n$summon item_display $(x) $(y) $(z) {"
+					 << vehicle_models::display_snbt(model,
+								vehicle_models::brake_item_model(model), size_, false,
+								0.0,
+								",Tags:[\"arnis.car.part\",\"arnis.car.tail\"],teleport_duration:2,view_range:3f,brightness:{sky:7,block:7}")
+					 << "}\n";
+				out.emplace_back(std::string(prefix) + "data/arnis/function/cars/body/" +
+										 name + ".mcfunction",
+						body.str());
+			}
+		}
+		std::ostringstream near;
+		near << "execute if entity @e[type=interaction,tag=arnis.bay,distance=..0.02] run return 0\n"
+			 << "execute if entity @s[tag=arnis.bay_formula] run summon interaction ~ ~ ~ {Tags:[\"arnis.bay\"],width:"
+			 << std::fixed << std::setprecision(2) << 2.7 * size
+			 << "f,height:" << 1.15 * size
+			 << "f}\nexecute if entity @s[tag=arnis.bay_gt] run summon interaction ~ ~ ~ {Tags:[\"arnis.bay\"],width:"
+			 << 2.5 * size << "f,height:" << 1.35 * size << "f}\n";
+		out.emplace_back(
+				"data/arnis/function/cars/wheel/race_near.mcfunction", near.str());
+		std::ostringstream lookup;
+		lookup << "data remove storage arnis:cars spawn\n";
+		for (const auto &[kind, colours] : {
+					 std::pair{"formula",
+							 std::array<std::string_view, 3>{
+									 {"minecraft:red_concrete", "minecraft:cyan_concrete",
+											 "minecraft:yellow_concrete"}}},
+					 std::pair{"gt",
+							 std::array<std::string_view, 3>{{"minecraft:blue_concrete",
+									 "minecraft:orange_concrete",
+									 "minecraft:green_concrete"}}}}) {
+			for (std::size_t k = 0; k < colours.size(); ++k)
+				lookup << "execute if entity @s[tag=arnis.bay_" << kind
+					   << ",tag=arnis.paint_" << colour_name(colours[k])
+					   << "] run data modify storage arnis:cars spawn set value {kind:\""
+					   << kind << "\",body:\"" << kind << "\",k:" << k << ",race:1b}\n";
+		}
+		out.emplace_back(
+				"data/arnis/function/cars/wheel/race_lookup.mcfunction", lookup.str());
+	}
+	std::ostringstream bay_near;
+	bay_near
+			<< "execute if entity @e[type=interaction,tag=arnis.bay,distance=..0.02] run return 0\n";
+	std::ostringstream bay_lookup;
+	bay_lookup << "data remove storage arnis:cars spawn\n";
+	auto add_bay = [&](std::string_view kind_name_, std::string_view body_name,
+						   float width, float height, double body_size,
+						   std::span<const std::pair<std::string_view, std::uint32_t>>
+								   colours,
+						   bool racing) {
+		bay_near << "execute if entity @s[tag=arnis.bay_" << kind_name_
+				 << "] run summon interaction ~ ~ ~ {Tags:[\"arnis.bay\"],width:"
+				 << std::fixed << std::setprecision(2) << width * body_size
+				 << "f,height:" << height * body_size << "f}\n";
+		const auto palette = respawn_colours(colours);
+		for (const auto &[colour, weight] : colours) {
+			(void)weight;
+			const auto it =
+					std::find(palette.begin(), palette.end(), std::string(colour));
+			if (it == palette.end())
+				continue;
+			bay_lookup << "execute if entity @s[tag=arnis.bay_" << kind_name_
+					   << ",tag=arnis.paint_" << colour_name(colour)
+					   << "] run data modify storage arnis:cars spawn set value {kind:\""
+					   << kind_name_ << "\",body:\"" << body_name
+					   << "\",k:" << static_cast<std::size_t>(it - palette.begin())
+					   << ",race:" << (racing ? 1 : 0) << "b}\n";
+		}
+	};
+	for (const auto &park_kind : PARK_KINDS) {
+		const auto kind = vehicle_kind_for_model(park_kind.model);
+		if (!kind)
+			continue;
+		const std::string name = kind_name(*kind);
+		const std::string body = size_ == 1.0 ? name : "park_" + name;
+		const auto [width, height] = hitbox(*kind);
+		add_bay(name, body, width, height, size_ == 1.0 ? size_ : 1.0,
+				park_colours(park_kind.model), false);
+	}
+	if (!grid_cars_.empty()) {
+		const std::array<std::pair<std::string_view, std::uint32_t>, 3> formula_colours{
+				{{"minecraft:red_concrete", 1}, {"minecraft:cyan_concrete", 1},
+						{"minecraft:yellow_concrete", 1}}};
+		const std::array<std::pair<std::string_view, std::uint32_t>, 3> gt_colours{
+				{{"minecraft:blue_concrete", 1}, {"minecraft:orange_concrete", 1},
+						{"minecraft:green_concrete", 1}}};
+		add_bay("formula", "formula", 2.7f, 1.15f, size_, formula_colours, true);
+		add_bay("gt", "gt", 2.5f, 1.35f, size_, gt_colours, true);
+	}
+	out.emplace_back("data/arnis/function/cars/wheel/near.mcfunction", bay_near.str());
+	out.emplace_back(
+			"data/arnis/function/cars/wheel/lookup.mcfunction", bay_lookup.str());
 	return out;
+}
+
+std::vector<std::pair<std::string, std::string>> CarNetwork::driving_functions(
+		bool police) const
+{
+	std::vector<::arnis::element_processing::fm_driving::Body> bodies;
+	bodies.reserve(KINDS.size());
+	for (const auto &[kind, weight] : KINDS) {
+		(void)weight;
+		const auto [length, width] = driving_size(kind);
+		const auto radius = is_long(kind) ? 1.2 * length : std::max(1.05 * length, 4.0);
+		bodies.push_back({kind_name(kind), length, width, radius});
+	}
+	if (!grid_cars_.empty()) {
+		bodies.push_back({"formula", 5.25, 2.0, std::max(1.05 * 5.25, 4.0)});
+		bodies.push_back({"gt", 4.75, 2.0, std::max(1.05 * 4.75, 4.0)});
+	}
+	return ::arnis::element_processing::fm_driving::pack_files(
+			bodies, size_, scale_, police);
 }
 
 std::pair<std::string, std::string> CarNetwork::kind_function() const
@@ -2552,6 +3088,26 @@ std::pair<std::string, std::string> CarNetwork::seat_function() const
 			 << "] run data modify storage arnis:cars seat set value {f:" << std::fixed
 			 << std::setprecision(2) << ahead * size_
 			 << "d,u:" << std::max(eye * size_ - RIDER_EYE_OVER_SEAT, 0.0) << "d}\n";
+	}
+	if (size_ != 1.0) {
+		for (const auto &park_kind : PARK_KINDS) {
+			const auto kind = vehicle_kind_for_model(park_kind.model);
+			if (!kind)
+				continue;
+			const auto [ahead, eye] = seat(*kind);
+			text << "execute if entity @s[tag=arnis.k_park_" << kind_name(*kind)
+				 << "] run data modify storage arnis:cars seat set value {f:"
+				 << std::fixed << std::setprecision(2) << ahead
+				 << "d,u:" << std::max(eye - RIDER_EYE_OVER_SEAT, 0.0) << "d}\n";
+		}
+	}
+	if (!grid_cars_.empty()) {
+		for (const auto &[name, ahead, eye] :
+				{std::tuple{"formula", 0.1, 1.02}, std::tuple{"gt", 0.1, 1.05}})
+			text << "execute if entity @s[tag=arnis.k_" << name
+				 << "] run data modify storage arnis:cars seat set value {f:"
+				 << std::fixed << std::setprecision(2) << ahead * size_
+				 << "d,u:" << std::max(eye * size_ - RIDER_EYE_OVER_SEAT, 0.0) << "d}\n";
 	}
 	return {"data/arnis/function/cars/seat_kind.mcfunction", text.str()};
 }
@@ -2588,6 +3144,27 @@ std::vector<std::pair<std::string, std::string>> CarNetwork::body_functions() co
 
 void CarNetwork::place_way(world_editor::WorldEditor &editor, std::uint64_t way) const
 {
+	for (const auto &car : grid_cars_) {
+		const int x = static_cast<int>(std::floor(car.x));
+		const int z = static_cast<int>(std::floor(car.z));
+		if (car.way != way || !editor.in_bounds(x, z) || !editor.owns(x, z))
+			continue;
+		const auto look = vehicle_models::Look::plain(
+				car.model, colour_name(car.colour), car.colour);
+		auto nbt = vehicle_models::display_nbt(
+				car.model, vehicle_models::parked_item_model(look), size_, false);
+		nbt["Rotation"] = nlohmann::json::array({car.yaw, 0.0});
+		nbt["Tags"] = nlohmann::json::array({"arnis.parked",
+				car.model == "car_formula" ? "arnis.bay_formula" : "arnis.bay_gt",
+				std::string("arnis.paint_") + colour_name(car.colour)});
+		nbt["view_range"] = 2.0;
+		const auto seed = static_cast<std::int64_t>(
+				(car.way * 0x9e3779b97f4a7c15ULL) ^
+				(static_cast<std::uint64_t>(car.y) << 32) ^
+				static_cast<std::uint64_t>(x) ^ (static_cast<std::uint64_t>(z) << 16));
+		editor.add_entity_exact(
+				"minecraft:item_display", car.x, car.y, car.z, seed, std::move(nbt));
+	}
 	for (const auto car_index : cars_for_way(way)) {
 		if (car_index >= cars_.size())
 			continue;
@@ -2680,6 +3257,8 @@ nlohmann::json CarNetwork::bedrock_data() const
 		}
 		nlohmann::json lane{{"p", comma_list(points)}, {"n", comma_list(turns)},
 				{"v", segment.speed}};
+		if (segment.merge_entry)
+			lane["merge"] = MERGE_GAP * size_;
 		std::vector<int> caps;
 		for (std::size_t i = 0; i < segment.points.size(); ++i) {
 			if (segment.points[i].cap) {
@@ -2739,16 +3318,64 @@ nlohmann::json CarNetwork::bedrock_data() const
 	nlohmann::json look = nlohmann::json::array();
 	for (const auto &[at, radius, close] : LOOK)
 		look.push_back({at, radius, close});
+	nlohmann::json parking = nlohmann::json::object();
+	std::set<std::tuple<int, int, int>> parked_cells;
+	const auto floor_cell = [](int value) {
+		return value >= 0 ? value / 64 : (value - 63) / 64;
+	};
+	for (const auto &car : grid_cars_) {
+		const int x = static_cast<int>(std::floor(car.x));
+		const int z = static_cast<int>(std::floor(car.z));
+		if (!parked_cells.emplace(x, z, car.y).second)
+			continue;
+		const std::string id = car.model + "_" + colour_name(car.colour);
+		parking[std::to_string(floor_cell(x)) + "_" + std::to_string(floor_cell(z))]
+				.push_back({std::round(car.x * 100.0) / 100.0, car.y,
+						std::round(car.z * 100.0) / 100.0,
+						std::round(car.yaw * 100.0) / 100.0, id});
+	}
+	std::vector<ParkedCar> parked_snapshot;
+	{
+		std::lock_guard lock(bedrock_parking_->mutex);
+		parked_snapshot = bedrock_parking_->cars;
+	}
+	std::stable_sort(parked_snapshot.begin(), parked_snapshot.end(),
+			[](const ParkedCar &a, const ParkedCar &b) {
+				return std::tuple{static_cast<int>(std::floor(a.x)),
+							   static_cast<int>(std::floor(a.z)), a.y, a.model, a.colour,
+							   std::bit_cast<std::uint64_t>(a.yaw)} <
+					   std::tuple{static_cast<int>(std::floor(b.x)),
+							   static_cast<int>(std::floor(b.z)), b.y, b.model, b.colour,
+							   std::bit_cast<std::uint64_t>(b.yaw)};
+			});
+	for (const auto &car : parked_snapshot) {
+		const int x = static_cast<int>(std::floor(car.x));
+		const int z = static_cast<int>(std::floor(car.z));
+		if (!parked_cells.emplace(x, z, car.y).second)
+			continue;
+		std::string kind =
+				car.model.starts_with("car_") ? car.model.substr(4) : car.model;
+		if (size_ != 1.0)
+			kind = "park_" + kind;
+		const std::string id = "car_" + kind + "_" + colour_name(car.colour);
+		parking[std::to_string(floor_cell(x)) + "_" + std::to_string(floor_cell(z))]
+				.push_back({std::round(car.x * 100.0) / 100.0, car.y,
+						std::round(car.z * 100.0) / 100.0,
+						std::round(car.yaw * 100.0) / 100.0, id});
+	}
 
 	return {{"size", size_},
 			{"accel", std::max(1, rust_numeric::round_i32(
 										  ACCEL_MPS2 * 0.01 * scale_ * 1000.0))},
 			{"lanes", std::move(lanes)}, {"start", std::move(start)},
 			{"spots", std::move(spot_grid)}, {"bodies", std::move(body_names)},
-			{"colours", std::move(colours)},
+			{"colours", std::move(colours)}, {"parking", std::move(parking)},
 			{"rules",
 					{{"look", std::move(look)}, {"same_way", SAME_WAY_DEG},
 							{"long_extra", LONG_EXTRA}, {"stacked", STACKED},
+							{"traffic_lengths",
+									{driving_size(VehicleKind::Sedan).first,
+											driving_size(VehicleKind::Bus).first}},
 							{"close_ahead", {CLOSE_AHEAD, CLOSE_ROUND}},
 							{"long_close_ahead", {LONG_CLOSE_AHEAD, LONG_CLOSE_ROUND}},
 							{"long_kinds", std::move(long_kinds)},
@@ -2765,34 +3392,58 @@ nlohmann::json CarNetwork::bedrock_drive(
 	const auto speed = [scale](double metres_per_second) {
 		return metres_per_second * scale / 20.0;
 	};
-	const auto kind = [this](VehicleKind vehicle) {
+	const auto kind = [this](VehicleKind vehicle, double body_size) {
 		const auto [length, width] = driving_size(vehicle);
 		const double radius =
 				is_long(vehicle) ? 1.2 * length : std::max(1.05 * length, 4.0);
-		return nlohmann::json::array({length * 0.5 * size_ * 0.9,
-				width * 0.5 * size_ * 0.75, length * 0.3 * size_, radius * size_});
+		return nlohmann::json::array(
+				{length * 0.5 * body_size * 0.9, width * 0.5 * body_size * 0.75,
+						length * 0.3 * body_size, radius * body_size});
 	};
 	nlohmann::json kinds = nlohmann::json::object();
 	for (const auto &[vehicle, weight] : KINDS) {
 		(void)weight;
-		kinds[kind_name(vehicle)] = kind(vehicle);
+		kinds[kind_name(vehicle)] = kind(vehicle, size_);
 	}
-	const auto scaled = [scale](double value) { return value * scale; };
+	if (size_ != 1.0) {
+		for (const auto &park_kind : PARK_KINDS) {
+			const auto vehicle = vehicle_kind_for_model(park_kind.model);
+			if (vehicle)
+				kinds["park_" + std::string(kind_name(*vehicle))] = kind(*vehicle, 1.0);
+		}
+	}
+	if (!grid_cars_.empty()) {
+		const auto racing_kind = [&](double length, double width) {
+			const double radius = std::max(1.05 * length, 4.0);
+			return nlohmann::json::array({length * 0.5 * size_ * 0.9,
+					width * 0.5 * size_ * 0.75, length * 0.3 * size_, radius * size_});
+		};
+		// Bounds are from the model source in metres (16 model units per metre).
+		kinds["formula"] = racing_kind(84.0 / 16.0, 32.0 / 16.0);
+		kinds["gt"] = racing_kind(76.0 / 16.0, 35.0 / 16.0);
+	}
+	const auto accel = [scale](double metres_per_second_squared) {
+		return metres_per_second_squared * scale / 400.0;
+	};
+	const auto size = std::max(scale, 0.4);
 	nlohmann::json rules{{"top", speed(27.0)}, {"reverse", speed(6.0)},
-			{"gas", 4.0 * scale / 400.0}, {"brake", 8.0 * scale / 400.0},
-			{"rgas", 2.5 * scale / 400.0}, {"hand", 9.0 * scale / 400.0},
-			{"roll", 0.3 * scale / 400.0}, {"air", 0.7 * scale / 400.0},
-			{"grip", 8.0 * scale}, {"car_grip", 10.0 * scale}, {"slide", speed(4.0)},
-			{"knock", speed(2.0)}, {"sweep_from", 0.4}, {"sweep_step", 0.95},
+			{"gas", accel(4.0)}, {"brake", accel(8.0)}, {"rgas", accel(2.5)},
+			{"hand", accel(9.0)}, {"roll", accel(0.3)}, {"air", accel(0.7)},
+			{"grip", accel(8.0)}, {"car_grip", accel(10.0)}, {"slide", speed(4.0)},
+			{"knock", speed(2.0)}, {"sweep_from", 0.4}, {"sweep_step", 0.7},
 			{"steer_rate", 0.16}, {"steer_back", 0.24}, {"climb", 0.25},
 			{"gravity", 0.08}, {"hint", 5}, {"tow_after", 120}, {"tow_near", 32},
 			{"kmh", 72.0 / scale},
-			{"body", nlohmann::json::array({scaled(-1.8), scaled(-0.9), 0.0, scaled(0.9),
-							 scaled(1.8)})},
-			{"body_r", scaled(1.0)},
-			{"long_body", nlohmann::json::array({scaled(-3.6), scaled(-2.4), scaled(-1.2),
-								  0.0, scaled(1.2), scaled(2.4), scaled(3.6)})},
-			{"long_body_r", scaled(1.3)}, {"person", 0.8 * scale}};
+			{"body", nlohmann::json::array(
+							 {-1.8 * size, -0.9 * size, 0.0, 0.9 * size, 1.8 * size})},
+			{"body_r", size},
+			{"full_body", nlohmann::json::array({-1.8, -0.9, 0.0, 0.9, 1.8})},
+			{"full_body_r", 1.0},
+			{"long_body", nlohmann::json::array({-3.6 * size, -2.4 * size, -1.2 * size,
+								  0.0, 1.2 * size, 2.4 * size, 3.6 * size})},
+			{"long_body_r", 1.3 * size}, {"person", 0.8 * size},
+			{"race", {{"top", speed(42.0)}, {"gas", accel(9.0)}, {"brake", accel(15.0)},
+							 {"hand", accel(15.0)}, {"car_grip", accel(18.0)}}}};
 	nlohmann::json police = nullptr;
 	if (chase) {
 		const auto setup = police_setup(*chase);
@@ -2812,7 +3463,7 @@ std::vector<bedrock_addon::Body> CarNetwork::bedrock_bodies(bool police) const
 {
 	std::vector<bedrock_addon::Body> out;
 	const auto definitions = all_bodies();
-	out.reserve(definitions.size());
+	out.reserve(definitions.size() + (grid_cars_.empty() ? 0 : 6));
 	for (const auto &[kind, colour] : definitions) {
 		bedrock_addon::Body body;
 		body.name = body_name(kind, colour);
@@ -2821,6 +3472,42 @@ std::vector<bedrock_addon::Body> CarNetwork::bedrock_bodies(bool police) const
 				colour_name(colour), std::string(colour));
 		body.size = size_;
 		out.push_back(std::move(body));
+	}
+	if (size_ != 1.0) {
+		for (const auto &kind : PARK_KINDS) {
+			const std::string name = "park_" + std::string(kind.model.substr(4));
+			for (const auto &[colour, weight] : park_colours(kind.model)) {
+				(void)weight;
+				bedrock_addon::Body body;
+				body.name = "car_" + name + "_" + colour_name(colour);
+				body.fleet = bedrock_addon::Fleet::Car;
+				body.look = vehicle_models::Look::plain(std::string(kind.model),
+						colour_name(colour), std::string(colour));
+				body.size = 1.0;
+				out.push_back(std::move(body));
+			}
+		}
+	}
+	if (!grid_cars_.empty()) {
+		for (const auto &[model, colours] : {
+					 std::pair{"car_formula",
+							 std::array<std::string_view, 3>{
+									 {"minecraft:red_concrete", "minecraft:cyan_concrete",
+											 "minecraft:yellow_concrete"}}},
+					 std::pair{"car_gt",
+							 std::array<std::string_view, 3>{{"minecraft:blue_concrete",
+									 "minecraft:orange_concrete",
+									 "minecraft:green_concrete"}}}}) {
+			for (const auto colour : colours) {
+				bedrock_addon::Body body;
+				body.name = std::string(model) + "_" + colour_name(std::string(colour));
+				body.fleet = bedrock_addon::Fleet::Car;
+				body.look = vehicle_models::Look::plain(std::string(model),
+						colour_name(std::string(colour)), std::string(colour));
+				body.size = size_;
+				out.push_back(std::move(body));
+			}
+		}
 	}
 	if (police) {
 		const auto looks = ::arnis::element_processing::fm_police::looks();

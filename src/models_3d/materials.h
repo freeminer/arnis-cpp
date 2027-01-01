@@ -1,7 +1,7 @@
 #pragma once
 
-#include "../../block_definitions.h"
-#include "../../../../arnis_block.h"
+#include "../block_definitions.h"
+#include "../../../arnis_block.h"
 #include <array>
 #include <cstdint>
 #include <optional>

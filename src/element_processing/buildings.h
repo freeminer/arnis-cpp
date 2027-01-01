@@ -30,6 +30,7 @@ namespace interior_uses
 {
 class InteriorUseIndex;
 }
+class ChaCha8Rng;
 
 namespace buildings
 {
@@ -167,6 +168,8 @@ std::optional<double> mapped_top_m(
 // a tall building just because the roof may grow with a very wide footprint.
 std::optional<std::pair<double, bool>> mapped_walls_m(
 		const tags_t &tags, HeightHint hint);
+std::optional<Block> houseboat_wall_from_tags(const ProcessedWay &way, ChaCha8Rng &rng);
+std::optional<Block> houseboat_roof_from_tags(const ProcessedWay &way, ChaCha8Rng &rng);
 
 // Return the clipped, merged outer rings with the same synthetic IDs used by
 // relation building generation. Consumers that attach per-wall metadata must

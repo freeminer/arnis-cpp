@@ -15,6 +15,7 @@
 #include <deque>
 #include <functional>
 #include <iomanip>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <numbers>
@@ -44,6 +45,10 @@ constexpr double MAX_STEP = 7.9;
 constexpr double LAYOVER_S = 25.0;
 constexpr std::size_t MAX_TRAINS = 160;
 constexpr std::size_t MAX_CARRIAGES = 1400;
+constexpr std::size_t MAX_SHUNTERS = 12;
+constexpr double SHUNT_MIN_M = 70.0;
+constexpr double SHUNT_REACH_M = 320.0;
+constexpr double SHUNT_SPACING_M = 60.0;
 constexpr std::size_t MAX_BOATS = 60;
 constexpr std::size_t MAX_POINTS = 250000;
 constexpr std::size_t MAX_STEPS = 72000;
@@ -228,29 +233,68 @@ bool yes(const tags_t &tags, const char *key)
 std::optional<Mode> mode_of(const ProcessedWay &way)
 {
 	const auto &tags = way.tags;
+	static constexpr std::array<std::string_view, 5> inactive_keys{
+			"disused", "abandoned", "construction", "proposed", "razed"};
 	if (tags.contains("building") || tags.contains("highway") ||
 			tags.contains("landuse") || tags.contains("natural") ||
 			tags.contains("amenity") || tags.contains("leisure") ||
 			tags.contains("barrier") || tags.contains("waterway") ||
-			tag(tags, "area") == "yes" || tag(tags, "disused") == "yes")
+			tag(tags, "area") == "yes" ||
+			std::any_of(inactive_keys.begin(), inactive_keys.end(),
+					[&](std::string_view key) {
+						const auto it = tags.find(std::string(key));
+						return it != tags.end() &&
+							   (it->second == "yes" || it->second == "rail");
+					}))
 		return std::nullopt;
 	const auto service = tag(tags, "service");
-	if (service == "yard" || service == "siding" || service == "spur" ||
-			service == "crossover")
-		return std::nullopt;
 	const auto usage = tag(tags, "usage");
-	if (usage == "industrial" || usage == "military" || usage == "test")
+	if (usage == "military" || usage == "test")
 		return std::nullopt;
 	const auto railway = tag(tags, "railway");
+	const auto traffic = tag(tags, "railway:traffic_mode");
+	const bool passenger = traffic == "passenger" || usage == "tourism" ||
+						   usage == "passenger" || tag(tags, "highspeed") == "yes" ||
+						   tag(tags, "freight") == "no" ||
+						   tag(tags, "preserved") == "yes";
+	const bool freight =
+			traffic == "freight" || usage == "industrial" || usage == "freight";
+	if ((service == "yard" || service == "spur" || service == "siding") &&
+			railway == "rail" && !passenger && (service != "siding" || freight))
+		return Mode::Shunt;
+	if (service == "crossover" || service == "maintenance" || service == "depot")
+		return std::nullopt;
+	if (railway == "rail" && passenger)
+		return Mode::PassengerRail;
+	if (railway == "rail" && freight)
+		return Mode::Freight;
+	if (usage == "industrial")
+		return std::nullopt;
 	if (railway == "tram")
 		return Mode::Tram;
 	if (railway == "subway")
 		return Mode::Metro;
 	if (railway == "light_rail")
 		return Mode::SBahn;
-	if (railway == "rail" || railway == "narrow_gauge" || railway == "preserved")
+	if (railway == "rail")
 		return Mode::Rail;
+	if (railway == "narrow_gauge" || railway == "preserved")
+		return Mode::PassengerRail;
 	return std::nullopt;
+}
+
+bool joins(Mode a, Mode b)
+{
+	return a == b ||
+		   ((a == Mode::Rail && (b == Mode::PassengerRail || b == Mode::Freight)) ||
+				   (b == Mode::Rail && (a == Mode::PassengerRail || a == Mode::Freight)));
+}
+
+Mode track_mode(Mode mode)
+{
+	return mode == Mode::PassengerRail || mode == Mode::Freight || mode == Mode::Shunt
+				   ? Mode::Rail
+				   : mode;
 }
 
 double angle_deg(RoutePoint a, RoutePoint b)
@@ -297,7 +341,12 @@ double cruise_kmh(Mode mode)
 	case Mode::SBahn:
 		return 80.0;
 	case Mode::Rail:
+	case Mode::PassengerRail:
 		return 110.0;
+	case Mode::Freight:
+		return 85.0;
+	case Mode::Shunt:
+		return 18.0;
 	case Mode::Water:
 	case Mode::Air:
 		return 0.0;
@@ -315,7 +364,12 @@ double lateral_accel(Mode mode)
 	case Mode::SBahn:
 		return 0.7;
 	case Mode::Rail:
+	case Mode::PassengerRail:
 		return 0.6;
+	case Mode::Freight:
+		return 0.45;
+	case Mode::Shunt:
+		return 0.5;
 	case Mode::Water:
 	case Mode::Air:
 		return 0.0;
@@ -331,9 +385,10 @@ bool served_by(Mode mode, StopFeature::Kind kind)
 	case StopFeature::Kind::Metro:
 		return mode == Mode::Metro;
 	case StopFeature::Kind::Train:
-		return mode == Mode::SBahn || mode == Mode::Rail;
+		return mode == Mode::SBahn || mode == Mode::Rail || mode == Mode::PassengerRail;
 	case StopFeature::Kind::Any:
-		return mode != Mode::Tram && mode != Mode::Water && mode != Mode::Air;
+		return mode == Mode::Metro || mode == Mode::SBahn || mode == Mode::Rail ||
+			   mode == Mode::PassengerRail;
 	}
 	return false;
 }
@@ -349,7 +404,7 @@ StopFeature::Kind stop_kind(const tags_t &tags)
 	return StopFeature::Kind::Any;
 }
 
-std::vector<Piece> make_pieces(
+std::array<std::vector<Piece>, 2> make_pieces(
 		const std::vector<ProcessedElement> &elements, const ::XZBBox &world)
 {
 	std::vector<std::pair<const ProcessedWay *, Mode>> found;
@@ -362,11 +417,11 @@ std::vector<Piece> make_pieces(
 				found.emplace_back(&way, *mode);
 	}
 	const auto ways = clipping::cut_ways_to_outline(found, world);
-	std::unordered_map<std::uint64_t, std::size_t> uses;
+	std::unordered_map<std::uint64_t, std::array<std::size_t, 2>> uses;
 	for (const auto &clipped : ways)
 		for (const auto &node : clipped.way().nodes)
-			++uses[node.id];
-	std::vector<Piece> out;
+			++uses[node.id][clipped.value == Mode::Shunt ? 1 : 0];
+	std::array<std::vector<Piece>, 2> out;
 	for (const auto &clipped : ways) {
 		const auto &way = clipped.way();
 		const auto mode = clipped.value;
@@ -375,6 +430,9 @@ std::vector<Piece> make_pieces(
 		piece.mode = mode;
 		if (const auto it = way.tags.find("maxspeed"); it != way.tags.end())
 			piece.maxspeed = parse_kmh(it->second);
+		if (mode == Mode::Freight && tag(way.tags, "usage") == "industrial" &&
+				!piece.maxspeed)
+			piece.maxspeed = 40.0;
 		for (std::size_t k = 0; k < way.nodes.size(); ++k) {
 			const auto &node = way.nodes[k];
 			if (!piece.node_ids.empty() && piece.node_ids.back() == node.id)
@@ -382,19 +440,23 @@ std::vector<Piece> make_pieces(
 			piece.node_ids.push_back(node.id);
 			piece.nodes.push_back({node.x + 0.5, node.z + 0.5});
 			const bool inner = k > 0 && k + 1 < way.nodes.size();
-			if (inner && uses[node.id] > 1 && piece.nodes.size() >= 2) {
-				out.push_back(std::move(piece));
+			const auto group = mode == Mode::Shunt ? 1 : 0;
+			if (inner && uses[node.id][group] > 1 && piece.nodes.size() >= 2) {
+				out[group].push_back(std::move(piece));
 				piece = Piece{};
 				piece.way = way.id;
 				piece.mode = mode;
 				if (const auto it = way.tags.find("maxspeed"); it != way.tags.end())
 					piece.maxspeed = parse_kmh(it->second);
+				if (mode == Mode::Freight && tag(way.tags, "usage") == "industrial" &&
+						!piece.maxspeed)
+					piece.maxspeed = 40.0;
 				piece.node_ids.push_back(node.id);
 				piece.nodes.push_back({node.x + 0.5, node.z + 0.5});
 			}
 		}
 		if (piece.nodes.size() >= 2)
-			out.push_back(std::move(piece));
+			out[mode == Mode::Shunt ? 1 : 0].push_back(std::move(piece));
 	}
 	return out;
 }
@@ -433,7 +495,7 @@ std::pair<std::uint64_t, RoutePoint> arrival(const std::vector<Piece> &pieces, S
 
 std::vector<Step> extend(const std::vector<Piece> &pieces,
 		const std::unordered_map<std::uint64_t, std::vector<Step>> &at,
-		std::vector<bool> &used, std::uint64_t node, RoutePoint incoming, Mode mode)
+		std::vector<bool> &used, std::uint64_t node, RoutePoint incoming, Mode &mode)
 {
 	std::vector<Step> out;
 	for (;;) {
@@ -442,7 +504,7 @@ std::vector<Step> extend(const std::vector<Piece> &pieces,
 			break;
 		std::optional<std::tuple<std::size_t, bool, double>> best;
 		for (const auto candidate : it->second) {
-			if (used[candidate.piece] || pieces[candidate.piece].mode != mode)
+			if (used[candidate.piece] || !joins(mode, pieces[candidate.piece].mode))
 				continue;
 			const auto heading = heading_out(pieces[candidate.piece], !candidate.forward);
 			if (!heading)
@@ -461,6 +523,8 @@ std::vector<Step> extend(const std::vector<Piece> &pieces,
 			break;
 		const Step step{std::get<0>(*best), std::get<1>(*best)};
 		used[step.piece] = true;
+		if (mode == Mode::Rail)
+			mode = pieces[step.piece].mode;
 		out.push_back(step);
 		std::tie(node, incoming) = arrival(pieces, step);
 	}
@@ -483,13 +547,12 @@ End end_of(std::uint64_t node, const cartesian::XZBBox &world,
 }
 
 std::optional<Route> lay_out(const std::vector<Piece> &pieces,
-		const std::vector<Step> &run, const cartesian::XZBBox &world,
+		const std::vector<Step> &run, Mode mode, const cartesian::XZBBox &world,
 		const std::unordered_map<std::uint64_t, std::vector<Step>> &at,
 		const std::unordered_map<std::uint64_t, RoutePoint> &positions, double scale)
 {
 	if (run.empty())
 		return std::nullopt;
-	const auto mode = pieces[run.front().piece].mode;
 	struct SourcePoint
 	{
 		RoutePoint p;
@@ -643,7 +706,7 @@ std::vector<Route> make_routes(
 			positions[piece.node_ids[i]] = piece.nodes[i];
 	}
 	std::vector<bool> used(pieces.size(), false);
-	std::vector<std::vector<Step>> runs;
+	std::vector<std::pair<std::vector<Step>, Mode>> runs;
 	std::vector<std::pair<bool, std::uint64_t>> starts;
 	for (const auto &[node, steps] : at)
 		if (steps.size() == 1)
@@ -656,9 +719,10 @@ std::vector<Route> make_routes(
 		used[step.piece] = true;
 		std::vector<Step> run{step};
 		const auto [end, incoming] = arrival(pieces, step);
-		auto tail = extend(pieces, at, used, end, incoming, pieces[step.piece].mode);
+		Mode mode = pieces[step.piece].mode;
+		auto tail = extend(pieces, at, used, end, incoming, mode);
 		run.insert(run.end(), tail.begin(), tail.end());
-		runs.push_back(std::move(run));
+		runs.emplace_back(std::move(run), mode);
 	}
 	std::vector<std::size_t> rest;
 	for (std::size_t p = 0; p < pieces.size(); ++p)
@@ -671,7 +735,7 @@ std::vector<Route> make_routes(
 		if (used[p])
 			continue;
 		used[p] = true;
-		const auto mode = pieces[p].mode;
+		Mode mode = pieces[p].mode;
 		const Step forward{p, true};
 		const auto [end, incoming] = arrival(pieces, forward);
 		auto ahead = extend(pieces, at, used, end, incoming, mode);
@@ -683,11 +747,11 @@ std::vector<Route> make_routes(
 			run.push_back({it->piece, !it->forward});
 		run.push_back(forward);
 		run.insert(run.end(), ahead.begin(), ahead.end());
-		runs.push_back(std::move(run));
+		runs.emplace_back(std::move(run), mode);
 	}
 	std::vector<Route> out;
-	for (const auto &run : runs)
-		if (auto route = lay_out(pieces, run, world, at, positions, scale))
+	for (const auto &[run, mode] : runs)
+		if (auto route = lay_out(pieces, run, mode, world, at, positions, scale))
 			out.push_back(std::move(*route));
 	return out;
 }
@@ -847,7 +911,8 @@ void keep_right(std::vector<Route> &routes, double scale)
 					if (it == grid.end())
 						continue;
 					for (const auto &[b, j] : it->second) {
-						if (b == a || routes[b].mode != route.mode)
+						if (b == a ||
+								track_mode(routes[b].mode) != track_mode(route.mode))
 							continue;
 						const auto q = routes[b].points[j];
 						const double distance = std::hypot(q.x - p.x, q.z - p.z);
@@ -908,8 +973,12 @@ TrainKind route_kind(const Route &route, bool has_stops, double len_m, std::uint
 		return TrainKind::Metro;
 	if (route.mode == Mode::SBahn)
 		return TrainKind::SBahn;
+	if (route.mode == Mode::Freight)
+		return TrainKind::Freight;
+	if (route.mode == Mode::Shunt)
+		return TrainKind::Shunt;
 	const auto roll = network_hash(seed, 3) % 100;
-	if (has_stops) {
+	if (has_stops || route.mode == Mode::PassengerRail) {
 		if (roll <= 24 && len_m > 1500.0)
 			return TrainKind::Intercity;
 		return roll <= 59 ? TrainKind::Regional : TrainKind::DoubleDeck;
@@ -929,7 +998,12 @@ std::pair<double, double> accel_brake(Mode mode)
 	case Mode::SBahn:
 		return {0.9, 0.9};
 	case Mode::Rail:
+	case Mode::PassengerRail:
 		return {0.6, 0.7};
+	case Mode::Freight:
+		return {0.32, 0.5};
+	case Mode::Shunt:
+		return {0.5, 0.65};
 	case Mode::Water:
 	case Mode::Air:
 		return {0.0, 0.0};
@@ -947,7 +1021,11 @@ std::pair<double, double> dwell_seconds(Mode mode)
 	case Mode::SBahn:
 		return {22, 40};
 	case Mode::Rail:
+	case Mode::PassengerRail:
+	case Mode::Freight:
 		return {35, 60};
+	case Mode::Shunt:
+		return {0, 12};
 	case Mode::Water:
 	case Mode::Air:
 		return {0.0, 0.0};
@@ -964,7 +1042,11 @@ double headway_seconds(Mode mode)
 	case Mode::SBahn:
 		return 200;
 	case Mode::Rail:
+	case Mode::PassengerRail:
 		return 330;
+	case Mode::Freight:
+	case Mode::Shunt:
+		return 480;
 	case Mode::Water:
 	case Mode::Air:
 		return 0;
@@ -1149,7 +1231,9 @@ std::optional<std::pair<std::vector<std::int32_t>, std::int64_t>> timetable(
 														  TERMINUS_STOP_M * scale
 										  ? *last
 										  : high_end);
-		if (high - low < 10)
+		const double min_run =
+				route.mode == Mode::Shunt ? std::max(24.0 * scale, 10.0) : 10.0;
+		if (high - low < min_run)
 			return std::nullopt;
 		auto profile = Profile::build(static_cast<std::int64_t>(std::floor(low)) - 1,
 				static_cast<std::int64_t>(std::ceil(high)) + 1, {}, body, b, cap_at);
@@ -1252,6 +1336,132 @@ double closest(const std::vector<std::int32_t> &timetable, std::int64_t period,
 	return closest_distance;
 }
 
+using ShuntCell = std::pair<std::int32_t, std::int32_t>;
+
+ShuntCell shunt_cell(RoutePoint point, double width)
+{
+	return {static_cast<std::int32_t>(std::floor(point.x / width)),
+			static_cast<std::int32_t>(std::floor(point.z / width))};
+}
+
+std::vector<Route> shunting(
+		std::vector<Route> yards, const std::vector<Route> &lines, double size)
+{
+	constexpr double CELL = 32.0;
+	const auto min_points = static_cast<std::size_t>(std::ceil(SHUNT_MIN_M * size));
+	const auto max_points = static_cast<std::size_t>(std::round(SHUNT_REACH_M * size));
+	std::erase_if(yards, [&](const Route &route) {
+		return route.shape == Shape::Loop || route.points.size() < min_points;
+	});
+	if (yards.empty())
+		return {};
+
+	const double clearance = std::max(3.6 * size, 2.0);
+	std::unordered_map<std::uint64_t, std::vector<RoutePoint>> tracks;
+	const auto packed_cell = [](ShuntCell c) {
+		return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(c.first)) << 32) |
+			   static_cast<std::uint32_t>(c.second);
+	};
+	if (!lines.empty()) {
+		std::unordered_set<std::uint64_t> occupied;
+		for (const auto &route : yards)
+			for (const auto point : route.points) {
+				const auto c = shunt_cell(point, CELL);
+				for (int dx = -1; dx <= 1; ++dx)
+					for (int dz = -1; dz <= 1; ++dz)
+						occupied.insert(packed_cell({c.first + dx, c.second + dz}));
+			}
+		for (const auto key : occupied)
+			tracks.try_emplace(key);
+		for (const auto &line : lines)
+			for (const auto point : line.points) {
+				const auto it = tracks.find(packed_cell(shunt_cell(point, CELL)));
+				if (it != tracks.end())
+					it->second.push_back(point);
+			}
+	}
+	const auto fouls_line = [&](RoutePoint point) {
+		if (tracks.empty())
+			return false;
+		const auto low = shunt_cell({point.x - clearance, point.z - clearance}, CELL);
+		const auto high = shunt_cell({point.x + clearance, point.z + clearance}, CELL);
+		for (auto x = low.first; x <= high.first; ++x)
+			for (auto z = low.second; z <= high.second; ++z) {
+				const auto it = tracks.find(packed_cell({x, z}));
+				if (it == tracks.end())
+					continue;
+				for (const auto &nearby : it->second)
+					if (std::hypot(point.x - nearby.x, point.z - nearby.z) < clearance)
+						return true;
+			}
+		return false;
+	};
+
+	for (auto &route : yards) {
+		std::size_t start = 0;
+		std::size_t best_start = 0, best_length = 0;
+		for (std::size_t i = 0; i < route.points.size(); ++i) {
+			if (fouls_line(route.points[i]))
+				start = i + 1;
+			else if (i + 1 - start > best_length) {
+				best_start = start;
+				best_length = i + 1 - start;
+			}
+		}
+		if (best_length < min_points) {
+			route.points.clear();
+			continue;
+		}
+		const auto count = std::min(best_length, max_points);
+		const auto first = best_start + (best_length - count) / 2;
+		route.points = std::vector<RoutePoint>(
+				route.points.begin() + static_cast<std::ptrdiff_t>(first),
+				route.points.begin() + static_cast<std::ptrdiff_t>(first + count));
+		route.ways = std::vector<std::uint64_t>(
+				route.ways.begin() + static_cast<std::ptrdiff_t>(first),
+				route.ways.begin() + static_cast<std::ptrdiff_t>(first + count));
+		route.speed_caps = std::vector<double>(
+				route.speed_caps.begin() + static_cast<std::ptrdiff_t>(first),
+				route.speed_caps.begin() + static_cast<std::ptrdiff_t>(first + count));
+		route.shape = Shape::Shuttle;
+		route.ends[0] = route.ends[1] = End::Buffer;
+	}
+	std::erase_if(yards, [](const Route &route) { return route.points.empty(); });
+	std::sort(yards.begin(), yards.end(), [](const Route &a, const Route &b) {
+		if (a.points.size() != b.points.size())
+			return a.points.size() > b.points.size();
+		const auto a_way = a.ways.empty() ? 0 : a.ways.front();
+		const auto b_way = b.ways.empty() ? 0 : b.ways.front();
+		return a_way < b_way;
+	});
+	std::unordered_set<std::uint64_t> busy;
+	std::vector<Route> chosen;
+	for (auto &route : yards) {
+		bool overlaps = false;
+		std::unordered_set<std::uint64_t> cells;
+		for (const auto point : route.points) {
+			const auto c = shunt_cell(point, SHUNT_SPACING_M * size);
+			const auto key = packed_cell(c);
+			cells.insert(key);
+			if (busy.contains(key))
+				overlaps = true;
+		}
+		if (overlaps)
+			continue;
+		for (const auto key : cells) {
+			const auto x = static_cast<std::int32_t>(key >> 32);
+			const auto z = static_cast<std::int32_t>(key & 0xffffffffU);
+			for (int dx = -1; dx <= 1; ++dx)
+				for (int dz = -1; dz <= 1; ++dz)
+					busy.insert(packed_cell({x + dx, z + dz}));
+		}
+		chosen.push_back(std::move(route));
+		if (chosen.size() >= MAX_SHUNTERS)
+			break;
+	}
+	return chosen;
+}
+
 std::optional<Service> service_for(
 		std::size_t route_index, const Route &route, double scale, double size)
 {
@@ -1260,8 +1470,8 @@ std::optional<Service> service_for(
 	const double len_m = route.length() / scale;
 	const auto kind = route_kind(route, !route.stops.empty(), len_m, seed);
 	for (bool short_train : {false, true}) {
-		auto [coaches, livery_for_departure] =
-				train_bodies::compose(kind, seed, short_train || len_m < 400.0);
+		auto [coaches, livery_for_departure] = train_bodies::compose(
+				kind, seed, short_train || (route.mode != Mode::Shunt && len_m < 400.0));
 		std::vector<double> lengths;
 		lengths.reserve(coaches.size());
 		for (auto coach : coaches)
@@ -1282,7 +1492,11 @@ std::optional<Service> service_for(
 		auto [times, period] = std::move(*schedule);
 		std::vector<TrainDeparture> departures;
 		if (route.shape == Shape::Shuttle) {
-			departures.push_back({0, livery_for_departure(0)});
+			const auto phase = route.mode == Mode::Shunt
+									   ? static_cast<std::size_t>(
+												 network_hash(seed, 7) % times.size())
+									   : 0;
+			departures.push_back({phase, livery_for_departure(0)});
 		} else {
 			const auto headway =
 					static_cast<std::size_t>(headway_seconds(route.mode) * STEPS_PER_S);
@@ -1366,34 +1580,50 @@ TrainRouteNetwork TrainRouteNetwork::build(const std::vector<ProcessedElement> &
 			world.min_x(), world.min_z(), world.max_x(), world.max_z());
 	auto track_pieces =
 			make_pieces(elements, clipping_world.with_outline(world.outline()));
-	result.routes_ = make_routes(track_pieces, world, scale);
+	result.routes_ = make_routes(track_pieces[0], world, scale);
 	// Rust clips the track ways before building pieces, but derives stations from
 	// the original elements. Keep nearby stops available to routes whose cut ends
 	// reach the drawn outline boundary.
 	const auto stops = stop_features(elements);
 	for (auto &route : result.routes_)
-		assign_stops(route, stops, scale);
+		if (route.mode != Mode::Freight && route.mode != Mode::Shunt)
+			assign_stops(route, stops, scale);
 	keep_right(result.routes_, scale);
 	std::size_t trains = 0, carriages = 0, points = 0;
-	for (std::size_t r = 0; r < result.routes_.size(); ++r) {
-		const auto &route = result.routes_[r];
-		if (trains >= MAX_TRAINS || carriages >= MAX_CARRIAGES)
-			break;
-		if (points + route.points.size() > MAX_POINTS)
-			continue;
-		auto service = service_for(r, route, scale, result.size_);
-		if (!service || service->coaches.empty())
-			continue;
-		const auto room = std::min(MAX_TRAINS - trains,
-				(MAX_CARRIAGES - carriages) / service->coaches.size());
-		if (service->trains.size() > room)
-			service->trains.resize(room);
-		if (service->trains.empty())
-			continue;
-		trains += service->trains.size();
-		carriages += service->trains.size() * service->coaches.size();
-		points += route.points.size();
-		result.services_.push_back(std::move(*service));
+	const auto schedule = [&](const std::vector<Route> &routes, std::size_t start) {
+		for (std::size_t i = 0; i < routes.size(); ++i) {
+			const auto &route = routes[i];
+			if (trains >= MAX_TRAINS || carriages >= MAX_CARRIAGES)
+				break;
+			if (points + route.points.size() > MAX_POINTS)
+				continue;
+			auto service = service_for(start + i, route, scale, result.size_);
+			if (!service || service->coaches.empty())
+				continue;
+			const auto room = std::min(MAX_TRAINS - trains,
+					(MAX_CARRIAGES - carriages) / service->coaches.size());
+			if (service->trains.size() > room)
+				service->trains.resize(room);
+			if (service->trains.empty())
+				continue;
+			trains += service->trains.size();
+			carriages += service->trains.size() * service->coaches.size();
+			points += route.points.size();
+			result.services_.push_back(std::move(*service));
+		}
+		return trains < MAX_TRAINS && carriages + 2 <= MAX_CARRIAGES &&
+			   points + static_cast<std::size_t>(std::ceil(SHUNT_MIN_M * result.size_)) <=
+					   MAX_POINTS;
+	};
+	const bool room_for_yard = schedule(result.routes_, 0);
+	if (room_for_yard && !track_pieces[1].empty()) {
+		auto candidates = make_routes(track_pieces[1], world, scale);
+		auto shunts = shunting(std::move(candidates), result.routes_, result.size_);
+		const auto start = result.routes_.size();
+		schedule(shunts, start);
+		result.routes_.insert(result.routes_.end(),
+				std::make_move_iterator(shunts.begin()),
+				std::make_move_iterator(shunts.end()));
 	}
 	return result;
 }
@@ -1813,6 +2043,8 @@ std::vector<std::pair<std::string, std::string>> TrainRouteNetwork::datapack_fun
 									: static_cast<double>(seats.positions_m.front()) *
 											  size_;
 					const double eye = std::max(seats.eye_height_m * size_, 1.62);
+					const double foot = std::max(seats.eye_height_m * size_ - 1.0, 0.4);
+					const double taxi = std::max(foot, 1.05);
 					const auto [unused_length, span] =
 							element_processing::plane_bodies::size_m(frame);
 					(void)unused_length;
@@ -1839,8 +2071,8 @@ std::vector<std::pair<std::string, std::string>> TrainRouteNetwork::datapack_fun
 							<< std::setprecision(10) << distance
 							<< "d,scale:" << static_cast<int>(std::lround(size_ * 1000.0))
 							<< ",seat:" << std::setprecision(3) << seat << "d,eye:" << eye
-							<< "d,foot:"
-							<< std::max(seats.eye_height_m * size_ - 1.0, 0.4)
+							<< "d,foot:" << std::fixed << std::setprecision(3) << foot
+							<< "d,taxi:" << taxi
 							<< "d,flare:" << std::max(seat * 0.25, 6.0)
 							<< "d,tail:" << -tail * size_ * 0.9
 							<< "d,wing:" << span * size_ * 0.40 << ",clearance:"

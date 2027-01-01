@@ -8,6 +8,7 @@
 #include <vector>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <functional>
 #include <span>
 #include <memory>
@@ -15,6 +16,7 @@
 namespace arnis
 {
 struct ProcessedWay;
+class ProcessedElement;
 class FloodFillCache;
 class CoordinateBitmap;
 struct Args;
@@ -37,6 +39,58 @@ class BridgeStructureMap;
 
 namespace arnis::highways
 {
+class TunnelPortalMap;
+
+struct HighwayTunnelCell;
+class TunnelPortalMap;
+
+struct RoadStep
+{
+	int high_x = 0;
+	int high_y = 0;
+	int high_z = 0;
+	int down_x = 0;
+	int down_z = 0;
+	int half_width = 0;
+
+	static std::optional<RoadStep> between(
+			std::tuple<int, int, int> a, std::tuple<int, int, int> b, int half_width);
+};
+
+struct RoadStripe
+{
+	int x = 0;
+	int y = 0;
+	int z = 0;
+	Block paint{};
+};
+
+struct RoadEntrance
+{
+	int x = 0;
+	int z = 0;
+	int out_x = 0;
+	int out_z = 0;
+	int road_y = 0;
+	int half_width = 0;
+};
+
+void finish_road_steps(
+		world_editor::WorldEditor &editor, const std::vector<RoadStep> &steps);
+void append_tunnel_road_steps(const ProcessedWay &way,
+		const std::vector<HighwayTunnelCell> &cells, std::size_t first,
+		std::vector<RoadStep> &steps);
+void append_tunnel_road_stripes(const ProcessedWay &way,
+		const std::vector<HighwayTunnelCell> &cells, std::size_t first, const Args &args,
+		const crate::road_markings::RoadMarkingIndex &markings,
+		std::vector<RoadStripe> &stripes);
+void append_tunnel_road_entrances(const ProcessedWay &way,
+		const std::vector<HighwayTunnelCell> &cells, std::size_t first,
+		const TunnelPortalMap &portals, std::vector<RoadEntrance> &entrances);
+void finish_road_entrances(
+		world_editor::WorldEditor &editor, const std::vector<RoadEntrance> &entrances);
+void finish_road_stripes(
+		world_editor::WorldEditor &editor, const std::vector<RoadStripe> &stripes);
 
 /// Physical radius used by the OSM `aeroway=helipad` node renderer and tile
 /// assignment; kept shared so tile ownership covers the exact rendered disc.
@@ -103,6 +157,10 @@ std::vector<int> road_profile(const world_editor::WorldEditor &editor,
 		const std::function<int(int, int)> &hold_at = {});
 /// Stable ground level used for roads meeting at one connected junction.
 int junction_level(const world_editor::WorldEditor &editor, int x, int z);
+void plan_highway_continuations(HighwayConnectivity &connectivity,
+		const std::vector<ProcessedElement> &elements,
+		const world_editor::WorldEditor &editor, const TunnelPortalMap &portals,
+		const bridges::BridgeStructureMap &bridges, double scale);
 
 class TunnelPortalMap;
 // Exact road surface for moving traffic: a deck, ramp, or the laid at-grade

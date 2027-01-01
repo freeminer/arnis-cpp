@@ -15,6 +15,7 @@
 #include "../unicode_text.h"
 #include "postprocess.h"
 #include "../land_cover/land_cover.h"
+#include "../mode_filter.h"
 #include "../progress.h"
 
 #include <algorithm>
@@ -541,11 +542,13 @@ std::vector<PeakHint> peaks_in(const std::vector<ProcessedElement> &elements)
 	return result;
 }
 
-std::vector<TallModel> tall_models_in(const osm_parser::RawOsmDocument &data)
+std::vector<TallModel> tall_models_in(
+		const osm_parser::RawOsmDocument &data, bool include_buildings)
 {
 	std::vector<TallModel> result;
 	for (const auto &node : data.nodes)
-		if (node.lat && node.lon)
+		if ((include_buildings || !mode_filter::is_building_element("node", node.tags)) &&
+				node.lat && node.lon)
 			if (auto h = model_height(node.tags);
 					h && std::isfinite(*node.lat) && std::isfinite(*node.lon))
 				result.push_back({*node.lat, *node.lon, *h});
@@ -553,7 +556,8 @@ std::vector<TallModel> tall_models_in(const osm_parser::RawOsmDocument &data)
 	std::unordered_map<std::uint64_t, std::pair<double, double>> coordinates;
 	std::unordered_set<std::uint64_t> wanted;
 	for (const auto &way : data.ways)
-		if (model_height(way.tags))
+		if ((include_buildings || !mode_filter::is_building_element("way", way.tags)) &&
+				model_height(way.tags))
 			wanted.insert(way.node_refs.begin(), way.node_refs.end());
 	if (!wanted.empty())
 		for (const auto &node : data.nodes)
@@ -561,6 +565,8 @@ std::vector<TallModel> tall_models_in(const osm_parser::RawOsmDocument &data)
 				coordinates.emplace(node.id, std::pair{*node.lat, *node.lon});
 
 	for (const auto &way : data.ways) {
+		if (!include_buildings && mode_filter::is_building_element("way", way.tags))
+			continue;
 		const auto h = model_height(way.tags);
 		if (!h)
 			continue;
@@ -788,7 +794,8 @@ std::vector<GeoRing> stitch_geo_rings(std::vector<std::vector<std::uint64_t>> se
 }
 
 std::vector<TallModel> tall_structures_in(const osm_parser::RawOsmDocument &data,
-		double scale, const overture::OvertureHints *overture_hints)
+		double scale, const overture::OvertureHints *overture_hints,
+		bool include_buildings)
 {
 	std::vector<TallModel> found;
 	if (!std::isfinite(scale) || scale <= 0.0)
@@ -869,7 +876,8 @@ std::vector<TallModel> tall_structures_in(const osm_parser::RawOsmDocument &data
 							   const std::vector<std::vector<std::uint64_t>> &inner_ids) {
 		// Rust classifies a mast/antenna/chimney before checking building tags;
 		// a multiply-tagged mast is placed as a mast, never counted as a roof.
-		if (!is_building_feature(tags) || outer_ids.empty() || mast_height_m(tags, false))
+		if (!include_buildings || !is_building_feature(tags) || outer_ids.empty() ||
+				mast_height_m(tags, false))
 			return;
 		std::vector<std::pair<double, double>> points;
 		std::vector<std::uint64_t> outline_nodes;
@@ -974,7 +982,8 @@ std::vector<TallModel> tall_structures_in(const osm_parser::RawOsmDocument &data
 			found.push_back({lat, lon, top});
 	};
 	for (const auto &node : data.nodes)
-		if (node.lat && node.lon) {
+		if ((include_buildings || !mode_filter::is_building_element("node", node.tags)) &&
+				node.lat && node.lon) {
 			if (!overture_hints)
 				add_mast_at(*node.lat, *node.lon, node.tags);
 		}
@@ -1045,23 +1054,26 @@ TerrainHints terrain_hints_in(const osm_parser::RawOsmDocument &data, double sca
 		bool include_models, bool include_structures, bool overture_follows)
 {
 	return terrain_hints_in(data, scale, include_models, include_structures,
-			overture_follows, false, false);
+			overture_follows, false, false, true);
 }
 
 TerrainHints terrain_hints_in(const osm_parser::RawOsmDocument &data, double scale,
 		bool include_models, bool include_structures, bool overture_follows,
-		bool include_graded, bool include_roads)
+		bool include_graded, bool include_roads, bool include_buildings)
 {
 	TerrainHints hints;
 	hints.peaks = peaks_in(data);
+	if (include_graded)
+		hints.shores = measured_shores_in(data);
 	auto ways = terrain_ways_in(data, include_graded, include_roads);
 	hints.bores = std::move(ways.bores);
 	hints.graded = std::move(ways.graded);
 	hints.bore_lift = include_structures;
 	if (include_models)
-		hints.tall_models = tall_models_in(data);
+		hints.tall_models = tall_models_in(data, include_buildings);
 	if (include_structures) {
-		hints.tall_structures = tall_structures_in(data, scale);
+		hints.tall_structures =
+				tall_structures_in(data, scale, nullptr, include_buildings);
 		hints.stations = station_hints_in(data);
 	}
 	if (include_graded) {
@@ -1179,7 +1191,7 @@ TerrainHints terrain_hints_in(const osm_parser::RawOsmDocument &data, double sca
 			}
 		}
 	}
-	hints.overture_follows = overture_follows;
+	hints.overture_follows = overture_follows && include_buildings;
 	return hints;
 }
 
@@ -1631,11 +1643,13 @@ std::vector<StationHint> station_hints_in(const osm_parser::RawOsmDocument &data
 }
 
 TerrainHints overture_terrain_hints_in(const osm_parser::RawOsmDocument &data,
-		double scale, const ::arnis::overture::OvertureData &overture_data)
+		double scale, const ::arnis::overture::OvertureData &overture_data,
+		bool include_buildings)
 {
 	TerrainHints hints;
 	if (!overture_data.hints.empty())
-		hints.tall_structures = tall_structures_in(data, scale, &overture_data.hints);
+		hints.tall_structures =
+				tall_structures_in(data, scale, &overture_data.hints, include_buildings);
 	hints.tall_structures.insert(hints.tall_structures.end(),
 			overture_data.tall_structures.begin(), overture_data.tall_structures.end());
 	return hints;

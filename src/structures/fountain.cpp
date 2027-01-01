@@ -796,8 +796,11 @@ void place_node(WorldEditor &editor, const tags_t &tags, int x, int z, double sc
 			for (const auto &[dx, dz] : columns)
 				placed.emplace_back(pick->x + dx, pick->z + dz);
 			return placed;
-		}()))
+		}())) {
 		stamp(editor, all, *pick, *base, false);
+		for (const auto &[dx, dz] : columns)
+			editor.mark_fountain(pick->x + dx, pick->z + dz);
+	}
 }
 
 std::vector<std::pair<int, int>> point_columns(const WorldEditor &editor, int x, int z)
@@ -827,7 +830,10 @@ void place(WorldEditor &editor, int x, int z, std::size_t area_cells)
 		return;
 	const auto columns =
 			structure_base(*schematic, x, z, rotation, std::numeric_limits<int>::max());
-	if (const auto base = level(editor, columns))
+	if (const auto base = level(editor, columns)) {
 		place_structure(editor, *schematic, x, *base + 1, z, rotation);
+		for (const auto &[cx, cz] : columns)
+			editor.mark_fountain(cx, cz);
+	}
 }
 } // namespace arnis::structures::fountain

@@ -4,7 +4,9 @@
 #include "../unicode_text.h"
 #include "bridges.h"
 #include "connected_blocks.h"
+#include "rooftops.h"
 #include "../structures/structures.h"
+#include "../world_editor/floor_state.h"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -15,6 +17,16 @@ namespace arnis
 namespace power
 {
 
+bool rooftop_solar(const tags_t &tags)
+{
+	const auto location = tags.get("location");
+	const auto method = tags.get("generator:method");
+	return tags.get("power") == "generator" && tags.get("generator:source") == "solar" &&
+		   (location == "roof" || location == "rooftop") &&
+		   (method.empty() || method == "photovoltaic") &&
+		   !tags.contains("generator:output:heat");
+}
+
 namespace
 {
 constexpr int POLE_ARM = 2;
@@ -23,6 +35,55 @@ constexpr int TOWER_ARM_DROP = 4;
 constexpr int POLE_CLEARANCE = 6;
 constexpr int TOWER_CLEARANCE = 8;
 constexpr int DECK_ROOM = 4;
+
+void place_rooftop_solar(WorldEditor &editor, const ProcessedWay &way,
+		const CoordinateBitmap &footprints, const std::vector<std::pair<int, int>> &cells,
+		std::pair<int, Block> roof)
+{
+	const auto [y, membrane] = roof;
+	const int ceiling = world_editor::world_max_y();
+	if (cells.empty() || y < world_editor::min_y() || y >= ceiling)
+		return;
+	int x0 = std::numeric_limits<int>::max(), x1 = std::numeric_limits<int>::min();
+	int z0 = std::numeric_limits<int>::max(), z1 = std::numeric_limits<int>::min();
+	for (const auto &[x, z] : cells) {
+		x0 = std::min(x0, x);
+		x1 = std::max(x1, x);
+		z0 = std::min(z0, z);
+		z1 = std::max(z1, z);
+	}
+	const std::uint64_t dx = static_cast<std::uint64_t>(x1 - x0) + 1;
+	const std::uint64_t dz = static_cast<std::uint64_t>(z1 - z0) + 1;
+	const std::uint64_t width = std::max(dx, dz), depth = std::min(dx, dz);
+	std::uint64_t modules = std::numeric_limits<std::uint64_t>::max();
+	if (const auto value = way.tags.get("generator:solar:modules"); !value.empty()) {
+		std::uint32_t count = 0;
+		const auto [end, error] =
+				std::from_chars(value.data(), value.data() + value.size(), count);
+		if (error == std::errc{} && end == value.data() + value.size() && count > 0)
+			modules = static_cast<std::uint64_t>(
+					std::llround(static_cast<double>(count) *
+								 std::pow(std::max(1.0, editor.scale()), 2.0)));
+	}
+	const std::uint64_t columns = width - width / 9;
+	if (columns == 0)
+		return;
+	const std::uint64_t rows =
+			std::min(depth - depth / 3, (modules + columns - 1) / columns);
+	const auto row_at = [&](std::uint64_t v) { return (v * rows + depth / 2) / depth; };
+	for (const auto &[x, z] : cells) {
+		const std::uint64_t u0 = static_cast<std::uint64_t>(std::abs(x - x0));
+		const std::uint64_t v0 = static_cast<std::uint64_t>(std::abs(z - z0));
+		const auto [u, v] = dx >= dz ? std::pair{u0, v0} : std::pair{v0, u0};
+		const std::uint64_t row = row_at(v);
+		if (u % 9 == 8 || row == row_at(v + 1) || row * columns + (u - u / 9) >= modules)
+			continue;
+		if (footprints.contains(x, z) &&
+				editor.get_block_absolute(x, y, z) == std::optional<Block>(membrane) &&
+				editor.highest_block_between(x, z, y + 1, ceiling) == std::nullopt)
+			editor.set_block_absolute(POLISHED_BLACKSTONE_SLAB, x, y + 1, z);
+	}
+}
 
 struct WireMount
 {
@@ -253,11 +314,21 @@ void generate_power(WorldEditor &editor, const ProcessedElement &element,
 				structures::windturbine::place(editor, static_cast<int>(sx / count),
 						static_cast<int>(sz / count));
 			} else if (source != element.tags().end() && source->second == "solar" &&
-					   element.is_way() &&
-					   (element.tags().find("location") == element.tags().end() ||
-							   element.tags().find("location")->second != "roof")) {
-				const auto fill_result =
-						flood_fill_cache.get_or_compute(element.as_way(), timeout);
+					   element.is_way()) {
+				const auto &way = element.as_way();
+				const auto location = way.tags.get("location");
+				if (location == "roof" || location == "rooftop") {
+					if (!rooftop_solar(way.tags) || !editor.mapped_roofs)
+						return;
+					if (const auto roof = editor.mapped_roofs->solar_surface(way.id)) {
+						const auto fill_result =
+								flood_fill_cache.get_or_compute(way, timeout);
+						place_rooftop_solar(
+								editor, way, building_footprints, *fill_result, *roof);
+					}
+					return;
+				}
+				const auto fill_result = flood_fill_cache.get_or_compute(way, timeout);
 				const auto &cells = *fill_result;
 				if (cells.size() < 60)
 					return;

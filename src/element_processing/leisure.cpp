@@ -29,6 +29,18 @@ namespace arnis
 
 namespace leisure
 {
+static bool ground_playground(const tags_t &tags)
+{
+	const auto location = tags.get("location");
+	const auto bridge = tags.get("bridge");
+	const auto level = tags.get("level");
+	const auto layer = tags.get("layer");
+	return tags.get("indoor") != "yes" && location != "underground" &&
+		   location != "roof" && location != "rooftop" &&
+		   (bridge.empty() || bridge == "no") && (level.empty() || level == "0") &&
+		   (layer.empty() || layer.front() != '-');
+}
+
 static void generate_leisure_area(WorldEditor &editor, const ProcessedWay &element,
 		const Args &args, FloodFillCache const &flood_fill_cache,
 		BuildingFootprintBitmap const &building_footprints,
@@ -40,7 +52,8 @@ static void generate_leisure_area(WorldEditor &editor, const ProcessedWay &eleme
 		const std::string &leisure_type = leisure_it->second;
 		// A nature_reserve is a boundary around whatever grows there. Land-cover
 		// generation owns its vegetation; treating the whole polygon as lawn erases it.
-		if (leisure_type == "nature_reserve")
+		if (leisure_type == "nature_reserve" ||
+				(leisure_type == "playground" && !ground_playground(element.tags)))
 			return;
 		std::optional<std::pair<int, int>> previous_node = std::nullopt;
 		std::tuple<int, int, int> corner_addup = std::make_tuple(0, 0, 0);
@@ -84,14 +97,19 @@ static void generate_leisure_area(WorldEditor &editor, const ProcessedWay &eleme
 			if (const auto sport_surface = sport_pitches::default_surface(element.tags))
 				block_type = *sport_surface;
 
+		std::optional<Block> mapped_surface;
 		if (auto surf_it = element.tags.find(std::string("surface"));
 				surf_it != element.tags.end()) {
-			if (const auto surface_blocks =
-							surfaces::get_blocks_for_surface(surf_it->second);
-					!surface_blocks.empty()) {
-				block_type = surface_blocks.front();
+			if (leisure_type == "playground" && surf_it->second == "rubber") {
+				mapped_surface = RED_TERRACOTTA;
+			} else if (const auto surface_blocks =
+							   surfaces::get_blocks_for_surface(surf_it->second);
+					   !surface_blocks.empty()) {
+				mapped_surface = surface_blocks.front();
 			}
 		}
+		if (mapped_surface)
+			block_type = *mapped_surface;
 		const bool spares_nested_turf =
 				block_type != GRASS_BLOCK && !is_sealed_leisure_surface(leisure_type);
 
@@ -107,6 +125,20 @@ static void generate_leisure_area(WorldEditor &editor, const ProcessedWay &eleme
 		}
 		const bool turf = leisure_type == "pitch" && block_type == GRASS_BLOCK;
 		const bool repaves = block_type != GRASS_BLOCK;
+		const bool spare_apron = leisure_type == "sports_centre" &&
+								 !element.tags.contains("surface") &&
+								 editor.has_pit_apron();
+		const bool splash_pad = element.tags.get("playground") == "splash_pad";
+		const bool beds =
+				(leisure_type == "schoolyard" || leisure_type == "playground") &&
+				(block_type == GRAY_CONCRETE_POWDER || block_type == BLACK_CONCRETE) &&
+				!splash_pad;
+		const auto paving = [&](int x, int z) {
+			if (beds && !road_mask.contains(x, z))
+				if (const auto bed = editor.mapped_tree_bed(x, z))
+					return *bed;
+			return block_type;
+		};
 
 		for (const ProcessedNode &node : element.nodes) {
 			if (previous_node.has_value()) {
@@ -119,7 +151,8 @@ static void generate_leisure_area(WorldEditor &editor, const ProcessedWay &eleme
 					// On a mapped road or path only grass is replaceable; other edges
 					// can use the normal paved-surface whitelist.
 					if (edge_in_hole(holes, bx, bz) ||
-							(repaves && editor.is_turf(bx, bz)))
+							(repaves && editor.is_turf(bx, bz)) ||
+							(spare_apron && editor.in_pit_apron(bx, bz)))
 						continue;
 					static const std::vector<Block> road_edge_over{GRASS_BLOCK};
 					static const std::vector<Block> normal_edge_over{GRASS_BLOCK,
@@ -127,7 +160,7 @@ static void generate_leisure_area(WorldEditor &editor, const ProcessedWay &eleme
 							COBBLED_DEEPSLATE, GRAY_CONCRETE};
 					const auto &edge_over = road_mask.contains(bx, bz) ? road_edge_over
 																	   : normal_edge_over;
-					editor.set_block(block_type, bx, 0, bz,
+					editor.set_block(paving(bx, bz), bx, 0, bz,
 							std::optional<std::vector<Block>>(edge_over), std::nullopt);
 				}
 
@@ -152,7 +185,7 @@ static void generate_leisure_area(WorldEditor &editor, const ProcessedWay &eleme
 			for (const std::pair<int, int> &p : filled_area) {
 				int x = p.first;
 				int z = p.second;
-				if (in_hole(holes, x, z))
+				if (in_hole(holes, x, z) || (spare_apron && editor.in_pit_apron(x, z)))
 					continue;
 				// Cached polygons cover the entire source tile, not just this chunk.
 				// Let the editor reject out-of-bounds writes, but avoid terrain reads
@@ -167,7 +200,7 @@ static void generate_leisure_area(WorldEditor &editor, const ProcessedWay &eleme
 					continue;
 				if (turf)
 					editor.register_turf(x, z);
-				editor.set_block(block_type, x, 0, z,
+				editor.set_block(paving(x, z), x, 0, z,
 						std::optional<std::vector<Block>>({GRASS_BLOCK}), std::nullopt);
 
 				// Add decorative elements for parks and gardens
@@ -221,9 +254,11 @@ static void generate_leisure_area(WorldEditor &editor, const ProcessedWay &eleme
 				// Match Rust's Arc-backed fill: keep the cached allocation when there
 				// are no holes, and only materialize a filtered list when needed.
 				const auto area_without_holes = without_holes(fill_result, holes);
-				if (leisure_type == "playground" || leisure_type == "recreation_ground")
+				if (leisure_type == "playground" &&
+						!generation_mode_natural_land_cover(args.mode) && !splash_pad)
 					structures::playground::scatter_playgrounds(editor,
-							*area_without_holes, &road_mask, &building_footprints);
+							*area_without_holes, &road_mask, &building_footprints,
+							&bridge_surface, element.id, mapped_surface.value_or(SAND));
 				if (leisure_type == "pitch" || leisure_type == "track") {
 					const auto &vegetation = ground_decoration::loose_plant_blocks();
 					for (const auto &[x, z] : *area_without_holes) {

@@ -22,6 +22,8 @@ std::optional<std::pair<int, int>> read_spawn_xz(const std::filesystem::path &wo
 namespace arnis::map_item
 {
 int next_map_id(const std::filesystem::path &maps_dir);
+std::optional<int> begin_map_ids(
+		const std::filesystem::path &world_path, std::string *error = nullptr);
 bool set_map_counter(const std::filesystem::path &world_path, int last_id,
 		std::string *error = nullptr);
 }

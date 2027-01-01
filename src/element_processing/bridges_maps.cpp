@@ -28,6 +28,8 @@
 #include "bridge_decks.h"
 #include "highways.h"
 #include "rail_track.h"
+#include "road_markings.h"
+#include "public_space.h"
 
 namespace arnis::railways
 {
@@ -653,6 +655,69 @@ std::vector<std::pair<float, float>> leaving_dirs(
 	return result;
 }
 
+std::optional<std::pair<BridgeRampInfo::Fork, std::uint64_t>> ramp_fork_at(
+		const ProcessedWay &way, std::size_t start,
+		const std::vector<const ProcessedWay *> &others, double scale)
+{
+	const auto flow = [](const ProcessedWay &candidate,
+							  std::size_t edge) -> std::optional<int> {
+		const auto type = highways::surface_highway_type(candidate);
+		if (!type || !highways::is_carriageway(*type))
+			return std::nullopt;
+		const int sign = road_markings::oneway_sign(*type, candidate.tags);
+		if (sign == 0)
+			return std::nullopt;
+		return edge == 0 ? sign : -sign;
+	};
+	if (start >= way.nodes.size())
+		return std::nullopt;
+	const auto direction = flow(way, start);
+	const auto directions = leaving_dirs(way.nodes, start);
+	if (!direction || directions.empty())
+		return std::nullopt;
+	const auto [dx, dz] = directions.front();
+	const int half = highway_block_range(way, scale);
+	const float length = static_cast<float>(way_length_blocks(way));
+	std::optional<std::pair<BridgeRampInfo::Fork, std::uint64_t>> found;
+	for (const auto *other : others) {
+		if (!other || other->nodes.size() != 2 ||
+				!element_processing::public_space::at_grade(*other))
+			continue;
+		const auto &foot = way.nodes[start];
+		const std::size_t edge = static_cast<std::size_t>(
+				other->nodes[0].x != foot.x || other->nodes[0].z != foot.z);
+		const float other_length = static_cast<float>(way_length_blocks(*other));
+		const int other_half = highway_block_range(*other, scale);
+		const auto other_flow = flow(*other, edge);
+		if (other->nodes[edge].id != foot.id || !other_flow ||
+				*other_flow != *direction || other_length < length || other_half < half ||
+				other_length > length + static_cast<float>(half + 1) ||
+				other_length > 4.0f * static_cast<float>(2 * half + 1))
+			continue;
+		const auto arms = leaving_dirs(other->nodes, edge);
+		if (arms.empty())
+			continue;
+		const auto [ux, uz] = arms.front();
+		if (dx * ux + dz * uz < 0.5f ||
+				std::abs(dx * uz - dz * ux) * length < static_cast<float>(half + 1))
+			continue;
+		const float norm = std::hypot(ux - dx, uz - dz);
+		if (norm <= 0.0f)
+			continue;
+		BridgeRampInfo::Fork fork;
+		fork.foot = {foot.x, foot.z};
+		fork.normal = {(ux - dx) / norm, (uz - dz) / norm};
+		fork.ramp = {dx, dz};
+		fork.road = {ux, uz};
+		fork.length = length;
+		fork.half = static_cast<float>(other_half) + 0.5f;
+		if (found)
+			return std::nullopt; // Fork geometry must have one unambiguous arm.
+		found = std::pair{fork, other->id};
+	}
+	return found;
+}
+
 bool leaves_outside(const std::vector<std::pair<float, float>> &decks,
 		const std::vector<std::pair<float, float>> &roads)
 {
@@ -1062,6 +1127,44 @@ int BridgeMemberInfo::drive_y_at(std::size_t tds) const
 int BridgeRampInfo::y_at(std::size_t tds) const
 {
 	return ys.empty() ? 0 : ys[std::min(tds, ys.size() - 1)];
+}
+
+bool BridgeRampInfo::beside_road(int x, int z) const
+{
+	if (!fork)
+		return false;
+	const float dx = static_cast<float>(x - fork->foot.first);
+	const float dz = static_cast<float>(z - fork->foot.second);
+	const float along = dx * fork->road.first + dz * fork->road.second;
+	const float across = std::abs(dx * fork->road.second - dz * fork->road.first);
+	const float side = dx * fork->normal.first + dz * fork->normal.second;
+	const float ramp_distance = std::abs(dx * fork->ramp.second - dz * fork->ramp.first);
+	return along > 0.0f && along <= fork->length + fork->half && across <= fork->half &&
+		   side >= -0.5f && ramp_distance > 0.5f;
+}
+
+float BridgeRampInfo::rail_distance(int x, int z, float px, float pz, float full) const
+{
+	if (!fork)
+		return full;
+	const float dot = fork->normal.first * px + fork->normal.second * pz;
+	if (dot <= 0.0f)
+		return full;
+	const float dx = static_cast<float>(x - fork->foot.first);
+	const float dz = static_cast<float>(z - fork->foot.second);
+	const float side = dx * fork->normal.first + dz * fork->normal.second;
+	return std::clamp(-side / dot, 0.0f, full);
+}
+
+bool BridgeRampInfo::blocks_lane(int x, int z) const
+{
+	if (!fork)
+		return false;
+	const float dx = static_cast<float>(x - fork->foot.first);
+	const float dz = static_cast<float>(z - fork->foot.second);
+	const float across = std::abs(dx * fork->road.second - dz * fork->road.first);
+	const float ramp_distance = std::abs(dx * fork->ramp.second - dz * fork->ramp.first);
+	return across < 1.25f || ramp_distance < 1.25f;
 }
 
 BridgeStructureMap BridgeStructureMap::build(
@@ -2502,6 +2605,37 @@ BridgeStructureMap BridgeStructureMap::build(
 					static_cast<double>(y_end->second - y_start->second) * t));
 		}
 		result.ramps_.emplace(way->id, std::move(link));
+	}
+
+	// A one-way ramp can meet a same-flow road at an unambiguous short fork.
+	// Keep both arm IDs so car planning can center their lanes and follow the
+	// ramp all the way down to the shared foot instead of stopping above it.
+	for (const auto *way : other_highway_ways) {
+		const auto ramp = result.ramps_.find(way->id);
+		if (ramp == result.ramps_.end() || ramp->second.ys.size() < 2 ||
+				std::abs(ramp->second.ys.front() - ramp->second.ys.back()) < 2 ||
+				way->nodes.size() != 2)
+			continue;
+		const std::size_t start = static_cast<std::size_t>(
+				ramp->second.ys.back() < ramp->second.ys.front());
+		const auto &foot = way->nodes[start];
+		const std::pair<int, int> foot_xz{foot.x, foot.z};
+		if (node_to_bridge_indices.contains(foot_xz))
+			continue;
+		const auto attached = node_to_other_highways.find(foot_xz);
+		if (attached == node_to_other_highways.end())
+			continue;
+		std::vector<const ProcessedWay *> others;
+		for (const auto candidate_idx : attached->second) {
+			const auto *candidate = other_highway_ways[candidate_idx];
+			if (candidate->id != way->id && !result.ramps_.contains(candidate->id))
+				others.push_back(candidate);
+		}
+		if (const auto fork = ramp_fork_at(*way, start, others, scale)) {
+			ramp->second.fork = fork->first;
+			result.fork_arms_[way->id] = way->nodes[start].id;
+			result.fork_arms_[fork->second] = std::nullopt;
+		}
 	}
 
 	// Plan rail decks after road bridge profiles are resolved. This mirrors Rust's

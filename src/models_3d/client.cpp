@@ -1,10 +1,10 @@
 #include "client.h"
 
-#include "../../assets_root.h"
-#include "../../cache_root.h"
-#include "../../fm_tile_mirror.h"
-#include "../../net.h"
-#include "../../../../../../util/hashing.h"
+#include "../assets_root.h"
+#include "../cache_root.h"
+#include "../fm_tile_mirror.h"
+#include "../net.h"
+#include "util/hashing.h"
 
 #include <curl/curl.h>
 #include <nlohmann/json.hpp>

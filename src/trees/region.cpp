@@ -1625,6 +1625,7 @@ std::optional<SlotSelection> RegionSelector::pick_slot_impl(int x, int z, Habita
 			unsigned(land_cover::coord_hash(sx ^ 0x5bd1, sz ^ 0x9e37) % 4);
 	if (mapped_candidates && mapped_selection) {
 		mapped_candidates->selected = {sx, sz, index, rotation};
+		mapped_candidates->wanted_height = pick_height;
 		const auto by_standin_preference = [&](std::size_t a, std::size_t b) {
 			const int da = std::abs(data_->entries[a].schem->height - pick_height);
 			const int db = std::abs(data_->entries[b].schem->height - pick_height);

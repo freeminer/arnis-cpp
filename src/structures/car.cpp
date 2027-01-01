@@ -59,9 +59,9 @@ void place_car(WorldEditor &editor, int cx, int cz, int base_y, uint8_t rot_base
 		return;
 	if (h % 100 >= 50)
 		return;
-	if (editor.parked_car_models) {
-		highways::cars::place_parked_model(
-				editor, cx, base_y, cz, rot_base, h, max_height);
+	if (editor.car_network) {
+		editor.car_network->park(
+				editor, cx, base_y, cz, double(rot_base & 3u) * 90.0, h, max_height);
 		return;
 	}
 	const auto root = editor.get_schematic_asset_root().empty()
@@ -94,6 +94,12 @@ void place_vehicle(WorldEditor &editor, int cx, int cz, uint8_t rot_base, bool c
 {
 	if (!editor.place_prop(Prop::Car))
 		return;
+	if (!camper && editor.car_network) {
+		const int base_y = editor.get_absolute_y(cx, 1, cz);
+		editor.car_network->park(editor, cx, base_y, cz, double(rot_base & 3u) * 90.0, h,
+				std::numeric_limits<int>::max());
+		return;
+	}
 	// Rust keeps the camper/pickup/SUV/sedan indices stable when an asset is
 	// missing, so an unavailable selected model remains absent rather than
 	// changing every later deterministic vehicle choice.

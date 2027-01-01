@@ -670,7 +670,8 @@ void Tree::create_mapped(WorldEditor &editor, const Coord &pos,
 		const auto fit = std::find_if(offsets.begin(), offsets.end(), [&](const auto &d) {
 			const int x = pos.x + d.first, z = pos.z + d.second;
 			return editor.owns(x, z) && !editor.on_carriageway(x, z) &&
-				   (allow_on_paved || !editor.in_piste_aisle(x, z)) &&
+				   (allow_on_paved || (!editor.in_piste_aisle(x, z) &&
+											  !editor.in_raceway_runoff(x, z))) &&
 				   (allow_on_paved || !editor.in_door_way(x, z)) &&
 				   !(building_footprints && building_footprints->contains(x, z)) &&
 				   !(bridge_surface && bridge_surface->contains(x, z)) &&
@@ -794,6 +795,7 @@ std::vector<Block> Tree::get_structural_blocks()
 			// Stairs
 			OAK_STAIRS,
 			// Slabs
+			ANDESITE_SLAB,
 			OAK_SLAB,
 			STONE_BLOCK_SLAB,
 			STONE_BRICK_SLAB,
@@ -809,10 +811,17 @@ std::vector<Block> Tree::get_structural_blocks()
 			RAIL_NORTH_WEST,
 			RAIL_SOUTH_EAST,
 			RAIL_SOUTH_WEST,
-			// Doors and trapdoors
+			// Doors and trapdoors: preserve every supported half/state variant.
 			OAK_DOOR,
+			OAK_DOOR_UPPER,
 			DARK_OAK_DOOR_LOWER,
 			DARK_OAK_DOOR_UPPER,
+			SPRUCE_DOOR_LOWER,
+			SPRUCE_DOOR_UPPER,
+			BIRCH_DOOR,
+			IRON_DOOR,
+			CRIMSON_DOOR,
+			WAXED_EXPOSED_COPPER_DOOR,
 			OAK_TRAPDOOR,
 			// Ladders
 			LADDER,
@@ -843,8 +852,11 @@ std::vector<Block> Tree::get_functional_blocks()
 			// Pressure plates and signs
 			OAK_PRESSURE_PLATE,
 			SIGN,
+			REDSTONE_LAMP,
+			IRON_TRAPDOOR,
 			// Glass blocks (windows)
 			GLASS,
+			BLACK_STAINED_GLASS,
 			WHITE_STAINED_GLASS,
 			GRAY_STAINED_GLASS,
 			LIGHT_GRAY_STAINED_GLASS,
@@ -910,7 +922,8 @@ void Tree::create_of_type(WorldEditor &editor, const Coord &pos, TreeType tree_t
 		return;
 	if (!allow_on_paved && editor.surface_is_sealed(pos.x, pos.z))
 		return;
-	if (!allow_on_paved && editor.in_piste_aisle(pos.x, pos.z))
+	if (!allow_on_paved && (editor.in_piste_aisle(pos.x, pos.z) ||
+								   editor.in_raceway_runoff(pos.x, pos.z)))
 		return;
 	if (!allow_on_paved && editor.in_door_way(pos.x, pos.z))
 		return;

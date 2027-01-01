@@ -198,7 +198,7 @@ CountryStyle country_style(std::string_view country, decals::SignRegion region)
 			"TR", "RU", "UA", "LT", "DK", "FI", "CY"};
 	static constexpr std::string_view blue_motorways[]{"DE", "AT", "FR", "NL", "BE", "LU",
 			"ES", "PT", "GB", "IE", "PL", "SE", "NO", "HU", "EE", "LV", "BY", "IS", "AD",
-			"MC"};
+			"MC", "MT"};
 	if (std::find(std::begin(blue_motorways), std::end(blue_motorways), country) !=
 			std::end(blue_motorways))
 		out.motorway = decals::GuideTint::Blue;

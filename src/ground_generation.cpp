@@ -527,6 +527,66 @@ bool is_road_top(const WorldEditor &editor, int x, int z, Block block)
 				   editor.on_sett_street(x, z));
 }
 
+std::optional<int> road_face_level(
+		const WorldEditor &editor, int x, int y, int z, Block top)
+{
+	static constexpr std::array<std::pair<int, int>, 4> sides{
+			{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}};
+	const auto is_road_surface = [](Block block) {
+		return block.id() == GRAY_CONCRETE_POWDER.id() ||
+			   block.id() == CYAN_TERRACOTTA.id() || block.id() == WHITE_CONCRETE.id() ||
+			   block.id() == YELLOW_CONCRETE.id();
+	};
+	// This predicate intentionally excludes sunk-street masks and sett paving:
+	// Rust's retaining-face pass classifies only the actual road-top palette.
+	const bool road = is_road_surface(top);
+	if (!road && top != GRASS_BLOCK && top != PODZOL && top != COARSE_DIRT &&
+			top != DIRT && top != MOSS_BLOCK)
+		return std::nullopt;
+	if (editor.on_carriageway(x, z) != road)
+		return std::nullopt;
+	std::optional<int> result;
+	for (const auto &[dx, dz] : sides) {
+		const int bx = x + dx, bz = z + dz;
+		if (!editor.in_bounds(bx, bz) || editor.on_carriageway(bx, bz) == road)
+			continue;
+		const int low = editor.get_ground_level(bx, bz);
+		if (y - low < 2 || y - low > 6)
+			continue;
+		if (road) {
+			if (editor.is_mapped_water(bx, bz) ||
+					editor.check_for_block_type_absolute(bx, low, bz, WATER))
+				continue;
+		} else if (!editor.was_road_top(bx, low, bz) && !([&] {
+					   const auto block = editor.get_block_absolute(bx, low, bz);
+					   return block && is_road_surface(*block);
+				   })()) {
+			continue;
+		}
+		const bool continues =
+				std::any_of(sides.begin(), sides.end(), [&](const auto &side) {
+					for (int along = -1; along <= 1; ++along) {
+						const int ax = x + side.first * dz + along * dx;
+						const int az = z + side.second * dx + along * dz;
+						const int cx = ax + dx, cz = az + dz;
+						if (!editor.in_bounds(ax, az) || !editor.in_bounds(cx, cz) ||
+								editor.on_carriageway(ax, az) != road ||
+								editor.on_carriageway(cx, cz) == road)
+							continue;
+						const int high = editor.get_ground_level(ax, az);
+						const int lower = editor.get_ground_level(cx, cz);
+						if (std::abs(high - y) <= 1 && std::abs(lower - low) <= 1 &&
+								(high - lower >= 2 && high - lower <= 6))
+							return true;
+					}
+					return false;
+				});
+		if (continues && (!result || low < *result))
+			result = low;
+	}
+	return result;
+}
+
 bool is_street_surface(WorldEditor &editor, int x, int y, int z)
 {
 	if (editor.on_sunk_street(x, z) || editor.was_road_top(x, y, z))
@@ -1348,13 +1408,17 @@ void clear_road_vegetation(WorldEditor &editor, int x, int y, int z)
 	const auto &loose_plants = ground_decoration::loose_plant_blocks();
 	const auto &wood = ground_decoration::wood_blocks();
 	const auto &stacked = ground_decoration::stacked_plant_parts();
+	static const std::vector<Block> raceway_grass{
+			GRASS, TALL_GRASS_BOTTOM, FERN, LARGE_FERN_LOWER};
 	const bool surface = editor.check_for_block_absolute(x, y, z, stray_surface);
 	const bool under_wood = editor.check_for_block_absolute(x, y + 2, z, wood);
+	const bool mown_raceway = editor.in_raceway_runoff(x, z) &&
+							  editor.check_for_block_absolute(x, y + 1, z, raceway_grass);
 	// A mapped hedge on paving is a barrier, not stray vegetation. The Rust
 	// post-pass keeps these columns intact after the barrier processor registers them.
 	if (editor.is_hedge(x, z) ||
 			!editor.check_for_block_absolute(x, y + 1, z, loose_plants) ||
-			(!surface && !under_wood))
+			(!mown_raceway && !surface && !under_wood))
 		return;
 	editor.clear_block_absolute(x, y + 1, z);
 	for (int yy = y + 2; yy <= y + 3; ++yy) {
@@ -1762,7 +1826,7 @@ void generate_ground_region(WorldEditor &editor, const Args &args, const XZBBox 
 						int water_y = 0;
 						// Match Rust: body-specific terrain palettes do not suppress
 						// mapped/neighbor water reconstruction on Moon or Mars.
-						if (esa_water && !steep_override) {
+						if (esa_water && !steep_override && !editor.in_fountain(x, z)) {
 							water_y = editor.get_water_level(x, z);
 							if (ground_y <= water_y) {
 								place_esa_water = true;
@@ -1978,6 +2042,12 @@ void generate_ground_region(WorldEditor &editor, const Args &args, const XZBBox 
 								surface = SNOW_BLOCK;
 							if (piste)
 								surface = SNOW_BLOCK;
+							if (surface == GRASS_BLOCK && editor.in_pit_apron(x, z) &&
+									!survey_owned && !editor.is_barrier(x, z) &&
+									!editor.on_mapped_path(x, z) &&
+									!editor.surface_is_sealed(x, z) &&
+									!building_footprints.contains(x, z))
+								surface = SMOOTH_STONE;
 							const bool garden_laid =
 									gardened && surface != SNOW_BLOCK &&
 									(steep_override || !editor.block_exists_absolute(
@@ -2108,6 +2178,25 @@ void generate_ground_region(WorldEditor &editor, const Args &args, const XZBBox 
 								if (y_max > world_editor::min_y()) {
 									const int y_min = std::max(
 											ground_y - depth, world_editor::min_y() + 1);
+									if (depth >= 3 && climate_under == DIRT &&
+											!planetary &&
+											!building_footprints.contains(x, z) &&
+											!(bridge_surface &&
+													bridge_surface->contains(x, z)) &&
+											!(tunnel_footprint &&
+													tunnel_footprint->contains(x, z)) &&
+											street_shift == 0) {
+										if (const auto low = road_face_level(
+													editor, x, ground_y, z, surface)) {
+											const Block masonry =
+													rock == terrain_surface::Rock::Red
+															? RED_SANDSTONE
+															: STONE_BRICKS;
+											editor.fill_column_absolute(masonry, x, z,
+													std::max(*low + 1, y_min), y_max,
+													true);
+										}
+									}
 									if (terrain_enabled && !planetary &&
 											slope > slope_t27 &&
 											climate_under ==

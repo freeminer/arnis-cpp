@@ -3,7 +3,10 @@
 #include <cstdint>
 #include <array>
 #include <optional>
+#include <memory>
+#include <mutex>
 #include <utility>
+#include <unordered_map>
 #include <vector>
 
 #include "../block_definitions.h"
@@ -56,6 +59,32 @@ struct RoofDeck
 	std::size_t count_at_least(int min_edge) const;
 	std::vector<std::pair<int, int>> cells_at_least(int min_edge) const;
 	std::pair<int, int> heart() const;
+};
+
+// Shared OSM rooftop fixture requests. Tile workers record roof decks as they
+// draw buildings, then mapped helipads query the registered deck instead of
+// being painted at terrain level.
+class MappedRoofs
+{
+public:
+	static std::shared_ptr<MappedRoofs> collect(
+			const std::vector<ProcessedElement> &elements);
+	std::optional<std::pair<int, Block>> surface(int x, int z) const;
+	std::optional<std::pair<int, Block>> solar_surface(std::uint64_t id) const;
+	void record(const std::vector<std::pair<int, int>> &cells, int y,
+			const WorldEditor &editor);
+
+private:
+	struct Site
+	{
+		int x{}, z{};
+		std::uint64_t id{};
+		bool solar{};
+	};
+	mutable std::mutex mutex;
+	std::vector<Site> helipads;
+	std::unordered_map<std::uint64_t, std::pair<int, Block>> decks;
+	std::unordered_map<std::uint64_t, std::pair<int, Block>> solar_decks;
 };
 
 struct RooftopBrief

@@ -55,16 +55,23 @@ void generate_tourisms(WorldEditor &editor, const ProcessedNode &element,
 			if (it_info != element.tags.end()) {
 				const std::string &info_type = it_info->second;
 				if (info_type != "office" && info_type != "visitor_centre") {
+					const int abs_y = editor.get_absolute_y(x, 2, z);
+					if (editor.in_door_way(x, z) ||
+							editor.cell_has_frame(x, abs_y - 1, z) ||
+							editor.cell_has_frame(x, abs_y, z) ||
+							!editor.cell_open_at(x, abs_y - 1, z) ||
+							!editor.cell_open_at(x, abs_y, z))
+						return;
 					// Try to generate information board with decal first
 					if (signage::generate_information_board(editor, element, road_mask)) {
 						return;
 					}
 					// Fallback: simple banner board if decal unavailable
+					editor.set_block(COBBLESTONE_WALL, x, 1, z, std::nullopt,
+							std::vector<Block>{});
 					editor.set_block(
-							COBBLESTONE_WALL, x, 1, z, std::nullopt, std::nullopt);
-					editor.set_block(OAK_PLANKS, x, 2, z, std::nullopt, std::nullopt);
+							OAK_PLANKS, x, 2, z, std::nullopt, std::vector<Block>{});
 
-					const int abs_y = editor.get_ground_level(x, z) + 2;
 					const std::vector<std::pair<std::string, std::string>> info_patterns =
 							{
 									{"blue", "minecraft:stripe_left"},
@@ -80,8 +87,12 @@ void generate_tourisms(WorldEditor &editor, const ProcessedNode &element,
 							{-1, 0, "west"},
 					};
 					for (const auto &[dx, dz, facing] : banner_faces) {
-						editor.place_wall_banner(
-								x + dx, abs_y, z + dz, facing, info_patterns);
+						const int bx = x + dx, bz = z + dz;
+						if (editor.get_block_absolute(bx, abs_y, bz) ||
+								editor.in_door_way(bx, bz) ||
+								editor.cell_has_frame(bx, abs_y, bz))
+							continue;
+						editor.place_wall_banner(bx, abs_y, bz, facing, info_patterns);
 					}
 				}
 			}

@@ -11,13 +11,13 @@
 #include "../../map_transformation/rotate/rotator.h"
 #include "../../projection/projection_spec.h"
 #include "../voxelize.h"
-#include "gate.h"
-#include "materials.h"
+#include "../gate.h"
+#include "../materials.h"
 #include "../../osm_parser.h"
 #include "../../net.h"
 #include "../../../../fm_model_footprint.h"
 #include "../../../../arnis_world_editor.h"
-#include "../../../../../../util/hashing.h"
+#include "util/hashing.h"
 
 #include <nlohmann/json.hpp>
 

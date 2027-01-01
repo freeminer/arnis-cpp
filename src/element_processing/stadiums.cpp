@@ -106,6 +106,19 @@ bool tags_are_plain_building(const tags_t &tags)
 		   !tags.contains("building:part");
 }
 
+bool mapped_area(const Candidate &candidate)
+{
+	if (tag(candidate.tags(), "area") == "no")
+		return false;
+	if (candidate.element->is_way()) {
+		const auto &nodes = candidate.element->as_way().nodes;
+		return nodes.size() >= 4 && nodes.front().x == nodes.back().x &&
+			   nodes.front().z == nodes.back().z;
+	}
+	return candidate.element->is_relation() &&
+		   tag(candidate.tags(), "type") == "multipolygon";
+}
+
 std::optional<Bbox> quick_bbox(const ProcessedElement &element)
 {
 	std::optional<Bbox> bounds;
@@ -411,8 +424,14 @@ std::optional<Planned> plan_venue(const Candidate &outline,
 {
 	const auto &tags = outline.tags();
 	const auto building = tag(tags, "building");
+	// A mapped building=yes ring can describe the stands around an open pitch.
+	// Solid halls and domes remain ordinary buildings.
+	const bool generic_ring = building == "yes" && is_venue(tags) &&
+							  outline.shape.has_hole && !is_indoor(tags) &&
+							  tag(tags, "roof:shape") != "dome";
 	const bool outline_is_stand =
-			building && (*building == "stadium" || *building == "grandstand");
+			generic_ring ||
+			(building && (*building == "stadium" || *building == "grandstand"));
 	if (building && *building != "no" && !outline_is_stand)
 		return std::nullopt;
 	const bool hall_tags = (tag(tags, "roof:shape") && tag(tags, "roof:shape") != "no") ||
@@ -433,16 +452,23 @@ std::optional<Planned> plan_venue(const Candidate &outline,
 			return std::nullopt;
 	std::vector<const Candidate *> inner_fields, inner_stands;
 	for (const auto &field : fields)
-		if (within(field))
+		if (within(field) && (!generic_ring || mapped_area(field)))
 			inner_fields.push_back(&field);
 	for (const auto &stand : stands)
 		if (stand.key() != outline.key() && !contains_key(claimed, stand.key()) &&
 				within(stand))
 			inner_stands.push_back(&stand);
 	auto sport = sport_of(tags);
+	const auto *primary_field = main_field(inner_fields);
+	const auto field_sport =
+			primary_field ? sport_of(primary_field->tags()) : std::nullopt;
 	if (!sport)
-		if (const auto *field = main_field(inner_fields))
-			sport = sport_of(field->tags());
+		sport = field_sport;
+	if (generic_ring &&
+			(!primary_field || tag(primary_field->tags(), "leisure") != "pitch" ||
+					is_building(primary_field->tags()) || sport == Sport::Indoor ||
+					field_sport == Sport::Indoor))
+		return std::nullopt;
 	const bool has_field = !inner_fields.empty();
 	if (outline_is_stand && !has_field && !outline.shape.has_hole)
 		return std::nullopt;
@@ -473,7 +499,8 @@ std::optional<Planned> plan_venue(const Candidate &outline,
 			std::any_of(stand.begin(), stand.end(), [](bool v) { return v; });
 	for (const auto &o : others)
 		if (within(o) && !contains_key(claimed, o.key()) &&
-				tags_are_plain_building(o.tags()))
+				(tags_are_plain_building(o.tags()) ||
+						(generic_ring && is_roofish(o.tags()))))
 			rasterize(grid, o.shape, keep_out);
 	const auto venue_cells = static_cast<std::size_t>(
 			std::count(venue_mask.begin(), venue_mask.end(), true));
@@ -528,6 +555,24 @@ std::optional<Planned> plan_venue(const Candidate &outline,
 			field_dist, std::move(synth_field), others, claimed, input);
 	if (!venue)
 		return std::nullopt;
+	if (generic_ring && inner_fields.size() == 1 && primary_field &&
+			tag(primary_field->tags(), "leisure") == "pitch" &&
+			(field_sport == Sport::Soccer || field_sport == Sport::AmericanFootball ||
+					field_sport == Sport::Rugby)) {
+		static constexpr std::string_view grade_keys[]{
+				"layer", "level", "location", "min_height", "bridge", "tunnel"};
+		const bool has_grade = std::any_of(
+				std::begin(grade_keys), std::end(grade_keys), [&](std::string_view key) {
+					return primary_field->tags().contains(std::string(key));
+				});
+		bool whole_field_at_grade = true;
+		for (std::size_t i = 0; i < field.size(); ++i)
+			if (field[i] && (!venue_mask[i] || keep_out[i])) {
+				whole_field_at_grade = false;
+				break;
+			}
+		venue->level_pitch = !has_grade && whole_field_at_grade;
+	}
 	Planned result{std::move(*venue), {}, {}};
 	for (const auto *s : stand_elems)
 		result.suppress.push_back(s->key());
@@ -1349,6 +1394,82 @@ std::vector<std::vector<std::pair<int, int>>> StadiumPlan::placement_regions() c
 		regions.push_back(std::move(keys));
 	}
 	return regions;
+}
+
+PitchLevels StadiumPlan::pitch_levels(const ::arnis::world_editor::WorldEditor &editor,
+		const std::function<bool(int, int)> &blocked) const
+{
+	PitchLevels result;
+	for (const auto &venue : venues) {
+		if (!venue.level_pitch)
+			continue;
+		int low = std::numeric_limits<int>::max();
+		int high = std::numeric_limits<int>::min();
+		for (std::size_t i = 0; i < venue.field.size(); ++i) {
+			if (!venue.field[i])
+				continue;
+			const auto [x, z] = venue.grid.coordinate(i);
+			bool interior = true;
+			for (int dz = -1; dz <= 1 && interior; ++dz)
+				for (int dx = -1; dx <= 1; ++dx) {
+					const auto neighbor = venue.grid.index(x + dx, z + dz);
+					if (!neighbor || !venue.field[*neighbor]) {
+						interior = false;
+						break;
+					}
+				}
+			if (!editor.in_bounds(x, z) || (blocked && blocked(x, z)) ||
+					editor.water_at(x, z) ||
+					(interior && editor.on_wall_footprint(x, z)) ||
+					editor.in_drawn(x, z)) {
+				low = std::numeric_limits<int>::max();
+				break;
+			}
+			const int y = editor.get_ground_level(x, z);
+			low = std::min(low, y);
+			high = std::max(high, y);
+			if (high - low > 2) {
+				low = std::numeric_limits<int>::max();
+				break;
+			}
+		}
+		if (low == std::numeric_limits<int>::max() || high <= low)
+			continue;
+		std::vector<int> samples;
+		const auto step = std::max<std::size_t>(venue.grid.size() / 4000, 1);
+		for (std::size_t i = 0; i < venue.field.size(); i += step)
+			if (venue.field[i]) {
+				const auto [x, z] = venue.grid.coordinate(i);
+				samples.push_back(editor.get_ground_level(x, z));
+			}
+		if (samples.empty())
+			samples.push_back(
+					editor.get_ground_level(static_cast<int>(venue.centre.first),
+							static_cast<int>(venue.centre.second)));
+		std::sort(samples.begin(), samples.end());
+		int level = samples[samples.size() / 2];
+		if (high - low == 2)
+			level = low + 1;
+		else
+			level = std::clamp(level, low, high);
+		result.levels.emplace_back(&venue, level);
+	}
+	return result;
+}
+
+void PitchLevels::register_surface(::arnis::world_editor::WorldEditor &editor) const
+{
+	for (const auto &[venue, level] : levels) {
+		if (!venue)
+			continue;
+		for (std::size_t i = 0; i < venue->field.size(); ++i) {
+			if (!venue->field[i])
+				continue;
+			const auto [x, z] = venue->grid.coordinate(i);
+			if (editor.in_bounds(x, z) && editor.get_ground_level(x, z) != level)
+				editor.register_road_surface_y(x, z, level);
+		}
+	}
 }
 
 void place_venue(::arnis::world_editor::WorldEditor &, const Venue &);

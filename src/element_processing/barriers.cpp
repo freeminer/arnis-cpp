@@ -614,9 +614,9 @@ BarrierStyle barrier_style(const tags_t &tags)
 	} else if (type == "fence") {
 		if (one_of(fence, {"railing", "krest", "wire", "barbed_wire", "electric"}))
 			set(block_definitions::IRON_BARS, 1);
-		else if (one_of(fence,
-						 {"chain_link", "metal", "bars", "metal_bars", "steel", "iron",
-								 "wrought_iron", "wire_mesh", "mesh", "net", "security"}))
+		else if (one_of(fence, {"chain_link", "metal", "bars", "metal_bars", "iron_bars",
+									   "steel", "iron", "wrought_iron", "wire_mesh",
+									   "mesh", "net", "security"}))
 			set(block_definitions::IRON_BARS, 2);
 		else if (one_of(fence,
 						 {"slatted", "paling", "picket", "split_rail", "post_and_rail",
@@ -659,7 +659,7 @@ BarrierStyle barrier_style(const tags_t &tags)
 			set(block_definitions::STONE_BRICK_WALL, 2);
 	} else if (type == "retaining_wall") {
 		set(block_definitions::STONE_BRICK_WALL, 1);
-	} else if (one_of(type, {"guard_rail", "handrail", "cable_barrier"})) {
+	} else if (one_of(type, {"guard_rail", "handrail", "railing", "cable_barrier"})) {
 		set(block_definitions::IRON_BARS, 1);
 	} else if (type == "jersey_barrier") {
 		set(block_definitions::LIGHT_GRAY_CONCRETE, 1);
@@ -1084,6 +1084,7 @@ void generate_barriers(world_editor::WorldEditor &editor, const ProcessedElement
 			height = std::max(1, rust_round_i32(*tagged_height * height_scale) - lift);
 	}
 	const bool hedge = style.material == block_definitions::OAK_LEAVES;
+	const bool chain = lift == 0 && height == 1 && way.tags.get("barrier") == "chain";
 	const bool joined =
 			connected_blocks::is_connectable(editor, style.material) && !style.spaced;
 	const bool masonry = !hedge && style.material != block_definitions::OAK_LOG &&
@@ -1155,8 +1156,8 @@ void generate_barriers(world_editor::WorldEditor &editor, const ProcessedElement
 			return 1;
 		return 0;
 	};
-	const auto runs =
-			lay_out_barrier(trace, std::move(spots), style.spaced, joined, cost);
+	const auto runs = lay_out_barrier(
+			trace, std::move(spots), style.spaced && !chain, joined, cost);
 	std::set<std::pair<int, int>> standing;
 	for (const auto &run : runs)
 		for (const auto &post : run)
@@ -1192,6 +1193,67 @@ void generate_barriers(world_editor::WorldEditor &editor, const ProcessedElement
 			for (const auto &post : run)
 				cells.emplace_back(post.x, post.z);
 			bases = barrier_bases(editor, bridge_surface, cells);
+		}
+		if (chain) {
+			// Chain links span only a straight, level run of standing posts. Avoid
+			// overwriting gates, door frames, road clearances, or existing nodes.
+			for (std::size_t i = 0; i < run.size(); ++i) {
+				if (!bases[i])
+					continue;
+				const auto &post = run[i];
+				if (editor.cell_has_frame(post.x, *bases[i] + 1, post.z) ||
+						editor.in_door_way(post.x, post.z) ||
+						(!post.gate && cost(post.x, post.z) != 0))
+					bases[i].reset();
+			}
+			Block anchor = block_definitions::POLISHED_ANDESITE;
+			if (style.material == block_definitions::OAK_FENCE)
+				anchor = block_definitions::OAK_LOG;
+			else if (style.material == block_definitions::POLISHED_DEEPSLATE_WALL)
+				anchor = block_definitions::POLISHED_DEEPSLATE;
+			else if (style.material == block_definitions::DIORITE_WALL)
+				anchor = block_definitions::POLISHED_DIORITE;
+			else if (style.material == block_definitions::STONE_BRICK_WALL)
+				anchor = block_definitions::STONE_BRICKS;
+			for (std::size_t i = 0; i + 2 < run.size(); i += 4) {
+				if (!bases[i])
+					continue;
+				const auto span_end = std::min(run.size(), i + 5);
+				const auto &start = run[i];
+				const int dx = run[i + 1].x - start.x;
+				const int dz = run[i + 1].z - start.z;
+				if (!((std::abs(dx) == 1 && dz == 0) || (std::abs(dz) == 1 && dx == 0)))
+					continue;
+				bool valid = true;
+				for (std::size_t j = i; j < span_end; ++j) {
+					const bool end = j == i || j + 1 == span_end;
+					const auto &p = run[j];
+					if (p.gate || bases[j] != bases[i] ||
+							p.x != start.x + dx * static_cast<int>(j - i) ||
+							p.z != start.z + dz * static_cast<int>(j - i) ||
+							!editor.in_bounds(p.x, p.z)) {
+						valid = false;
+						break;
+					}
+					const auto existing =
+							editor.get_block_absolute(p.x, *bases[i] + 1, p.z);
+					if (existing && (!end || *existing != anchor)) {
+						valid = false;
+						break;
+					}
+				}
+				if (!valid)
+					continue;
+				const Block link =
+						dx != 0 ? block_definitions::CHAIN_X : block_definitions::CHAIN_Z;
+				for (std::size_t j = i; j < span_end; ++j) {
+					const auto &p = run[j];
+					const bool end = j == i || j + 1 == span_end;
+					editor.set_block_absolute(
+							end ? anchor : link, p.x, *bases[i] + 1, p.z);
+					editor.register_barrier(p.x, p.z);
+				}
+			}
 		}
 		std::vector<int> raised(run.size(), 0);
 		if (steps) {
@@ -1229,7 +1291,7 @@ void generate_barriers(world_editor::WorldEditor &editor, const ProcessedElement
 				if (even[i] && bases[i])
 					raised[i] = std::clamp(*even[i] - *bases[i], 0, 1);
 		}
-		for (std::size_t i = 0; i < run.size(); ++i) {
+		for (std::size_t i = 0; i < run.size(); i += chain ? 2 : 1) {
 			if (!bases[i])
 				continue;
 			if (run[i].gate)

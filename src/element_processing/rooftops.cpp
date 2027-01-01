@@ -1,6 +1,8 @@
 #include "rooftops.h"
 
 #include "connected_blocks.h"
+#include "power.h"
+#include "../tile.h"
 
 #include <algorithm>
 #include <array>
@@ -15,6 +17,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <mutex>
 
 #include "../deterministic_rng.h"
 
@@ -22,6 +25,33 @@ namespace arnis::buildings::rooftops
 {
 namespace
 {
+std::uint64_t mapped_roof_key(int x, int z)
+{
+	return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(x)) << 32) |
+		   static_cast<std::uint32_t>(z);
+}
+
+std::optional<std::pair<int, int>> mapped_fixture_center(const ProcessedWay &way)
+{
+	if (way.nodes.size() < 4 || way.nodes.front().x != way.nodes.back().x ||
+			way.nodes.front().z != way.nodes.back().z)
+		return std::nullopt;
+	int min_x = way.nodes.front().x, max_x = min_x;
+	int min_z = way.nodes.front().z, max_z = min_z;
+	for (const auto &node : way.nodes) {
+		min_x = std::min(min_x, node.x);
+		max_x = std::max(max_x, node.x);
+		min_z = std::min(min_z, node.z);
+		max_z = std::max(max_z, node.z);
+	}
+	if (max_x - min_x < 2 || max_z - min_z < 2 ||
+			static_cast<std::int64_t>(max_x - min_x + 1) * (max_z - min_z + 1) >
+					static_cast<std::int64_t>(DEFAULT_TILE_SIZE) * DEFAULT_TILE_SIZE)
+		return std::nullopt;
+	return std::pair{static_cast<int>(std::lround((min_x + max_x) / 2.0)),
+			static_cast<int>(std::lround((min_z + max_z) / 2.0))};
+}
+
 using Family = std::vector<Block>;
 
 bool is_glass_block(const Block &block)
@@ -608,6 +638,82 @@ std::size_t lay_row(RoofDeck &deck, std::pair<int, int> start,
 }
 
 } // namespace
+
+std::shared_ptr<MappedRoofs> MappedRoofs::collect(
+		const std::vector<ProcessedElement> &elements)
+{
+	auto result = std::make_shared<MappedRoofs>();
+	for (const auto &element : elements) {
+		const auto &tags = element.tags();
+		if (tags.contains("building") || tags.contains("building:part"))
+			continue;
+		const auto location = tags.get("location");
+		const bool solar = power::rooftop_solar(tags);
+		const bool helipad =
+				tags.get("aeroway") == "helipad" &&
+				(location.empty() || location == "roof" || location == "rooftop");
+		if (!solar && !helipad)
+			continue;
+		if (element.is_node()) {
+			const auto &node = element.as_node();
+			if (helipad)
+				result->helipads.push_back({node.x, node.z, node.id, false});
+		} else if (element.is_way()) {
+			if (const auto center = mapped_fixture_center(element.as_way()))
+				result->helipads.push_back(
+						{center->first, center->second, element.id(), solar});
+		}
+	}
+	std::sort(result->helipads.begin(), result->helipads.end(),
+			[](const Site &a, const Site &b) {
+				return std::pair{a.x, a.z} < std::pair{b.x, b.z};
+			});
+	result->helipads.erase(std::unique(result->helipads.begin(), result->helipads.end(),
+								   [](const Site &a, const Site &b) {
+									   return a.x == b.x && a.z == b.z && a.id == b.id &&
+											  a.solar == b.solar;
+								   }),
+			result->helipads.end());
+	return result;
+}
+
+std::optional<std::pair<int, Block>> MappedRoofs::solar_surface(std::uint64_t id) const
+{
+	std::lock_guard lock(mutex);
+	const auto it = solar_decks.find(id);
+	return it == solar_decks.end() ? std::nullopt
+								   : std::optional<std::pair<int, Block>>(it->second);
+}
+
+std::optional<std::pair<int, Block>> MappedRoofs::surface(int x, int z) const
+{
+	std::lock_guard lock(mutex);
+	const auto it = decks.find(mapped_roof_key(x, z));
+	return it == decks.end() ? std::nullopt
+							 : std::optional<std::pair<int, Block>>(it->second);
+}
+
+void MappedRoofs::record(
+		const std::vector<std::pair<int, int>> &cells, int y, const WorldEditor &editor)
+{
+	if (cells.empty())
+		return;
+	std::lock_guard lock(mutex);
+	for (const auto &site : helipads) {
+		if (std::find(cells.begin(), cells.end(), std::pair{site.x, site.z}) !=
+				cells.end()) {
+			const auto block = editor.get_block_absolute(site.x, y, site.z);
+			if (!block || is_glass_block(*block) ||
+					!connected_blocks::whole_block(*block, editor))
+				continue;
+			auto &target = site.solar ? solar_decks : decks;
+			const auto key = site.solar ? site.id : mapped_roof_key(site.x, site.z);
+			auto [it, inserted] = target.try_emplace(key, y, *block);
+			if (!inserted && it->second.first < y)
+				it->second = {y, *block};
+		}
+	}
+}
 
 std::uint64_t hash2(std::uint64_t seed, std::int32_t a, std::int32_t b)
 {

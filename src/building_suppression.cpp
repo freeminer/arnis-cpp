@@ -973,6 +973,23 @@ PreparedBuildingData prepare_building_data(const std::vector<ProcessedElement> &
 			if (value)
 				delta.emplace("arnis:outline:" + std::string(key), *value);
 		}
+		if (kind && (*kind == "church" || *kind == "cathedral" || *kind == "chapel")) {
+			for (const auto *set : sets) {
+				const auto height =
+						mapillary::geodesy::parse_length_m(set->get("height"));
+				const auto rise =
+						mapillary::geodesy::parse_length_m(set->get("roof:height"));
+				if (height && rise && std::isfinite(*height) &&
+						std::abs(*height) <= 1000.0 && *rise > 0.0 && *rise <= 1000.0 &&
+						*height - *rise > 0.0) {
+					std::ostringstream eaves;
+					eaves.precision(12);
+					eaves << (*height - *rise);
+					delta.emplace("arnis:outline:nave_eaves", eaves.str());
+					break;
+				}
+			}
+		}
 		for (const auto key : fabric_keys)
 			if (const auto *value = first(key))
 				delta.emplace(std::string(key), *value);
@@ -998,14 +1015,20 @@ PreparedBuildingData prepare_building_data(const std::vector<ProcessedElement> &
 					delta.emplace(std::string(key), *value);
 		const tags_t *colour_set = nullptr;
 		for (const auto *set : sets)
-			if (any_nonempty(*set, colour_keys)) {
+			if (any_nonempty(*set, colour_keys) ||
+					(set->contains("building:facade:colour") &&
+							!set->contains("colour"))) {
 				colour_set = set;
 				break;
 			}
-		if (colour_set)
+		if (colour_set) {
 			for (const auto key : colour_keys)
 				if (const auto *value = tag_value(*colour_set, key))
 					delta.emplace(std::string(key), *value);
+			if (!delta.contains("building:colour") && !colour_set->contains("colour"))
+				if (const auto *value = tag_value(*colour_set, "building:facade:colour"))
+					delta.emplace("building:colour", *value);
+		}
 		return std::pair{std::move(delta), glass};
 	};
 	std::unordered_map<std::uint64_t, tags_t> inherited_by_group;
@@ -1120,10 +1143,23 @@ void apply_part_inheritance(
 			if (found != prepared.inherited_relation_tags.end())
 				inherited = &found->second;
 		}
-		if (!inherited)
+		if (!element.is_way() && !element.is_relation())
 			continue;
 		auto &tags =
 				element.is_way() ? element.as_way().tags : element.as_relation().tags;
+		const bool building_element =
+				tags.contains("building") || tags.contains("building:part") ||
+				(element.is_relation() && tags.get("type") == "building");
+		if (building_element && !tags.contains("building:colour") &&
+				!tags.contains("colour")) {
+			if (const auto found = tags.find("building:facade:colour");
+					found != tags.end()) {
+				tags.emplace("building:colour", found->second);
+				tags.erase(found);
+			}
+		}
+		if (!inherited)
+			continue;
 		for (const auto &[key, value] : *inherited)
 			tags.insert_or_assign(key, value);
 	}
@@ -1256,8 +1292,7 @@ void lower_outlines_under_parts(
 		const auto candidates = by_group.find(osm_parser::group_key(group->second));
 		if (candidates == by_group.end() || candidates->second.empty())
 			continue;
-		const auto part_kind = way->tags.get("building:part");
-		if (part_kind == "roof" || part_kind == "canopy")
+		if (osm_parser::open_roof_part(way->tags))
 			continue;
 		auto ring = geo_ring(*way);
 		const auto area = ring_area(ring);

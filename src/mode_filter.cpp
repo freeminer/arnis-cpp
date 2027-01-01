@@ -69,11 +69,21 @@ bool blueprint_feature(const ProcessedElement &element)
 bool building_element(const ProcessedElement &element)
 {
 	const auto &tags = element.tags();
+	if (tags.contains("building") || tags.contains("building:part"))
+		return true;
 	if (element.is_node())
 		return tags.contains("door") || tags.contains("entrance");
-	return tags.contains("building") || tags.contains("building:part") ||
-		   tags.get("type") == "building";
+	return tags.get("type") == "building";
 }
+}
+
+bool is_building_element(const std::string &kind, const tags_t &tags)
+{
+	if (tags.contains("building") || tags.contains("building:part"))
+		return true;
+	if (kind == "node")
+		return tags.contains("door") || tags.contains("entrance");
+	return tags.get("type") == "building";
 }
 
 void retain_for_mode(

@@ -1190,6 +1190,8 @@ void carve_lc_water_region(WorldEditor &editor, const BigWaterField &bwf,
 		return;
 	for (int z = z0; z <= z1; ++z)
 		for (int x = x0; x <= x1; ++x) {
+			if (editor.in_fountain(x, z))
+				continue;
 			const bool lc_water = editor.is_lc_water(x, z);
 			const bool river = bwf.is_river(x, z);
 			if (!lc_water && !river)
@@ -1243,7 +1245,8 @@ void carve_lc_water_region(WorldEditor &editor, const BigWaterField &bwf,
 	const std::vector<Block> water{WATER};
 	for (int z = min_z; z <= max_z; ++z) {
 		for (int x = min_x; x <= max_x; ++x) {
-			if (!bwf.is_river(x, z) || editor.is_lc_water(x, z))
+			if (editor.in_fountain(x, z) || !bwf.is_river(x, z) ||
+					editor.is_lc_water(x, z))
 				continue;
 			const auto point = editor.ground_point(x, z);
 			const int ground_y = editor.get_ground_level(x, z);

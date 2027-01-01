@@ -10,7 +10,7 @@
 #include "fm_tile_mirror.h"
 #include "net.h"
 #include "coordinate_system/geographic/llbbox.h"
-#include "models_3d/catalogue/index.h"
+#include "models_3d/index.h"
 #include "overture/pmtiles.h"
 #include "retrieve_data.h"
 #include "../../../../util/hashing.h"
@@ -2202,7 +2202,8 @@ std::vector<std::string_view> apply_record(const Json &record, tags_t &tags,
 		}
 		if (auto rgb = string(*wall_it, "rgb");
 				rgb && !part_walls && !tags.contains("building:colour") &&
-				!tags.contains("colour") && color_text_to_rgb_tuple(*rgb))
+				!tags.contains("building:facade:colour") && !tags.contains("colour") &&
+				color_text_to_rgb_tuple(*rgb))
 			put_if_open(tags, written, "building:colour", *rgb, map_stage, all_stages);
 	}
 	const auto roof_material = roof.find("material");

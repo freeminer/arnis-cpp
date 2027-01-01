@@ -2,6 +2,7 @@
 #include "world_utils.h"
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <limits>
 #include <zlib.h>
 
@@ -107,6 +108,61 @@ int next_map_id(const std::filesystem::path &maps_dir)
 									 ? *highest
 									 : std::max(*highest + 1, FIRST_MAP_ID))
 				   : FIRST_MAP_ID;
+}
+
+std::optional<int> begin_map_ids(
+		const std::filesystem::path &world_path, std::string *error)
+{
+	const auto layout = world_utils::WorldLayout::of(world_path);
+	const auto maps_dir = layout.maps_dir(world_path);
+	auto highest =
+			std::max(world_utils::map_id_counter(maps_dir / "idcounts.dat").value_or(-1),
+					world_utils::map_id_counter(maps_dir / "last_id.dat").value_or(-1));
+	const auto counter =
+			layout.kind == world_utils::WorldLayout::Kind::Legacy
+					? world_utils::map_id_counter(maps_dir / "idcounts.dat").value_or(-1)
+					: world_utils::map_id_counter(maps_dir / "last_id.dat").value_or(-1);
+
+	std::error_code ec;
+	std::filesystem::directory_iterator it(maps_dir, ec), end;
+	if (ec == std::errc::no_such_file_or_directory)
+		ec.clear();
+	else if (ec) {
+		if (error)
+			*error = "read " + maps_dir.string() + ": " + ec.message();
+		return std::nullopt;
+	}
+	for (; !ec && it != end; it.increment(ec)) {
+		const auto name = it->path().filename().string();
+		if (name.size() <= 4 || name.compare(name.size() - 4, 4, ".dat") != 0)
+			continue;
+		auto stem = name.substr(0, name.size() - 4);
+		if (stem.rfind("map_", 0) == 0)
+			stem.erase(0, 4);
+		if (stem.empty() || !std::all_of(stem.begin(), stem.end(),
+									[](unsigned char c) { return std::isdigit(c); }))
+			continue;
+		try {
+			const auto value = std::stoll(stem);
+			if (value >= 0 && value <= std::numeric_limits<int>::max())
+				highest = std::max(highest, static_cast<int>(value));
+		} catch (const std::exception &) {
+			// Ignore numeric-looking filenames outside the map-id range.
+		}
+	}
+	if (ec) {
+		if (error)
+			*error = "read " + maps_dir.string() + ": " + ec.message();
+		return std::nullopt;
+	}
+	if (highest > counter && !set_map_counter(world_path, highest, error))
+		return std::nullopt;
+	if (highest == std::numeric_limits<int>::max()) {
+		if (error)
+			*error = "This world has run out of map ids. Use a new world.";
+		return std::nullopt;
+	}
+	return std::max(highest + 1, FIRST_MAP_ID);
 }
 
 bool set_map_counter(

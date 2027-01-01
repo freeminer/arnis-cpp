@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -13,8 +14,14 @@
 #include <unordered_map>
 
 #include "../../../arnis_adapter.h"
+#include "../block_definitions.h"
 #include "../floodfill_cache.h"
 #include "../osm_parser.h"
+
+namespace arnis::bridges
+{
+class BridgeSurfaceMap;
+}
 
 namespace arnis::structures
 {
@@ -119,6 +126,19 @@ std::vector<std::pair<int, int>> point_columns(const WorldEditor &editor, int x,
 
 namespace playground
 {
+struct Device
+{
+	enum class Piece : std::uint8_t
+	{
+		Swing,
+		DoubleSwing,
+		Slide
+	};
+	int x{}, z{};
+	Piece piece{Piece::Swing};
+	std::optional<unsigned> turn;
+};
+
 class Clutter
 {
 public:
@@ -142,9 +162,11 @@ public:
 	bool contains(int x, int z) const;
 	bool covers(int x, int z) const;
 	const std::optional<Rect> &own() const { return own_; }
+	const std::vector<Device> &devices(std::uint64_t site) const;
 
 private:
 	std::unordered_set<std::uint64_t> cells_;
+	std::unordered_map<std::uint64_t, std::vector<Device>> devices_;
 	std::vector<std::pair<std::uint64_t, Rect>> grounds_;
 	std::unordered_map<std::uint64_t, std::vector<std::size_t>> bins_;
 	std::optional<Rect> own_;
@@ -157,7 +179,9 @@ private:
 void scatter_playgrounds(WorldEditor &editor,
 		const std::vector<std::pair<int, int>> &cells,
 		const CoordinateBitmap *roads = nullptr,
-		const CoordinateBitmap *buildings = nullptr);
+		const CoordinateBitmap *buildings = nullptr,
+		const bridges::BridgeSurfaceMap *bridge_surface = nullptr, std::uint64_t site = 0,
+		Block surface = SAND);
 }
 
 namespace lighthouse

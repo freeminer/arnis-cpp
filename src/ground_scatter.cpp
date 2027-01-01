@@ -171,7 +171,7 @@ void scatter_one(WorldEditor &editor, const Ground &ground, const Args &args,
 			   ground.is_in_rotated_bounds(x, z);
 	};
 	for (const auto &p : cells)
-		if (!inside(ax + p.x, az + p.z))
+		if (!inside(ax + p.x, az + p.z) || editor.in_raceway_runoff(ax + p.x, az + p.z))
 			return;
 	const auto &soil = rock_hit ? ROCK_SOIL : SOIL;
 	int low = std::numeric_limits<int>::max(), high = std::numeric_limits<int>::min();

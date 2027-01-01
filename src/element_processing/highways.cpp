@@ -32,6 +32,8 @@
 #include "highway_tunnels.h"
 #include "highways.h"
 #include "connected_blocks.h"
+#include "rooftops.h"
+#include "../tile.h"
 #include "way_segments.h"
 #include "road_mask_search.h"
 #include "signage.h"
@@ -44,8 +46,10 @@
 #include "fm_traffic_signals.h"
 #include "traffic_lights.h"
 #include "public_space.h"
+#include "stations.h"
 #include "cars.h"
 #include "../strict_parse.h"
+#include "../ground_decoration.h"
 #include "../unicode_text.h"
 namespace arnis
 {
@@ -55,6 +59,27 @@ namespace highways
 
 constexpr int MAX_BLOCK_RANGE = 8;
 constexpr int LAYERED_LAMP_DECK_REACH = 3;
+
+static void secure_paving(WorldEditor &editor, int x, int y, int z)
+{
+	using namespace crate::block_definitions;
+	const auto surface = editor.get_block_absolute(x, y, z);
+	if (!surface)
+		return;
+
+	std::optional<Block> solid;
+	if (*surface == GRAY_CONCRETE_POWDER)
+		solid = CYAN_TERRACOTTA;
+	else if (*surface == LIGHT_GRAY_CONCRETE_POWDER || *surface == GRAVEL)
+		solid = ANDESITE;
+	if (!solid)
+		return;
+
+	const auto below = editor.get_block_absolute(x, y - 1, z);
+	if (!below || *below == AIR || *below == WATER || *below == LIGHT)
+		editor.set_block_absolute(
+				*solid, x, y, z, std::vector<Block>{*surface}, std::nullopt);
+}
 
 static bool crosses_the_road(const tags_t &tags)
 {
@@ -243,11 +268,77 @@ std::vector<int> level_profile(
 	return result;
 }
 
-std::vector<int> road_profile(const crate::world_editor::WorldEditor &editor,
+// Separate a road's one-block grade rise from the edge of a lowered street.
+// Decide both ends from the unmodified profile so a short depression is
+// treated symmetrically; pinned junctions remain authoritative.
+void separate_kerb_steps(std::vector<int> &ys,
+		const std::vector<std::optional<int>> &pins,
+		const std::vector<std::pair<int, int>> &cells,
+		const crate::world_editor::WorldEditor &editor)
+{
+	std::vector<std::pair<std::size_t, int>> changes;
+	for (std::size_t i = 1; i + 1 < ys.size() && i < pins.size() && i < cells.size();
+			++i) {
+		if (pins[i])
+			continue;
+		std::size_t above = 0, beside = 0;
+		if (ys[i - 1] - ys[i] == 1 && ys[i + 1] - ys[i] == 0) {
+			above = i - 1;
+			beside = i + 1;
+		} else if (ys[i - 1] - ys[i] == 0 && ys[i + 1] - ys[i] == 1) {
+			above = i + 1;
+			beside = i - 1;
+		} else {
+			continue;
+		}
+		const auto lowered = [&](std::size_t j) {
+			return j < cells.size() &&
+				   editor.on_sunk_street(cells[j].first, cells[j].second);
+		};
+		if (!lowered(i) || !lowered(beside) || lowered(above))
+			continue;
+		changes.emplace_back(i, ys[above]);
+		const auto outer = beside < i
+								   ? (beside > 0 ? std::optional<std::size_t>(beside - 1)
+												 : std::nullopt)
+								   : std::optional<std::size_t>(beside + 1);
+		if (beside < pins.size() && !pins[beside] && outer && *outer < ys.size() &&
+				ys[*outer] == ys[beside] && lowered(*outer))
+			changes.emplace_back(beside, ys[above]);
+	}
+	for (const auto &[i, y] : changes)
+		ys[i] = y;
+}
+
+void ease_approach_steps(std::vector<int> &levels,
+		const std::vector<std::optional<int>> &pins, int half,
+		const TunnelApproach &approach)
+{
+	const auto high_side = [](int a, int b, int c) {
+		return std::max(a, c) == b && std::min(a, c) == b - 1;
+	};
+	std::vector<std::size_t> lower;
+	const auto end = static_cast<std::size_t>(std::max(0, half)) + 1;
+	if (levels.size() <= end * 2)
+		return;
+	for (std::size_t i = end; i < levels.size() - end; ++i)
+		if (i < pins.size() && !pins[i] &&
+				high_side(levels[i - 1], levels[i], levels[i + 1]) &&
+				approach.offset(static_cast<int>(i)) < 0 &&
+				high_side(approach.offset(static_cast<int>(i - 1)),
+						approach.offset(static_cast<int>(i)),
+						approach.offset(static_cast<int>(i + 1))))
+			lower.push_back(i);
+	for (const auto i : lower)
+		--levels[i];
+}
+
+static std::vector<int> road_profile_impl(const crate::world_editor::WorldEditor &editor,
 		const crate::osm_parser::ProcessedWay &way, int block_range,
 		const HighwayConnectivity &connectivity,
 		const std::function<std::optional<int>(int, int)> &pin_at,
-		const std::function<int(int, int)> &hold_at)
+		const std::function<int(int, int)> &hold_at, bool separate_kerbs,
+		const std::optional<TunnelApproach> &approach = std::nullopt)
 {
 	if (way.nodes.empty())
 		return {};
@@ -364,7 +455,23 @@ std::vector<int> road_profile(const crate::world_editor::WorldEditor &editor,
 		}
 	}
 	auto profile = level_profile(smooth, pins);
+	const auto type = way.tags.get("highway");
+	if (approach)
+		ease_approach_steps(profile, pins, block_range, *approach);
+	else if (separate_kerbs && is_carriageway(type) && type != "service" &&
+			 crate::element_processing::public_space::at_grade(way))
+		separate_kerb_steps(profile, pins, cells, editor);
 	return profile;
+}
+
+std::vector<int> road_profile(const crate::world_editor::WorldEditor &editor,
+		const crate::osm_parser::ProcessedWay &way, int block_range,
+		const HighwayConnectivity &connectivity,
+		const std::function<std::optional<int>(int, int)> &pin_at,
+		const std::function<int(int, int)> &hold_at)
+{
+	return road_profile_impl(
+			editor, way, block_range, connectivity, pin_at, hold_at, false, std::nullopt);
 }
 
 int junction_level(const crate::world_editor::WorldEditor &editor, int x, int z)
@@ -411,7 +518,7 @@ std::vector<int> at_grade_profile(const crate::world_editor::WorldEditor &editor
 		const ProcessedWay &way, int block_range, const HighwayConnectivity &connectivity,
 		const TunnelPortalMap &tunnel_portals, const bridges::BridgeStructureMap &bridges)
 {
-	return road_profile(
+	return road_profile_impl(
 			editor, way, block_range, connectivity,
 			[&](int x, int z) -> std::optional<int> {
 				if (!connectivity.is_shared(x, z))
@@ -428,7 +535,9 @@ std::vector<int> at_grade_profile(const crate::world_editor::WorldEditor &editor
 									   tunnel_portals.is_open_end({x, z})
 							   ? 0
 							   : connectivity.junction_reach(x, z);
-			});
+			},
+			!tunnel_portals.approach(way.id).has_value(),
+			tunnel_portals.approach(way.id));
 }
 
 struct XZCellHash
@@ -1112,30 +1221,83 @@ void place_way_lamps(crate::world_editor::WorldEditor &editor,
 		const crate::osm_parser::ProcessedWay &way, int block_range,
 		const crate::RoadMaskBitmap &road_mask)
 {
-	const auto place_street_lamp = [&editor](int x, int z) {
-		const int base = editor.get_absolute_y(x, 0, z);
-		const std::optional<std::vector<crate::block_definitions::Block>> lamp_blocks{
-				std::vector<crate::block_definitions::Block>{
-						crate::block_definitions::REDSTONE_LAMP}};
+	using namespace crate::block_definitions;
+	constexpr std::size_t interval = 25;
+	const auto inferred_lamp_cover =
+			[&editor](int x, int z, int base) -> std::optional<std::vector<Block>> {
+		if (editor.on_wall_footprint(x, z) || editor.is_barrier(x, z) ||
+				editor.on_rail_bed(x, z) || editor.station_on_platform(x, z) ||
+				base > editor.writable_y_bounds().second - 6)
+			return std::nullopt;
+		std::vector<Block> cover(6, AIR);
+		const std::vector<Block> paving{GRAY_CONCRETE, LIGHT_GRAY_CONCRETE,
+				POLISHED_ANDESITE, SMOOTH_STONE, STONE, STONE_BRICKS, BRICK, GRAVEL,
+				COBBLED_DEEPSLATE, DIRT_PATH};
+		const auto &plants = crate::ground_decoration::loose_plant_blocks();
+		for (std::size_t i = 0; i < cover.size(); ++i) {
+			const int y = base + 1 + static_cast<int>(i);
+			if (editor.cell_has_frame(x, y, z) || (editor.in_door_way(x, z) && [&] {
+					const std::vector<Block> doors{OAK_DOOR, OAK_DOOR_UPPER,
+							DARK_OAK_DOOR_LOWER, DARK_OAK_DOOR_UPPER, SPRUCE_DOOR_LOWER,
+							SPRUCE_DOOR_UPPER, BIRCH_DOOR, IRON_DOOR, CRIMSON_DOOR,
+							WAXED_EXPOSED_COPPER_DOOR};
+					for (int dz = -1; dz <= 1; ++dz)
+						for (int dx = -1; dx <= 1; ++dx) {
+							const auto block =
+									editor.get_block_absolute(x + dx, y, z + dz);
+							if (block && std::find(doors.begin(), doors.end(), *block) !=
+												 doors.end())
+								return true;
+						}
+					return false;
+				}()))
+				return std::nullopt;
+			const auto existing = editor.get_block_absolute(x, y, z);
+			if (!existing)
+				continue;
+			if (i == 0 &&
+					std::find(paving.begin(), paving.end(), *existing) != paving.end())
+				continue;
+			const bool loose_plant =
+					std::find(plants.begin(), plants.end(), *existing) != plants.end() &&
+					*existing != CACTUS && *existing != PUMPKIN;
+			if (*existing == AIR || *existing == SNOW_LAYER || loose_plant ||
+					*existing == CHERRY_LEAVES || *existing == MANGROVE_LEAVES) {
+				cover[i] = *existing;
+				continue;
+			}
+			return std::nullopt;
+		}
+		return cover;
+	};
+	const auto place_street_lamp = [&editor, &inferred_lamp_cover](
+										   int x, int z, int base, bool inferred) {
+		const std::optional<std::vector<Block>> lamp_blocks{
+				std::vector<Block>{REDSTONE_LAMP}};
 		for (int dz = -3; dz <= 3; ++dz)
 			for (int dx = -3; dx <= 3; ++dx)
 				for (int y = base + 2; y <= base + 9; ++y)
 					if (editor.check_for_block_absolute(
 								x + dx, y, z + dz, lamp_blocks, std::nullopt))
-						return;
+						return true;
+		std::optional<std::vector<Block>> cover;
+		if (inferred) {
+			cover = inferred_lamp_cover(x, z, base);
+			if (!cover)
+				return false;
+		}
 		editor.register_lamp(x, z);
-		editor.set_block_absolute(crate::block_definitions::SMOOTH_STONE, x, base + 1, z);
+		editor.set_block_absolute(SMOOTH_STONE, x, base + 1, z, std::nullopt, cover);
 		for (int dy = 2; dy <= 4; ++dy)
 			editor.set_block_absolute(
-					crate::block_definitions::STONE_BRICK_WALL, x, base + dy, z);
+					STONE_BRICK_WALL, x, base + dy, z, std::nullopt, cover);
 		editor.set_block_with_properties_absolute(
-				BlockWithProperties{crate::block_definitions::REDSTONE_LAMP,
-						BlockWithProperties::Properties{{"lit", "true"}}},
-				x, base + 5, z, std::nullopt, std::nullopt);
-		editor.set_block_absolute(
-				crate::block_definitions::IRON_TRAPDOOR, x, base + 6, z);
+				BlockWithProperties{
+						REDSTONE_LAMP, BlockWithProperties::Properties{{"lit", "true"}}},
+				x, base + 5, z, std::nullopt, cover);
+		editor.set_block_absolute(IRON_TRAPDOOR, x, base + 6, z, std::nullopt, cover);
+		return true;
 	};
-	constexpr std::size_t interval = 25;
 	std::size_t tds = 0;
 	int side = 1;
 	for (std::size_t i = 1; i < way.nodes.size(); ++i) {
@@ -1152,15 +1314,33 @@ void place_way_lamps(crate::world_editor::WorldEditor &editor,
 				crate::bresenham::bresenham_line(a.x, 0, a.z, b.x, 0, b.z)) {
 			(void)y;
 			if (tds > 0 && tds % interval == 0) {
+				bool attempted = false;
 				for (const int candidate_side : {side, -side}) {
 					const int lx = x + px * (block_range + 2) * candidate_side;
 					const int lz = z + pz * (block_range + 2) * candidate_side;
 					if (road_mask.contains(lx, lz) || editor.is_lc_water(lx, lz))
 						continue;
-					place_street_lamp(lx, lz);
-					side = -side;
-					break;
+					if (attempted && (editor.in_door_way(lx, lz) ||
+											 editor.keeps_a_pit(lx, lz,
+													 [&](int x, int z) {
+														 return road_mask.contains(x, z);
+													 }) ||
+											 [&] {
+												 for (int dz = -1; dz <= 1; ++dz)
+													 for (int dx = -1; dx <= 1; ++dx)
+														 if (editor.on_wall_footprint(
+																	 lx + dx, lz + dz))
+															 return true;
+												 return false;
+											 }()))
+						continue;
+					attempted = true;
+					const int base = editor.get_absolute_y(lx, 0, lz);
+					if (place_street_lamp(lx, lz, base, true))
+						break;
 				}
+				if (attempted)
+					side = -side;
 			}
 			++tds;
 		}
@@ -1268,6 +1448,94 @@ HighwayConnectivity build_highway_connectivity_map(
 		if (data.first >= 3)
 			connectivity.reach.emplace(packed, data.second);
 	return connectivity;
+}
+
+void plan_highway_continuations(HighwayConnectivity &connectivity,
+		const std::vector<crate::osm_parser::ProcessedElement> &elements,
+		const crate::world_editor::WorldEditor &editor, const TunnelPortalMap &portals,
+		const crate::bridges::BridgeStructureMap &bridges, double scale)
+{
+	struct End
+	{
+		const ProcessedWay *way = nullptr;
+		bool last = false;
+		std::pair<int, int> next{};
+		int half = 0;
+	};
+	std::unordered_map<std::pair<int, int>, std::vector<End>, PairHash> ends;
+	for (const auto &element : elements) {
+		if (!element.is_way())
+			continue;
+		const auto &way = element.as_way();
+		const auto type = surface_highway_type(way);
+		if (!type || !is_carriageway(*type) || way.nodes.size() < 2 ||
+				!crate::element_processing::public_space::at_grade(way) ||
+				bridges.lookup_ramp(way.id) || portals.approach(way.id))
+			continue;
+		const auto n = way.nodes.size();
+		const int half = highway_block_range(*type, way.tags, scale);
+		for (const auto [i, j] :
+				{std::pair<std::size_t, std::size_t>{0, 1}, {n - 1, n - 2}}) {
+			const auto &node = way.nodes[i];
+			const auto &next_node = way.nodes[j];
+			const std::pair tip{node.x, node.z};
+			const std::pair next{next_node.x, next_node.z};
+			const int margin = half + 1;
+			const bool on_seam =
+					connectivity.area &&
+					(tip.first <= connectivity.area->min_x() + margin ||
+							tip.second <= connectivity.area->min_z() + margin ||
+							tip.first >= connectivity.area->max_x() - margin ||
+							tip.second >= connectivity.area->max_z() - margin);
+			const auto found = connectivity.ends.find(tip);
+			if (tip == next || on_seam || found == connectivity.ends.end() ||
+					found->second.size() < 2 ||
+					!connectivity.is_shared(tip.first, tip.second) ||
+					bridges.landing_y(tip.first, tip.second) || portals.is_open_end(tip))
+				continue;
+			ends[tip].push_back(End{&way, i != 0, next, half});
+		}
+	}
+	for (const auto &[tip, arms] : ends) {
+		if (arms.size() != 2)
+			continue;
+		const auto direction = [&](const End &end) {
+			return std::pair<double, double>{
+					static_cast<double>(end.next.first - tip.first),
+					static_cast<double>(end.next.second - tip.second)};
+		};
+		const auto [ax, az] = direction(arms[0]);
+		const auto [bx, bz] = direction(arms[1]);
+		const double dot = ax * bx + az * bz;
+		if (arms[0].way->id == arms[1].way->id || dot >= 0.0 ||
+				dot * dot < 0.75 * (ax * ax + az * az) * (bx * bx + bz * bz))
+			continue;
+		for (const auto &[a, b] :
+				{std::pair<const End *, const End *>{&arms[0], &arms[1]},
+						{&arms[1], &arms[0]}}) {
+			const auto [dx, dz] = direction(*b);
+			const double t = static_cast<double>(a->half + 1) /
+							 std::max(std::abs(dx), std::abs(dz));
+			const int x = tip.first + static_cast<int>(std::lround(t * dx));
+			const int z = tip.second + static_cast<int>(std::lround(t * dz));
+			if (std::abs(terrain_exact(editor, x, z) -
+						 terrain_exact(editor, tip.first, tip.second)) < 1.0)
+				continue;
+			auto levels = at_grade_profile(
+					editor, *b->way, b->half, connectivity, portals, bridges);
+			if (b->last)
+				std::reverse(levels.begin(), levels.end());
+			const auto count = std::min<std::size_t>(
+					levels.size(), static_cast<std::size_t>(std::max(a->half, 0)) + 2);
+			levels.resize(count);
+			if (levels.empty() || std::none_of(levels.begin(), levels.end(), [&](int y) {
+					return std::abs(y - levels.front()) > 1;
+				}))
+				continue;
+			connectivity.continuations[a->way->id][static_cast<std::size_t>(a->last)] =
+					HighwayConnectivity::EndGrade{tip, b->next, std::move(levels)};
+		}
+	}
 }
 
 void add_highway_support_pillar(crate::world_editor::WorldEditor &editor, int x,
@@ -1442,7 +1710,7 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 		const crate::road_markings::RoadMarkingIndex &markings,
 		const crate::CoordinateBitmap *tunnel_footprint,
 		const crate::CoordinateBitmap *building_footprints,
-		const crate::CoordinateBitmap *wall_footprints)
+		const crate::CoordinateBitmap *wall_footprints, std::vector<RoadStep> *road_steps)
 {
 	using crate::block_definitions::BLACK_WOOL;
 	using crate::block_definitions::Block;
@@ -1796,15 +2064,23 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 							!way.tags.contains("width") &&
 							!way.tags.contains("surface") &&
 							crate::element_processing::public_space::at_grade(way);
+	const auto block_types = surface_palette_view(highway_type, way.tags);
 	const auto tunnel_approach = (is_bridge_member || is_bridge_ramp)
 										 ? std::nullopt
 										 : tunnel_portals.approach(way.id);
+	const auto default_palette = default_road_mix();
+	const bool ease_steps =
+			road_steps &&
+			(is_bridge_member || is_bridge_ramp || tunnel_approach.has_value()) &&
+			is_carriageway(highway_type) &&
+			block_types.size() == default_palette.size() &&
+			std::equal(block_types.begin(), block_types.end(), default_palette.begin());
+	std::optional<std::pair<std::tuple<int, int, int>, bool>> last_step;
 	if (way.tags.get("lit") == "yes" && args.mode != GenerationMode::Blueprint &&
 			!is_bridge_member && !is_bridge_ramp && layer_value == 0 &&
 			highway_type != "steps" && highway_type != "construction")
 		place_way_lamps(editor, way, block_range, road_mask);
 
-	const auto block_types = surface_palette_view(highway_type, way.tags);
 	auto way_surface_protection = protected_surfaces;
 	const bool walkway_uses_red_cycleway_palette =
 			highway_type == "cycleway" && !crate::surfaces::cycleway_palette(way).empty();
@@ -1851,6 +2127,64 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 	const auto in_road_stamp = [](int dx, int dz, int half) {
 		return dx * dx + dz * dz <= half * half + half;
 	};
+	// Give mapped pit lanes a narrow, continuous paved apron where the lane
+	// stops just short of its pit wall. This is marked before ground generation
+	// so it remains stable across tile boundaries and does not widen the track.
+	if (highway_type == "raceway" && raceways::is_pit_lane(way.tags) &&
+			raceways::is_paved(way.tags) && on_ground_way && !bridge_area &&
+			!tunnel_way && way.tags.get("area") != "yes" &&
+			way.tags.get("indoor") != "yes" && walls) {
+		const int half = highway_block_range("raceway", way.tags, scale_factor);
+		for (std::size_t i = 1; i < way.nodes.size(); ++i) {
+			const auto &a = way.nodes[i - 1];
+			const auto &b = way.nodes[i];
+			const int dx = std::abs(a.x - b.x), dz = std::abs(a.z - b.z);
+			if (dx == 0 && dz == 0)
+				continue;
+			const double factor =
+					std::hypot(static_cast<double>(dx), static_cast<double>(dz)) /
+					std::max(dx, dz);
+			const int edge = static_cast<int>(std::floor(half * factor));
+			const int gap = static_cast<int>(
+					std::ceil(std::clamp(4.0 * scale_factor, 1.0, 4.0) * factor));
+			for (const auto &[x, unused_y, z] :
+					crate::bresenham::bresenham_line(a.x, 0, a.z, b.x, 0, b.z)) {
+				(void)unused_y;
+				if (!editor.in_bounds(x, z))
+					continue;
+				for (const int side : {-1, 1}) {
+					auto at = [&](int offset) {
+						return dx >= dz ? std::pair{x, z + side * offset}
+										: std::pair{x + side * offset, z};
+					};
+					int wall = -1;
+					for (int offset = edge + 1; offset <= edge + gap + 2; ++offset) {
+						const auto [u, v] = at(offset);
+						if (walls->contains(u, v)) {
+							wall = offset;
+							break;
+						}
+					}
+					if (wall < 0)
+						continue;
+					const int y = editor.get_ground_level(x, z);
+					std::vector<std::pair<int, int>> strip;
+					for (int offset = edge + 1; offset < std::min(wall, edge + gap + 1);
+							offset++)
+						strip.push_back(at(offset));
+					if (std::all_of(strip.begin(), strip.end(), [&](const auto &cell) {
+							const auto [u, v] = cell;
+							return editor.in_bounds(u, v) &&
+								   editor.get_ground_level(u, v) == y &&
+								   !editor.is_mapped_water(u, v) &&
+								   !editor.is_barrier(u, v);
+						}))
+						for (const auto &[u, v] : strip)
+							editor.mark_pit_apron(u, v);
+				}
+			}
+		}
+	}
 	const auto near_centreline = [&](int half, int px, int pz) {
 		const double reach = std::sqrt(static_cast<double>(half * half + half));
 		for (std::size_t i = 1; i < way.nodes.size(); ++i) {
@@ -2034,7 +2368,7 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 			std::clamp(static_cast<double>(total_way_length) * 0.35, 15.0, 50.0));
 	std::vector<int> own_profile;
 	if (!is_bridge_member && !is_bridge_ramp)
-		own_profile = road_profile(
+		own_profile = road_profile_impl(
 				editor, way, block_range, highway_connectivity,
 				[&](int x, int z) -> std::optional<int> {
 					if (!highway_connectivity.is_shared(x, z))
@@ -2054,7 +2388,8 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 										   tunnel_portals.is_open_end({x, z})
 								   ? 0
 								   : highway_connectivity.junction_reach(x, z);
-				});
+				},
+				!tunnel_approach.has_value(), tunnel_approach);
 	if (!own_profile.empty()) {
 		const auto profile_cells = bridges::way_cells(way);
 		for (std::size_t i = 0; i < own_profile.size() && i < profile_cells.size(); ++i) {
@@ -2213,10 +2548,14 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 					if (own_profile.empty())
 						return current_y;
 					const auto last = static_cast<int>(own_profile.size() - 1);
-					const int path_index =
-							std::clamp(static_cast<int>(tds) +
-											   along_offset(sample_x - x, sample_z - z),
-									0, last);
+					const int raw_index = static_cast<int>(tds) +
+										  along_offset(sample_x - x, sample_z - z);
+					if (raw_index < 0 || raw_index > last)
+						if (const auto continuation =
+										highway_connectivity.continuation_level(way.id,
+												raw_index > last, sample_x, sample_z))
+							return *continuation;
+					const int path_index = std::clamp(raw_index, 0, last);
 					const int own = own_profile[static_cast<std::size_t>(path_index)] +
 									elevation_offset;
 					if (elevation_offset == 0)
@@ -2227,6 +2566,23 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 							return *existing;
 					return own;
 				};
+				if (ease_steps) {
+					std::optional<int> graded_y;
+					if (bridge_member)
+						graded_y = bridge_member->y_at(
+								tds, total_bresenham_length, bridge_internal_ramp_length);
+					else if (bridge_ramp)
+						graded_y = bridge_ramp->y_at(tds);
+					else
+						graded_y = approach_at(0, 0);
+					const auto point =
+							std::tuple{x, graded_y.value_or(profile_y_at(x, z)), z};
+					if (last_step && (last_step->second || graded_y))
+						if (auto step = RoadStep::between(
+									last_step->first, point, block_range))
+							road_steps->push_back(*step);
+					last_step = std::pair{point, graded_y.has_value()};
+				}
 				if (auto deck_y = bridge_surface.deck_y_at(x, z)) {
 					current_y = *deck_y;
 					use_absolute_y = true;
@@ -2332,6 +2688,8 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 						const bool parking_row = !bridge_area &&
 												 lane_range < block_range &&
 												 !in_road_stamp(dx, dz, lane_range);
+						if (bridge_ramp && bridge_ramp->beside_road(set_x, set_z))
+							continue;
 						if (!bridge_area) {
 							int side_half = std::max(kerb_sides.first, kerb_sides.second);
 							if (segment_norm > 0.0f &&
@@ -2397,8 +2755,14 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 						}
 						if (flatten_width && elevation_offset == 0 &&
 								!(approach_y && tunnel_footprint &&
-										tunnel_footprint->contains(set_x, set_z)))
+										tunnel_footprint->contains(set_x, set_z))) {
+							if (approach_y)
+								if (const auto upper =
+												editor.surface_override(set_x, set_z);
+										upper && *upper > road_y + 1)
+									secure_paving(editor, set_x, *upper, set_z);
 							editor.register_road_surface_y(set_x, set_z, road_y);
+						}
 
 						bool zebra = false;
 						bool crossing_horizontal = false;
@@ -2704,14 +3068,19 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 							1.0f;
 					for (int side = 0; side < 2; ++side) {
 						const float sign = side == 0 ? 1.0f : -1.0f;
+						const float side_rail_dist =
+								bridge_ramp
+										? bridge_ramp->rail_distance(x, z, perp_x * sign,
+												  perp_z * sign, rail_dist)
+										: rail_dist;
 						auto &previous_rail =
 								side == 0 ? previous_rail_left : previous_rail_right;
 						auto &previous_parapet = side == 0 ? previous_parapet_left
 														   : previous_parapet_right;
 						const int rail_x = static_cast<int>(std::round(
-								static_cast<float>(x) + perp_x * rail_dist * sign));
+								static_cast<float>(x) + perp_x * side_rail_dist * sign));
 						const int rail_z = static_cast<int>(std::round(
-								static_cast<float>(z) + perp_z * rail_dist * sign));
+								static_cast<float>(z) + perp_z * side_rail_dist * sign));
 						const std::pair<int, int> rail_cell{rail_x, rail_z};
 						const auto cells_to_fill =
 								previous_rail.has_value()
@@ -2727,6 +3096,10 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 							if (skip_side_railing)
 								continue;
 							if (bridge_surface.deck_near(rx, rz, current_y, 2)) {
+								previous_parapet.reset();
+								continue;
+							}
+							if (bridge_ramp && bridge_ramp->blocks_lane(rx, rz)) {
 								previous_parapet.reset();
 								continue;
 							}
@@ -2981,6 +3354,304 @@ void generate_highways_internal(crate::world_editor::WorldEditor &editor,
 	}
 }
 
+std::optional<RoadStep> RoadStep::between(
+		std::tuple<int, int, int> a, std::tuple<int, int, int> b, int half_width)
+{
+	const auto [ax, ay, az] = a;
+	const auto [bx, by, bz] = b;
+	if (std::abs(ay - by) != 1 || std::max(std::abs(ax - bx), std::abs(az - bz)) != 1)
+		return std::nullopt;
+	const auto high = ay > by ? a : b;
+	const auto low = ay > by ? b : a;
+	return RoadStep{std::get<0>(high), std::get<1>(high), std::get<2>(high),
+			std::get<0>(low) - std::get<0>(high), std::get<2>(low) - std::get<2>(high),
+			half_width};
+}
+
+void append_tunnel_road_steps(const ProcessedWay &way,
+		const std::vector<HighwayTunnelCell> &cells, std::size_t first,
+		std::vector<RoadStep> &steps)
+{
+	const auto highway = surface_highway_type(way);
+	if (!highway || !is_carriageway(*highway) || first >= cells.size())
+		return;
+	const auto palette = surface_palette_view(*highway, way.tags);
+	const auto &road_mix = default_road_mix();
+	if (palette.size() != road_mix.size() ||
+			!std::equal(palette.begin(), palette.end(), road_mix.begin()))
+		return;
+	for (std::size_t i = std::max<std::size_t>(first + 1, 1); i < cells.size(); ++i) {
+		const auto &a = cells[i - 1];
+		const auto &b = cells[i];
+		if (auto step = RoadStep::between(
+					{a.x, a.road_y, a.z}, {b.x, b.road_y, b.z}, b.half_width))
+			steps.push_back(*step);
+	}
+}
+
+void append_tunnel_road_stripes(const ProcessedWay &way,
+		const std::vector<HighwayTunnelCell> &cells, std::size_t first, const Args &args,
+		const crate::road_markings::RoadMarkingIndex &markings,
+		std::vector<RoadStripe> &stripes)
+{
+	const auto highway = surface_highway_type(way);
+	if (!highway || !is_carriageway(*highway) || first >= cells.size() ||
+			cells[first].palette.size() != default_road_mix().size() ||
+			!std::equal(cells[first].palette.begin(), cells[first].palette.end(),
+					default_road_mix().begin()))
+		return;
+	const int half = highway_block_range(*highway, way.tags, args.scale);
+	const auto lines = lane_lines(*highway, way.tags, half, markings, args.road_detail);
+	if (lines.empty())
+		return;
+	const auto *marks = markings.way(way.id);
+	const bool fast = fast_road(*highway, way.tags);
+	const int dash_on =
+			std::max(1, static_cast<int>(std::lround((fast ? 6.0 : 3.0) * args.scale)));
+	const int dash_off =
+			std::max(1, static_cast<int>(std::lround((fast ? 12.0 : 6.0) * args.scale)));
+	const auto [dash_length_value, dash_period_value] = road_detail::dash_pattern(
+			args.road_detail, {static_cast<std::uint32_t>(dash_on),
+									  static_cast<std::uint32_t>(dash_on + dash_off)});
+	const int dash_length = static_cast<int>(dash_length_value);
+	const int dash_period = static_cast<int>(dash_period_value);
+	std::size_t start = first;
+	for (std::size_t node = 1; node < way.nodes.size(); ++node) {
+		const auto &a = way.nodes[node - 1];
+		const auto &b = way.nodes[node];
+		const int dx = b.x - a.x, dz = b.z - a.z;
+		const auto length_cells =
+				static_cast<std::size_t>(std::max(std::abs(dx), std::abs(dz)));
+		if (length_cells == 0)
+			continue;
+		if (start + length_cells >= cells.size())
+			break;
+		const float length = std::hypot(static_cast<float>(dx), static_cast<float>(dz));
+		const float normal_x = -static_cast<float>(dz) / length;
+		const float normal_z = static_cast<float>(dx) / length;
+		for (std::size_t i = 0; i <= length_cells; ++i) {
+			const auto &cell = cells[start + i];
+			const auto t = static_cast<std::uint32_t>(start + i - first);
+			if (marks && marks->in_gap(t))
+				continue;
+			const std::int64_t phase = marks ? marks->dash_phase(t) : t;
+			const int dash_phase =
+					static_cast<int>(((phase % dash_period) + dash_period) % dash_period);
+			const bool dash = dash_phase < dash_length;
+			for (const auto &line : lines) {
+				if (!line.solid && !dash)
+					continue;
+				const int x =
+						static_cast<int>(std::lround(cell.x + normal_x * line.offset));
+				const int z =
+						static_cast<int>(std::lround(cell.z + normal_z * line.offset));
+				const bool beyond = std::any_of(cell.faces.begin(), cell.faces.end(),
+						[&](const PortalFace &face) {
+							return (x - face.at.first) * face.out.first +
+										   (z - face.at.second) * face.out.second >
+								   0;
+						});
+				if (!beyond)
+					stripes.push_back({x, cell.road_y, z, line.block});
+			}
+		}
+		start += length_cells;
+	}
+}
+
+void append_tunnel_road_entrances(const ProcessedWay &way,
+		const std::vector<HighwayTunnelCell> &cells, std::size_t first,
+		const TunnelPortalMap &portals, std::vector<RoadEntrance> &entrances)
+{
+	const auto *bore = portals.bore(way.id);
+	const auto highway = surface_highway_type(way);
+	if (!bore || !highway || !is_carriageway(*highway) || first >= cells.size() ||
+			cells.size() == first ||
+			cells[first].palette.size() != default_road_mix().size() ||
+			!std::equal(cells[first].palette.begin(), cells[first].palette.end(),
+					default_road_mix().begin()))
+		return;
+	for (std::size_t end = 0; end < 2; ++end) {
+		if (!bore->building[end])
+			continue;
+		const auto &cell = cells[end == 0 ? first : cells.size() - 1];
+		if (cell.faces.empty())
+			continue;
+		const auto face = std::find_if(cell.faces.begin(), cell.faces.end(),
+				[&](const auto &f) { return f.at == std::pair{cell.x, cell.z}; });
+		if (face != cell.faces.end())
+			entrances.push_back({face->at.first, face->at.second, face->out.first,
+					face->out.second, cell.road_y, cell.half_width});
+	}
+}
+
+void finish_road_entrances(crate::world_editor::WorldEditor &editor,
+		const std::vector<RoadEntrance> &entrances)
+{
+	using namespace crate::block_definitions;
+	static const std::vector<Block> door_halves{OAK_DOOR, OAK_DOOR_UPPER, BIRCH_DOOR,
+			SPRUCE_DOOR_LOWER, SPRUCE_DOOR_UPPER, DARK_OAK_DOOR_LOWER,
+			DARK_OAK_DOOR_UPPER, IRON_DOOR, CRIMSON_DOOR, WAXED_EXPOSED_COPPER_DOOR};
+	static const std::vector<Block> rails{RAIL, RAIL_NORTH_SOUTH, RAIL_EAST_WEST,
+			RAIL_ASCENDING_EAST, RAIL_ASCENDING_WEST, RAIL_ASCENDING_NORTH,
+			RAIL_ASCENDING_SOUTH, RAIL_NORTH_EAST, RAIL_NORTH_WEST, RAIL_SOUTH_EAST,
+			RAIL_SOUTH_WEST};
+	const auto same_kind = [](const Block &a, const Block &b) {
+		return a.id() == b.id();
+	};
+	const auto in_palette = [&](const std::vector<Block> &palette, const Block &block) {
+		return std::any_of(palette.begin(), palette.end(),
+				[&](const Block &candidate) { return same_kind(candidate, block); });
+	};
+	const auto &road_mix = default_road_mix();
+	for (const auto &portal : entrances) {
+		for (int ox = -portal.half_width; ox <= portal.half_width; ++ox) {
+			for (int oz = -portal.half_width; oz <= portal.half_width; ++oz) {
+				if (std::abs(ox * portal.out_x + oz * portal.out_z) > 2)
+					continue;
+				const int x = portal.x + ox, z = portal.z + oz, y = portal.road_y;
+				const auto surface = editor.get_block_absolute(x, y, z);
+				if (!surface ||
+						(!in_palette(road_mix, *surface) &&
+								!same_kind(*surface, WHITE_CONCRETE) &&
+								!same_kind(*surface, YELLOW_CONCRETE)) ||
+						editor.in_door_way(x, z))
+					continue;
+				bool doorway_above = false;
+				for (int h = y + 1; h <= y + 5; ++h) {
+					const auto above = editor.get_block_absolute(x, h, z);
+					if (above && in_palette(door_halves, *above)) {
+						doorway_above = true;
+						break;
+					}
+				}
+				if (doorway_above)
+					continue;
+				for (int h = y + 1; h < y + 5; ++h) {
+					const auto block = editor.get_block_absolute(x, h, z);
+					// Rust skips a gap in the facade and continues looking for masonry
+					// above it; a non-masonry block or protected overhead feature ends
+					// the opening.
+					if (!block)
+						continue;
+					if (!same_kind(*block, STONE_BRICKS) &&
+							!same_kind(*block, CRACKED_STONE_BRICKS) &&
+							!same_kind(*block, MOSSY_STONE_BRICKS) &&
+							!same_kind(*block, POLISHED_ANDESITE))
+						break;
+					const auto above = editor.get_block_absolute(x, h + 1, z);
+					if (above && (in_palette(rails, *above) ||
+										 same_kind(*above, GRAY_CONCRETE_POWDER) ||
+										 same_kind(*above, LIGHT_GRAY_CONCRETE_POWDER) ||
+										 same_kind(*above, GRAVEL) ||
+										 same_kind(*above, SAND) ||
+										 same_kind(*above, RED_SAND)))
+						break;
+					editor.set_block_absolute(
+							AIR, x, h, z, std::vector<Block>{*block}, std::nullopt);
+				}
+			}
+		}
+	}
+}
+
+void finish_road_stripes(
+		crate::world_editor::WorldEditor &editor, const std::vector<RoadStripe> &stripes)
+{
+	const auto &road_mix = default_road_mix();
+	const auto same_kind = [](const Block &a, const Block &b) {
+		return a.id() == b.id();
+	};
+	for (const auto &stripe : stripes) {
+		int y = stripe.y;
+		const auto on_road = [&](int check_y) {
+			const auto block = editor.get_block_absolute(stripe.x, check_y, stripe.z);
+			return block && std::any_of(road_mix.begin(), road_mix.end(),
+									[&](const Block &candidate) {
+										return same_kind(candidate, *block);
+									});
+		};
+		if (!on_road(y))
+			continue;
+		while (on_road(y + 1))
+			++y;
+		if (!editor.block_exists_absolute(stripe.x, y + 1, stripe.z) &&
+				!editor.block_exists_absolute(stripe.x, y + 2, stripe.z))
+			editor.set_block_absolute(stripe.paint, stripe.x, y, stripe.z,
+					std::vector<Block>(road_mix.begin(), road_mix.end()), std::nullopt);
+	}
+}
+
+void finish_road_steps(
+		crate::world_editor::WorldEditor &editor, const std::vector<RoadStep> &steps)
+{
+	using namespace crate::block_definitions;
+	const auto &road_mix = default_road_mix();
+	const auto same_kind = [](const Block &a, const Block &b) {
+		return a.id() == b.id();
+	};
+	const auto asphalt = [&](Block block) {
+		return same_kind(block, WHITE_CONCRETE) || same_kind(block, YELLOW_CONCRETE) ||
+			   std::any_of(road_mix.begin(), road_mix.end(), [&](const Block &candidate) {
+				   return same_kind(candidate, block);
+			   });
+	};
+	const auto road_adjacent = [&](int x, int y, int z) {
+		const auto block = editor.get_block_absolute(x, y, z);
+		if (!block)
+			return false;
+		if (asphalt(*block) || same_kind(*block, RED_TERRACOTTA) ||
+				same_kind(*block, RED_CONCRETE) || same_kind(*block, GRAY_CONCRETE) ||
+				same_kind(*block, BLACK_CONCRETE) || same_kind(*block, GRAVEL) ||
+				same_kind(*block, DIRT_PATH) ||
+				same_kind(*block, LIGHT_GRAY_CONCRETE_POWDER) ||
+				same_kind(*block, ANDESITE) || same_kind(*block, SMOOTH_STONE) ||
+				same_kind(*block, COBBLESTONE) || same_kind(*block, COBBLED_DEEPSLATE) ||
+				same_kind(*block, STONE_BRICKS) || same_kind(*block, POLISHED_ANDESITE))
+			return true;
+		return false;
+	};
+	std::vector<std::tuple<int, int, int, Block>> treads;
+	for (const auto &step : steps) {
+		const int cx = step.high_x, y = step.high_y, cz = step.high_z;
+		const auto clear = [&](int x, int z) {
+			return !editor.block_exists_absolute(x, y + 1, z) &&
+				   !editor.block_exists_absolute(x, y + 2, z);
+		};
+		const auto tread_at = [&](int x, int surface_y, int z) {
+			const auto block = editor.get_block_absolute(x, surface_y, z);
+			return block && asphalt(*block) &&
+				   !editor.block_exists_absolute(x, surface_y + 1, z) &&
+				   !editor.block_exists_absolute(x, surface_y + 2, z);
+		};
+		for (int x = cx - step.half_width; x <= cx + step.half_width; ++x) {
+			for (int z = cz - step.half_width; z <= cz + step.half_width; ++z) {
+				const auto surface = editor.get_block_absolute(x, y, z);
+				if (!surface || !asphalt(*surface) || !clear(x, z))
+					continue;
+				const auto edge = [&](int dx, int dz) {
+					return (dx != 0 || dz != 0) && tread_at(x + dx, y - 1, z + dz) &&
+						   tread_at(x - dx, y, z - dz);
+				};
+				if (!edge(step.down_x, 0) && !edge(0, step.down_z))
+					continue;
+				bool higher_road = false;
+				for (const auto [dx, dz] : {std::pair{1, 0}, {-1, 0}, {0, 1}, {0, -1}})
+					higher_road = higher_road || road_adjacent(x + dx, y + 1, z + dz);
+				if (!higher_road)
+					treads.emplace_back(x, y, z, *surface);
+			}
+		}
+	}
+	for (const auto &[x, y, z, surface] : treads) {
+		const Block slab = same_kind(surface, WHITE_CONCRETE)	 ? SMOOTH_QUARTZ_SLAB
+						   : same_kind(surface, YELLOW_CONCRETE) ? BAMBOO_SLAB
+																 : POLISHED_TUFF_SLAB;
+		editor.set_block_absolute(
+				slab, x, y, z, std::vector<Block>{surface}, std::nullopt);
+	}
+}
+
 void generate_highways(crate::world_editor::WorldEditor &editor,
 		const crate::osm_parser::ProcessedElement &element, const crate::args::Args &args,
 		const std::vector<crate::osm_parser::ProcessedElement> &all_elements,
@@ -3004,9 +3675,12 @@ void generate_highways(crate::world_editor::WorldEditor &editor,
 					crate::decals::detect_region(anchor_lat, anchor_lon));
 	if (editor.car_network && element.is_way())
 		editor.car_network->place_way(editor, element.as_way().id);
+	std::vector<RoadStep> steps;
 	generate_highways_internal(editor, element, args, highway_connectivity, nullptr,
 			floodfill_timeout, road_mask, bridge_structures, bridge_surface,
-			tunnel_portals, regional_markings, tunnel_footprint, nullptr, nullptr);
+			tunnel_portals, regional_markings, tunnel_footprint, nullptr, nullptr,
+			&steps);
+	finish_road_steps(editor, steps);
 }
 
 void generate_highways(crate::world_editor::WorldEditor &editor,
@@ -3297,18 +3971,99 @@ namespace
 {
 constexpr double HELIPAD_RING_FRACTION = 0.85;
 
+std::optional<double> roof_ring_radius(
+		const std::vector<std::pair<int, int>> &cells, int cx, int cz, double radius)
+{
+	if (cells.empty())
+		return std::nullopt;
+	std::unordered_set<std::uint64_t> area;
+	area.reserve(cells.size());
+	const auto key = [](int x, int z) {
+		return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(x)) << 32) |
+			   static_cast<std::uint32_t>(z);
+	};
+	for (const auto &[x, z] : cells)
+		area.insert(key(x, z));
+	const int limit = static_cast<int>(std::ceil(radius));
+	double r2 = radius * radius;
+	for (int dz = -limit; dz <= limit; ++dz) {
+		for (int dx = -limit; dx <= limit; ++dx) {
+			const double d2 = static_cast<double>(dx * dx + dz * dz);
+			if (d2 < r2 && !area.contains(key(cx + dx, cz + dz)))
+				r2 = d2;
+		}
+	}
+	return r2 >= 25.0 ? std::optional<double>(std::sqrt(r2)) : std::nullopt;
+}
+
+void paint_roof_helipad(WorldEditor &editor,
+		const std::vector<std::pair<int, int>> &cells, int cx, int cz,
+		std::pair<int, Block> surface, double radius)
+{
+	const auto [y, cover] = surface;
+	if (!std::all_of(cells.begin(), cells.end(), [&](const auto &cell) {
+			const auto [x, z] = cell;
+			const auto current = editor.get_block_absolute(x, y, z);
+			return y >= editor.get_ground_level(x, z) + 3 && current &&
+				   current->id() == cover.id() &&
+				   editor.highest_block_between(x, z, y,
+						   std::numeric_limits<int>::max()) == std::optional<int>(y);
+		}))
+		return;
+	const int bar = rust_numeric::round_i32(0.36 * radius);
+	const int height = static_cast<int>(0.54 * radius);
+	const int stroke = static_cast<int>(radius / 14.0);
+	for (const auto &[x, z] : cells) {
+		const int dx = std::abs(x - cx), dz = std::abs(z - cz);
+		const double distance =
+				std::hypot(static_cast<double>(dx), static_cast<double>(dz));
+		const Block block =
+				(std::abs(dx - bar) <= stroke && dz <= height) ||
+								(dz <= stroke && dx <= bar)
+						? (cover == crate::block_definitions::WHITE_CONCRETE
+										  ? crate::block_definitions::QUARTZ_BLOCK
+										  : crate::block_definitions::WHITE_CONCRETE)
+				: (distance >= radius - std::max(radius * 0.10, 1.2) && distance < radius)
+						? (cover == crate::block_definitions::YELLOW_CONCRETE
+										  ? crate::block_definitions::YELLOW_TERRACOTTA
+										  : crate::block_definitions::YELLOW_CONCRETE)
+						: (cover == crate::block_definitions::GRAY_CONCRETE
+										  ? crate::block_definitions::SMOOTH_BASALT
+										  : crate::block_definitions::GRAY_CONCRETE);
+		editor.set_block_absolute(
+				block, x, y, z, std::vector<Block>{cover}, std::nullopt);
+	}
+}
+
 void paint_helipad(WorldEditor &editor, const std::vector<std::pair<int, int>> &cells,
-		int cx, int cz, const CoordinateBitmap &building_footprints)
+		int cx, int cz, const CoordinateBitmap &building_footprints,
+		const std::string &location, std::optional<std::pair<int, int>> site)
 {
 	if (cells.empty())
 		return;
 	const auto covered = std::count_if(cells.begin(), cells.end(), [&](const auto &p) {
 		return building_footprints.contains(p.first, p.second);
 	});
+	const double radius = std::sqrt(static_cast<double>(cells.size()) / M_PI);
+	if (site && (location.empty() || location == "roof" || location == "rooftop") &&
+			editor.mapped_roofs) {
+		if (const auto surface =
+						editor.mapped_roofs->surface(site->first, site->second)) {
+			if (covered == static_cast<std::ptrdiff_t>(cells.size())) {
+				const double ring_radius = std::max(2.5, radius * HELIPAD_RING_FRACTION);
+				if (const auto ring = roof_ring_radius(
+							cells, site->first, site->second, ring_radius))
+					paint_roof_helipad(
+							editor, cells, site->first, site->second, *surface, *ring);
+			}
+			return;
+		}
+	}
+	if (location == "roof" || location == "rooftop")
+		return;
 	// Mostly-rooftop pads are deliberately left to building processing.
 	if (covered * 2 > static_cast<std::ptrdiff_t>(cells.size()))
 		return;
-	const double radius = std::sqrt(static_cast<double>(cells.size()) / M_PI);
 	const double ring_radius = std::max(2.5, radius * HELIPAD_RING_FRACTION);
 	const int bar_half_h = std::clamp(static_cast<int>(radius * .45), 2, 6);
 	const int bar_half_w = std::clamp(static_cast<int>(radius * .30), 1, 4);
@@ -3336,7 +4091,7 @@ void paint_helipad(WorldEditor &editor, const std::vector<std::pair<int, int>> &
 }
 
 void paint_helipad_disc(WorldEditor &editor, int cx, int cz, const Args &args,
-		const CoordinateBitmap &building_footprints)
+		const CoordinateBitmap &building_footprints, const std::string &location)
 {
 	const int radius =
 			std::max(4, rust_numeric::round_i32(HELIPAD_NODE_RADIUS_M * args.scale));
@@ -3345,7 +4100,8 @@ void paint_helipad_disc(WorldEditor &editor, int cx, int cz, const Args &args,
 		for (int dz = -radius; dz <= radius; ++dz)
 			if (dx * dx + dz * dz <= radius * radius)
 				cells.emplace_back(cx + dx, cz + dz);
-	paint_helipad(editor, cells, cx, cz, building_footprints);
+	paint_helipad(
+			editor, cells, cx, cz, building_footprints, location, std::pair{cx, cz});
 }
 } // namespace
 
@@ -3407,7 +4163,8 @@ std::optional<crate::block_definitions::Block> aeroway_area_block(const Processe
 void generate_helipad_node(WorldEditor &editor, const ProcessedNode &node,
 		const Args &args, const CoordinateBitmap &building_footprints)
 {
-	paint_helipad_disc(editor, node.x, node.z, args, building_footprints);
+	paint_helipad_disc(
+			editor, node.x, node.z, args, building_footprints, node.tags.get("location"));
 }
 
 void generate_aeroway(WorldEditor &editor, const ProcessedWay &way, const Args &args,
@@ -3417,6 +4174,7 @@ void generate_aeroway(WorldEditor &editor, const ProcessedWay &way, const Args &
 		generate_aeroway_impl(editor, way, args, nullptr);
 		return;
 	}
+	const auto location = way.tags.get("location");
 	std::vector<std::pair<int, int>> outline;
 	outline.reserve(way.nodes.size());
 	for (const auto &node : way.nodes)
@@ -3426,7 +4184,7 @@ void generate_aeroway(WorldEditor &editor, const ProcessedWay &way, const Args &
 	if (cells.empty()) {
 		if (!way.nodes.empty())
 			paint_helipad_disc(editor, way.nodes.front().x, way.nodes.front().z, args,
-					building_footprints);
+					building_footprints, location);
 		return;
 	}
 	std::int64_t sx = 0, sz = 0;
@@ -3449,7 +4207,24 @@ void generate_aeroway(WorldEditor &editor, const ProcessedWay &way, const Args &
 		cx = nearest->first;
 		cz = nearest->second;
 	}
-	paint_helipad(editor, cells, cx, cz, building_footprints);
+	std::optional<std::pair<int, int>> site;
+	if (way.nodes.size() >= 4 && way.nodes.front().x == way.nodes.back().x &&
+			way.nodes.front().z == way.nodes.back().z) {
+		int min_x = way.nodes.front().x, max_x = min_x;
+		int min_z = way.nodes.front().z, max_z = min_z;
+		for (const auto &node : way.nodes) {
+			min_x = std::min(min_x, node.x);
+			max_x = std::max(max_x, node.x);
+			min_z = std::min(min_z, node.z);
+			max_z = std::max(max_z, node.z);
+		}
+		if (max_x - min_x >= 2 && max_z - min_z >= 2 &&
+				static_cast<std::int64_t>(max_x - min_x + 1) * (max_z - min_z + 1) <=
+						static_cast<std::int64_t>(DEFAULT_TILE_SIZE) * DEFAULT_TILE_SIZE)
+			site = std::pair{rust_numeric::round_i32((min_x + max_x) / 2.0),
+					rust_numeric::round_i32((min_z + max_z) / 2.0)};
+	}
+	paint_helipad(editor, cells, cx, cz, building_footprints, location, site);
 }
 
 void generate_aeroway(WorldEditor &editor, const ProcessedWay &way, const Args &args,

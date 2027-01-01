@@ -19,6 +19,7 @@
 #include "../floodfill_cache.h"
 #include "../ground_generation.h"
 #include "../ground_scatter.h"
+#include "../mapillary/geometry.h"
 #include "../biome.h"
 #include "../climate.h"
 #include "../land_cover/land_cover.h"
@@ -33,6 +34,55 @@ namespace arnis
 
 namespace natural
 {
+
+namespace
+{
+struct ShrubberyBed
+{
+	Block species;
+	int height = 2;
+	std::optional<double> cover;
+	std::pair<int, int> first;
+
+	ShrubberyBed(const WorldEditor &editor, const ProcessedWay &way, std::size_t area,
+			std::pair<int, int> first_cell) :
+			species(bush::shrubbery_species(editor,
+					way.nodes.empty() ? first_cell.first : way.nodes.front().x,
+					way.nodes.empty() ? first_cell.second : way.nodes.front().z)),
+			first(first_cell)
+	{
+		if (const auto tagged = way.tags.get("height"); !tagged.empty()) {
+			if (const auto metres = mapillary::geodesy::parse_length_m(tagged);
+					metres && *metres > 0.0 && *metres <= 10.0)
+				height = std::clamp(
+						static_cast<int>(std::lround(*metres * editor.scale())), 1, 3);
+		}
+		const auto density = way.tags.get("shrubbery:density");
+		if (area >= 12 && density == "sparse")
+			cover = 0.4;
+		else if (area >= 12 && density == "medium")
+			cover = 0.75;
+	}
+
+	void plant(WorldEditor &editor, int x, int z) const
+	{
+		constexpr std::uint32_t SALT_SHRUBS = 0x54B321C9;
+		if (std::pair{x, z} != first && cover &&
+				ground_generation::patch_noise(x, z, 2, SALT_SHRUBS) >= *cover)
+			return;
+		const int base = editor.get_absolute_y(x, 0, z);
+		for (int y = 1; y <= height; ++y) {
+			const int absolute_y = base + y;
+			if (editor.cell_has_frame(x, absolute_y, z) ||
+					editor.block_exists_absolute(x, absolute_y, z))
+				break;
+			if (!editor.try_set_block_absolute(
+						bush::shrubbery_leaf(species, x, y, z), x, absolute_y, z))
+				break;
+		}
+	}
+};
+} // namespace
 
 bool piece_plants_at(const Args &args, int x, int z)
 {
@@ -516,7 +566,7 @@ static void generate_natural_area(WorldEditor &editor, const ProcessedElement &e
 		std::vector<std::pair<int, int>> wetland_puddles;
 		const auto area_climate = editor.climate();
 		const bool per_cell_woods = woods_by_cell(args);
-		std::optional<Block> shrubbery_species;
+		std::optional<ShrubberyBed> shrubbery;
 		for (const auto &p : filled_area) {
 			int x = p.first;
 			int z = p.second;
@@ -788,18 +838,12 @@ static void generate_natural_area(WorldEditor &editor, const ProcessedElement &e
 					}
 				}
 			} else if (natural_type == "shrubbery") {
-				// Keep one regionally selected species across the shrubbery bed.
-				if (!shrubbery_species) {
-					const auto anchor = way.nodes.empty() ? std::pair{x, z}
-														  : std::pair{way.nodes.front().x,
-																	way.nodes.front().z};
-					shrubbery_species =
-							bush::shrubbery_species(editor, anchor.first, anchor.second);
+				if (!shrubbery) {
+					const auto first =
+							filled_area.empty() ? std::pair{x, z} : filled_area.front();
+					shrubbery.emplace(editor, way, filled_area.size(), first);
 				}
-				for (int y = 1; y <= 2; ++y) {
-					editor.set_block(bush::shrubbery_leaf(*shrubbery_species, x, y, z), x,
-							y, z, std::nullopt, std::nullopt);
-				}
+				shrubbery->plant(editor, x, z);
 			} else if (natural_type == "tundra") {
 				// Treeless habitat with low vegetation, mosses, lichens
 				if (!editor.check_for_block(x, 0, z, grass_block_only())) {

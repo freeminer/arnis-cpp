@@ -1,6 +1,6 @@
 #include "materials.h"
 
-#include "../../block_palette.h"
+#include "../block_palette.h"
 #include <algorithm>
 #include <map>
 #include <mutex>

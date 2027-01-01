@@ -17,6 +17,8 @@
 #include "element_processing/fm_christmas_filter.h"
 #include "element_processing/fm_christmas.h"
 #include "element_processing/fm_skylights.h"
+#include "element_processing/fm_raceway_spans.h"
+#include "element_processing/raceways.h"
 #include "element_processing/advtrains.h"
 #include "overture.h"
 #include "deterministic_rng.h"
@@ -91,6 +93,7 @@
 #include "element_processing/barriers.h"
 #include "element_processing/way_segments.h"
 #include "element_processing/highways.h"
+#include "element_processing/rooftops.h"
 #include "element_processing/public_space.h"
 #include "element_processing/landuse.h"
 #include "element_processing/surfaces.h"
@@ -2202,7 +2205,8 @@ void generate_highways_internal(WorldEditor &editor, const ProcessedElement &ele
 		const road_markings::RoadMarkingIndex &markings,
 		const CoordinateBitmap *tunnel_footprint,
 		const CoordinateBitmap *building_footprints = nullptr,
-		const CoordinateBitmap *wall_footprints = nullptr);
+		const CoordinateBitmap *wall_footprints = nullptr,
+		std::vector<RoadStep> *road_steps = nullptr);
 
 void generate_highways(WorldEditor &editor, const ProcessedElement &element,
 		const Args &args, const std::vector<ProcessedElement> &all_elements,
@@ -2660,9 +2664,6 @@ bool generate_world(WorldEditor &editor,
 												   : WorldFormat::LuantiWorld;
 	auto extras = datapack::Extras::from_args(args).for_format(generation_format);
 	std::shared_ptr<fm::RideMap> ride_map;
-	// Match Rust's parked-car model path: Java worlds with moving-vehicle extras
-	// use backend-native displays for parked cars; other formats retain schematics.
-	editor.parked_car_models = java_world && extras.cars;
 	auto car_model_looks = java_world && extras.cars
 								   ? highways::cars::java_looks()
 								   : std::vector<vehicle_models::Look>{};
@@ -2677,9 +2678,7 @@ bool generate_world(WorldEditor &editor,
 						"signal_car_red_amber", "signal_walk_red", "signal_walk_green"})
 			car_model_looks.push_back(vehicle_models::Look::plain(
 					model, "std", "minecraft:black_concrete"));
-	const auto parked_model_looks = editor.parked_car_models
-											? highways::cars::parked_looks()
-											: std::vector<vehicle_models::Look>{};
+	std::vector<vehicle_models::Look> parked_model_looks;
 	const bool extending_world = args.one_world_run && args.one_world_run->extending;
 	const auto java_world_path =
 			args.one_world_run ? args.one_world_run->world_dir : editor.output_path;
@@ -2730,17 +2729,29 @@ bool generate_world(WorldEditor &editor,
 	const bool wants_map_item = args.map_item && java_world && !extending_world;
 	const bool place_branding = (java_world || bedrock_world) && !extending_world;
 	int first_map_id = map_item::FIRST_MAP_ID;
-	if (java_world) {
+	if (java_world && (place_branding || signage_enabled(args.signage))) {
 		if (args.one_world_run && args.one_world_run->unit) {
 			first_map_id = args.one_world_run->unit->first_map_id;
 		} else {
-			const auto maps_dir = world_utils::WorldLayout::of(java_world_path)
-										  .maps_dir(java_world_path);
-			first_map_id = map_item::next_map_id(maps_dir);
+			std::string map_id_error;
+			const auto first = map_item::begin_map_ids(java_world_path, &map_id_error);
+			if (!first) {
+				const auto message = "could not reserve map ids: " + map_id_error;
+				editor.report_generation_error(message);
+				std::cerr << "Arnis generation error: " << message << '\n';
+				return false;
+			}
+			first_map_id = *first;
 		}
 	}
-	const int first_decal_map_id =
-			first_map_id + (wants_map_item ? 2 : (place_branding ? 1 : 0));
+	const int decal_offset = wants_map_item ? 2 : (place_branding ? 1 : 0);
+	if (first_map_id > std::numeric_limits<int>::max() - decal_offset) {
+		const std::string message = "This world has run out of map ids. Use a new world.";
+		editor.report_generation_error(message);
+		std::cerr << "Arnis generation error: " << message << '\n';
+		return false;
+	}
+	const int first_decal_map_id = first_map_id + decal_offset;
 	editor.set_first_decal_map_id(first_decal_map_id);
 	editor.clear_facade_panels();
 	mapillary::atlas::set_atlas_side(facade_atlas_side(args.facade_detail));
@@ -2973,6 +2984,8 @@ bool generate_world(WorldEditor &editor,
 	}
 	if (building_value_run)
 		building_value_run->apply_measured(ordered_source_elements, editor);
+	if (args.mode != GenerationMode::Blueprint)
+		element_processing::fm_raceway_spans::mark(ordered_source_elements, args.scale);
 	const std::vector<ProcessedElement> &land_cover_elements = ordered_source_elements;
 	std::vector<ProcessedElement> building_filtered_elements = land_cover_elements;
 	mode_filter::retain_for_mode(
@@ -3224,8 +3237,6 @@ bool generate_world(WorldEditor &editor,
 	}
 	models_3d::RemoteModelProvider wikidata_provider(
 			cache::provider_cache_root("wikidata"));
-	models_3d::catalogue::Client catalogue_provider(
-			cache::provider_cache_root("model_catalogue"));
 	// Landmarks use their matched OSM feature's projected centre as the world
 	// anchor when the host does not supply a mapgen projection. Prefer the
 	// canonical geographic anchor, as Rust does, so an absent or clipped OSM
@@ -3370,22 +3381,19 @@ bool generate_world(WorldEditor &editor,
 			entry_held.emplace_back(element.kind(), element.id());
 	std::sort(entry_held.begin(), entry_held.end());
 	entry_held.erase(std::unique(entry_held.begin(), entry_held.end()), entry_held.end());
-	// Match Rust's prescan ordering: Wikidata claims before the catalogue and
-	// stadiums decide which remaining OSM geometry they can replace. Building
-	// entries hold their values-backed elements out of both model providers.
+	// Building entries hold their values-backed elements out of Wikidata's model
+	// provider, matching Rust's current model pipeline.
 	const auto model_pipeline =
-			args.use_3d
-					? std::optional<models_3d::Models3dPipeline>(
-							  element_processing::fm_skylights::with_taken(
-									  ground_skylights, elements,
-									  [&](auto &prescan_elements) {
-										  return models_3d::Models3dPipeline::prescan(
-												  prescan_elements, args,
-												  generation_geographic_bbox,
-												  wikidata_provider, catalogue_provider,
-												  provider_suppression, entry_held);
-									  }))
-					: std::nullopt;
+			args.use_3d ? std::optional<models_3d::Models3dPipeline>(
+								  element_processing::fm_skylights::with_taken(
+										  ground_skylights, elements,
+										  [&](auto &prescan_elements) {
+											  return models_3d::Models3dPipeline::prescan(
+													  prescan_elements, args,
+													  wikidata_provider,
+													  provider_suppression, entry_held);
+										  }))
+						: std::nullopt;
 	// Mirror Rust's offline preflight: a missing external 3D model must fail
 	// before the terrain and structures have been partially written.
 	if (args.offline && model_pipeline) {
@@ -3630,6 +3638,10 @@ bool generate_world(WorldEditor &editor,
 			flood_fill_cache.collect_building_and_wall_footprints(elements, clip_bbox));
 	const auto &building_footprints = building_footprint_masks->first;
 	const auto &wall_footprints = building_footprint_masks->second;
+	// Rust pre-collects mapped rooftop fixtures before tile workers start. They
+	// share this registry so whichever worker draws a building can publish its
+	// deck for the later helipad pass.
+	editor.mapped_roofs = buildings::rooftops::MappedRoofs::collect(elements);
 	editor.set_wall_footprints(std::shared_ptr<const CoordinateBitmap>(
 			building_footprint_masks, &building_footprint_masks->second));
 	auto highway_connectivity =
@@ -3770,6 +3782,9 @@ bool generate_world(WorldEditor &editor,
 	const auto clear_corridors = std::make_shared<const CoordinateBitmap>(
 			aerialways::clear_corridors(elements, xzbbox));
 	editor.set_clear_corridors(clear_corridors);
+	const auto raceway_runoff = std::make_shared<const raceways::Runoff>(
+			raceways::Runoff::build(elements, clip_bbox, args.scale));
+	editor.raceway_runoff = raceway_runoff->empty() ? nullptr : raceway_runoff;
 	editor.set_tree_keep_clear(nullptr);
 	// Laser-classified trees keep OSM-mapped pools, rivers, channels and fountain
 	// footprints clear. The bitmap is immutable and shared by each tile editor.
@@ -3965,9 +3980,11 @@ bool generate_world(WorldEditor &editor,
 	building_passages.union_with(rail_passages.cells);
 	// Rust also builds the junction/crossing index before it reorders ground
 	// fills; only then does element dispatch begin.
-	const auto [sign_anchor_lat, sign_anchor_lon] = editor.geo_anchor();
-	auto marking_index = road_markings::RoadMarkingIndex::build(elements, args.scale,
-			decals::detect_region(sign_anchor_lat, sign_anchor_lon));
+	const auto sign_region = decals::detect_region(tree_anchor_lat, tree_anchor_lon);
+	const bool drives_on_left = decals::drives_on_left(sign_region);
+	auto marking_index = road_markings::RoadMarkingIndex::build_with(elements, args.scale,
+			sign_region, drives_on_left, road_detail::paints_crossings(args.road_detail),
+			!args.one_world_enabled() || args.road_detail == RoadDetail::Max);
 	// Make crossing footprints available before parallel tile workers enter
 	// ground generation; otherwise a neighboring tile could decide its kerb
 	// before the crossing way has finished rendering in another worker.
@@ -4075,6 +4092,9 @@ bool generate_world(WorldEditor &editor,
 	{
 		std::vector<std::tuple<int, int, int, bool>> rail_tunnel_points;
 		std::vector<highways::HighwayTunnelCell> highway_tunnel_cells;
+		std::vector<highways::RoadStep> road_steps;
+		std::vector<highways::RoadStripe> road_stripes;
+		std::vector<highways::RoadEntrance> road_entrances;
 	};
 	ElementDispatchState dispatch_state;
 	auto tunnel_internal_endpoints =
@@ -4090,6 +4110,9 @@ bool generate_world(WorldEditor &editor,
 	}
 	tunnel_portals.plan_bores(elements, editor, tunnel_internal_endpoints, args.scale,
 			tunnel_area ? &*tunnel_area : nullptr);
+	if (args.terrain)
+		highways::plan_highway_continuations(highway_connectivity, elements, editor,
+				tunnel_portals, bridge_structures, args.scale);
 	auto open_crossings = collect_open_crossings(elements, args.scale);
 	auto crossing_schedules =
 			extras.cars && editor.train_network
@@ -4175,10 +4198,12 @@ bool generate_world(WorldEditor &editor,
 								   road_cut.contains(x, z);
 						},
 						&crossing_breaks, editor.traffic_signal_index.get(),
-						&marking_index));
+						&marking_index, &bridge_structures.fork_arms()));
 	} else {
 		editor.car_network.reset();
 	}
+	if (editor.car_network)
+		parked_model_looks = editor.car_network->parked_looks();
 	// Rust reserves atlas capacity for vehicles before facade panels are admitted.
 	// At this point the complete train/aircraft network, car looks and crossing
 	// models are known; ship appearances are reserved conservatively before their
@@ -4244,6 +4269,14 @@ bool generate_world(WorldEditor &editor,
 	// Centreline bitmap prevents catenary masts from being stamped into a
 	// neighbouring parallel track, matching the Rust railway pass.
 	auto rail_mask = railways::collect_at_grade_rail_mask(elements, xzbbox);
+	// Resolve small terrain steps over a regulation pitch once from the complete
+	// extract. All tile workers then inherit the same surface overrides.
+	if (args.mode == GenerationMode::GeoTerrain && !args.one_world_enabled()) {
+		const auto pitch_levels = stadium_plan.pitch_levels(editor, [&](int x, int z) {
+			return road_mask.contains(x, z) || rail_mask.contains(x, z);
+		});
+		pitch_levels.register_surface(editor);
+	}
 	if (editor.ground && editor.ground->has_survey()) {
 		auto rail_bed = std::make_shared<const CoordinateBitmap>(
 				railways::collect_rail_bed(elements, xzbbox, railways::BALLAST_REACH));
@@ -4492,9 +4525,7 @@ bool generate_world(WorldEditor &editor,
 										(java_format || bedrock_world) &&
 										element_tiles.size() >= 3;
 	const std::size_t model_unit_count =
-			model_pipeline ? model_pipeline->wikidata().placements.size() +
-									 model_pipeline->catalogue_models().placements.size()
-						   : 0;
+			model_pipeline ? model_pipeline->wikidata().placements.size() : 0;
 	const std::size_t plane_unit_count = plane_candidates.size();
 	const std::size_t stadium_unit_count = stadium_plan.placement_count();
 	const std::size_t landmark_unit_count = landmark_plan.placements.size();
@@ -4872,6 +4903,9 @@ bool generate_world(WorldEditor &editor,
 				tunnel_lights.insert(
 						tunnel_lights.end(), road_lights.begin(), road_lights.end());
 			}
+			highways::finish_road_entrances(editor, tile_state.road_entrances);
+			highways::finish_road_stripes(editor, tile_state.road_stripes);
+			highways::finish_road_steps(editor, tile_state.road_steps);
 			highways::light_tunnels(editor, tunnel_lights, args.post_apocalyptic);
 		}
 		if (regional_ground_passes && eviction_active) {
@@ -4911,6 +4945,12 @@ bool generate_world(WorldEditor &editor,
 		dispatch_state.highway_tunnel_cells.insert(
 				dispatch_state.highway_tunnel_cells.end(),
 				state.highway_tunnel_cells.begin(), state.highway_tunnel_cells.end());
+		dispatch_state.road_steps.insert(dispatch_state.road_steps.end(),
+				state.road_steps.begin(), state.road_steps.end());
+		dispatch_state.road_stripes.insert(dispatch_state.road_stripes.end(),
+				state.road_stripes.begin(), state.road_stripes.end());
+		dispatch_state.road_entrances.insert(dispatch_state.road_entrances.end(),
+				state.road_entrances.begin(), state.road_entrances.end());
 	};
 	struct GroundMarksOnlyScope
 	{
@@ -5082,18 +5122,27 @@ bool generate_world(WorldEditor &editor,
 				// assembled after generation; Java places marker/display entities now.
 				if (editor.car_network && java_world)
 					editor.car_network->place_way(editor, way.id);
+				const auto tunnel_cell_start = state.highway_tunnel_cells.size();
 				const bool tunnel_rendered =
 						highways::renders_as_highway_tunnel(way) &&
 						highways::generate_highway_tunnel_shell(editor, way, args,
 								tunnel_internal_endpoints, tunnel_portals,
 								state.highway_tunnel_cells);
-				if (!tunnel_rendered) {
+				if (tunnel_rendered) {
+					highways::append_tunnel_road_steps(way, state.highway_tunnel_cells,
+							tunnel_cell_start, state.road_steps);
+					highways::append_tunnel_road_stripes(way, state.highway_tunnel_cells,
+							tunnel_cell_start, args, marking_index, state.road_stripes);
+					highways::append_tunnel_road_entrances(way,
+							state.highway_tunnel_cells, tunnel_cell_start, tunnel_portals,
+							state.road_entrances);
+				} else {
 					highways::generate_highways_internal(editor, element, args,
 							highway_connectivity, &flood_fill_cache, args.timeout,
 							road_mask, bridge_structures, bridge_surface, tunnel_portals,
 							marking_index,
 							tunnel_footprint.is_empty() ? nullptr : &tunnel_footprint,
-							&building_footprints, &wall_footprints);
+							&building_footprints, &wall_footprints, &state.road_steps);
 				}
 				if (editor.signage_enabled())
 					signage::generate_highway_way_signage(
@@ -5233,7 +5282,8 @@ bool generate_world(WorldEditor &editor,
 					marking_index.drives_on_left, crossing_models,
 					java_world && !crossing_models);
 
-			if (node.tags.contains("door") || node.tags.contains("entrance")) {
+			if ((node.tags.contains("door") || node.tags.contains("entrance")) &&
+					!tunnel_portals.is_open_end({node.x, node.z})) {
 				doors::generate_doors(editor, node);
 			} else if (node.tags.contains("natural") &&
 					   node.tags.get("natural") ==
@@ -5787,6 +5837,9 @@ bool generate_world(WorldEditor &editor,
 			tunnel_lights.insert(
 					tunnel_lights.end(), road_lights.begin(), road_lights.end());
 		}
+		highways::finish_road_entrances(editor, dispatch_state.road_entrances);
+		highways::finish_road_stripes(editor, dispatch_state.road_stripes);
+		highways::finish_road_steps(editor, dispatch_state.road_steps);
 		highways::light_tunnels(editor, tunnel_lights, args.post_apocalyptic);
 	}
 	if (regional_ground_passes && !eviction_active)
@@ -6321,6 +6374,16 @@ bool generate_world(WorldEditor &editor,
 		const auto walk_functions =
 				walk_network ? std::optional(walk_network->pack_functions())
 							 : std::nullopt;
+		std::optional<element_processing::fm_police::Chase> java_police_chase;
+		if (extras.police) {
+			std::optional<std::pair<double, double>> police_spawn;
+			if (spawn_point)
+				police_spawn = std::pair{static_cast<double>(spawn_point->first),
+						static_cast<double>(spawn_point->second)};
+			java_police_chase = element_processing::fm_police::Chase{
+					element_processing::fm_police::refuges_on_map(elements),
+					police_spawn};
+		}
 		if (!datapack::install_runtime_extras(
 					java_world_path, args, area, red_amber, editor.car_network.get(),
 					editor.train_network.get(),
@@ -6334,7 +6397,8 @@ bool generate_world(WorldEditor &editor,
 					crossing_functions && !crossing_functions->empty()
 							? &*crossing_functions
 							: nullptr,
-					ride_functions.empty() ? nullptr : &ride_functions)) {
+					ride_functions.empty() ? nullptr : &ride_functions,
+					java_police_chase ? &*java_police_chase : nullptr)) {
 			const auto message = "failed to install gameplay datapack: " + error;
 			editor.report_generation_error(message);
 			std::cerr << "Arnis generation error: " << message << '\n';

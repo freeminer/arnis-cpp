@@ -63,6 +63,8 @@ std::string java_body(double size);
 std::vector<std::pair<std::string, std::string>> java_player_functions();
 std::vector<std::pair<std::string, std::string>> java_capture_spawn_functions(
 		const JavaSetup &setup);
+std::vector<std::pair<std::string, std::string>> java_runtime_functions(
+		const JavaSetup &setup);
 std::vector<std::pair<std::string, std::vector<std::uint8_t>>> sound_files();
 std::string roads_load(const Roads &roads);
 std::string refuge_function(const std::vector<RoadRefuge> &refuges);

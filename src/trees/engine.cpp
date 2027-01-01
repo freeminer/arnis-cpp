@@ -7,6 +7,7 @@
 #include "../ecoregion.h"
 #include "../ground_decoration.h"
 #include "../land_cover/land_cover.h"
+#include "../rust_numeric.h"
 #include <array>
 #include <algorithm>
 #include <cmath>
@@ -66,9 +67,12 @@ int schematic_base_y(world_editor::WorldEditor &editor, const Schematic &schem, 
 }
 
 bool fits_tree_wood(world_editor::WorldEditor &editor, const Schematic &schem, int x,
-		int z, unsigned rotation, int offset, bool allow_on_paved)
+		int z, unsigned rotation, int offset, bool allow_on_paved,
+		bool single_pit = false)
 {
 	const auto keep_off = [&](int wx, int wz) {
+		if (single_pit && (wx != x || wz != z) && editor.surface_is_sealed(wx, wz))
+			return true;
 		return allow_on_paved
 					   ? editor.on_carriageway(wx, wz)
 					   : (editor.surface_is_sealed(wx, wz) || editor.in_door_way(wx, wz));
@@ -254,8 +258,8 @@ bool place_selected_mapped_region_tree(world_editor::WorldEditor &editor,
 	// because its deterministic schematic slot crosses an ownership seam.
 	selected->x = x;
 	selected->z = z;
-	auto fits_at = [&](int ax, int az, std::size_t index,
-						   unsigned preferred_rotation) -> std::optional<unsigned> {
+	auto fits_at = [&](int ax, int az, std::size_t index, unsigned preferred_rotation,
+						   bool single_pit = false) -> std::optional<unsigned> {
 		if (!editor.owns(ax, az) || editor.on_carriageway(ax, az) ||
 				blocked(ax, az, true))
 			return std::nullopt;
@@ -266,7 +270,8 @@ bool place_selected_mapped_region_tree(world_editor::WorldEditor &editor,
 			const unsigned rotation = (preferred_rotation + k) & 3u;
 			if (!wood_in_drawn(editor, *schem, ax, az, rotation) &&
 					(!caller_fit || caller_fit(index, rotation)) &&
-					fits_tree_wood(editor, *schem, ax, az, rotation, y_offset, true))
+					fits_tree_wood(
+							editor, *schem, ax, az, rotation, y_offset, true, single_pit))
 				return rotation;
 		}
 		return std::nullopt;
@@ -330,6 +335,45 @@ bool place_selected_mapped_region_tree(world_editor::WorldEditor &editor,
 	if (const auto rotation =
 					fits_at(x, z, selected->schematic_index, selected->rotation)) {
 		selected->rotation = *rotation;
+		// A mapped tree may keep its trunk on a paved cell, but prefer a
+		// same-pool tree whose low wood fits a single planting opening rather
+		// than spreading into adjacent sealed paving. Do this only when the
+		// selected model actually needs a slimmer stand-in.
+		if (!fits_at(x, z, selected->schematic_index, selected->rotation, true)) {
+			const auto alternatives = selector.pick_mapped_candidates(
+					x, z, request.habitat, elevation_y, mapped_request);
+			if (alternatives) {
+				const auto *original = selector.schematic(selected->schematic_index);
+				const int height_limit =
+						original ? std::max(std::abs(original->height -
+													 alternatives->wanted_height),
+										   std::max(1,
+												   rust_numeric::round_i32(
+														   alternatives->wanted_height *
+														   0.08)))
+								 : std::numeric_limits<int>::max();
+				for (const auto index : alternatives->own_models) {
+					if (index == selected->schematic_index)
+						continue;
+					const auto *candidate = selector.schematic(index);
+					if (!candidate ||
+							std::abs(candidate->height - alternatives->wanted_height) >
+									height_limit)
+						continue;
+					const int reach = std::max(candidate->width, candidate->length) / 2 +
+									  Tree::EAVE_REACH;
+					if (building_footprints && building_footprints->any_in(x - reach,
+													   z - reach, x + reach, z + reach))
+						continue;
+					if (const auto slim_rotation =
+									fits_at(x, z, index, selected->rotation, true)) {
+						selected->schematic_index = index;
+						selected->rotation = *slim_rotation;
+						break;
+					}
+				}
+			}
+		}
 		return place_selected_schematic(
 				editor, selector, y_offset, *selected, building_footprints, true);
 	}

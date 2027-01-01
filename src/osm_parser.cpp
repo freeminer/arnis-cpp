@@ -548,6 +548,19 @@ std::size_t get_priority(const ProcessedElement &element)
 {
 	static constexpr std::array<const char *, 6> priority_order{
 			"entrance", "building", "highway", "waterway", "water", "barrier"};
+	const auto &tags = element.tags();
+	if (!tags.contains("building") && !tags.contains("building:part")) {
+		const auto location = tags.get("location");
+		if (tags.get("aeroway") == "helipad" &&
+				(location.empty() || location == "roof" || location == "rooftop"))
+			return priority_order.size() + 2;
+		if (tags.get("power") == "generator" && tags.get("generator:source") == "solar" &&
+				(location == "roof" || location == "rooftop") &&
+				(!tags.contains("generator:method") ||
+						tags.get("generator:method") == "photovoltaic") &&
+				!tags.contains("generator:output:heat"))
+			return priority_order.size() + 3;
+	}
 	for (std::size_t i = 0; i < priority_order.size(); ++i)
 		if (element.tags().contains(priority_order[i]))
 			return i;
@@ -632,6 +645,15 @@ bool is_housing_type(const tags_t &tags)
 	return housing_type_impl(tags);
 }
 
+bool open_roof_part(const tags_t &tags)
+{
+	const auto kind = tags.get("building:part");
+	if (kind == "roof" || kind == "canopy")
+		return true;
+	return (kind == "yes" || tags.contains("arnis:part_kind_taken")) &&
+		   tags.get("wall") == "no";
+}
+
 bool part_covers_ground(const tags_t &tags)
 {
 	const auto leading_number = [](std::string_view text) -> std::optional<double> {
@@ -693,6 +715,12 @@ ArchEra era_for_year(std::int32_t year)
 bool is_art_deco(const tags_t &tags)
 {
 	return first_architecture(tags) == "artdeco";
+}
+
+bool is_romanesque(const tags_t &tags)
+{
+	const auto arch = first_architecture(tags);
+	return arch == "romanesque" || arch == "neoromanesque" || arch == "romanesquerevival";
 }
 
 ArchEra building_arch_era_dated(const tags_t &tags, std::optional<std::int32_t> year)

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "client.h"
+#include "../client.h"
 #include "../voxelize.h"
 
 #include <cstddef>

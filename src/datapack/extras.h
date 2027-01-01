@@ -19,6 +19,10 @@ namespace highways::cars
 {
 class CarNetwork;
 }
+namespace element_processing::fm_police
+{
+struct Chase;
+}
 namespace trains
 {
 class TrainRouteNetwork;
@@ -91,7 +95,8 @@ bool install_runtime_extras(const std::filesystem::path &world, const Args &args
 		const std::vector<std::pair<std::string, std::string>> *walk_functions = nullptr,
 		const std::vector<std::pair<std::string, std::string>> *crossing_functions =
 				nullptr,
-		const std::vector<std::pair<std::string, std::string>> *ride_functions = nullptr);
+		const std::vector<std::pair<std::string, std::string>> *ride_functions = nullptr,
+		const element_processing::fm_police::Chase *police_chase = nullptr);
 
 std::vector<std::pair<std::string, std::string>> ride_datapack_functions(
 		const std::vector<fm::Ride> &rides);

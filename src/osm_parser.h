@@ -86,6 +86,7 @@ inline std::uint64_t seed_without_year(std::uint64_t seed)
 std::optional<std::int32_t> building_start_year(const tags_t &tags);
 std::optional<std::int32_t> building_year_for_parts(const tags_t &tags);
 bool is_housing_type(const tags_t &tags);
+bool open_roof_part(const tags_t &tags);
 bool part_covers_ground(const tags_t &tags);
 inline std::optional<std::string_view> building_tag(
 		const tags_t &tags, std::string_view key)
@@ -114,6 +115,7 @@ ArchEra arch_era_from_hint(StyleHint hint);
 ArchEra era_for_year(std::int32_t year);
 ArchEra building_arch_era_dated(const tags_t &tags, std::optional<std::int32_t> year);
 bool is_art_deco(const tags_t &tags);
+bool is_romanesque(const tags_t &tags);
 
 struct RawNode
 {

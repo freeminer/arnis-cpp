@@ -419,7 +419,10 @@ struct Args
 	bool terrain_enabled() const { return mode != GenerationMode::GeoOnly; }
 	structures::PropSet resolved_props() const
 	{
-		if (props_min_scale && scale < *props_min_scale)
+		// A blueprint must leave its source outline intact, and modes that skip
+		// objects cannot place prop schematics even when explicitly requested.
+		if (mode == GenerationMode::Blueprint || skip_objects() ||
+				(props_min_scale && scale < *props_min_scale))
 			return structures::PropSet::none();
 		return props.value_or(
 				use_3d ? structures::PropSet::all() : structures::PropSet::none());
@@ -461,6 +464,9 @@ struct Args
 		mapillary_facades = false;
 		disable_height_limit = false;
 		vanilla_height = true;
+		// Explicit bounds must not reactivate the height pack after these defaults.
+		min_y.reset();
+		max_y.reset();
 		// Preserve an explicitly selected time; otherwise airless worlds use
 		// Minecraft midnight (Rust's MIDNIGHT_TICKS).
 		if (world_time == DEFAULT_WORLD_TIME)
@@ -592,8 +598,11 @@ struct Args
 	std::uint32_t lidar_max_mb{1000};
 	std::optional<survey::Features> lidar_features() const
 	{
-		const survey::Features features{
-				garden_detail, measured_trees, measured_heights, measured_roofs};
+		const bool buildings_enabled =
+				buildings && !skip_objects() && mode != GenerationMode::Blueprint;
+		const survey::Features features{garden_detail && !skip_objects(), measured_trees,
+				measured_heights && buildings_enabled,
+				measured_roofs && buildings_enabled};
 		return lidar &&
 							   (features.garden || features.trees || features.heights ||
 									   features.roofs) &&
@@ -748,6 +757,12 @@ struct Args
 		if (props_min_scale &&
 				(!std::isfinite(*props_min_scale) || *props_min_scale < 0.0))
 			return "props minimum scale must be a finite value of 0 or more";
+		if (tree_pack_dir) {
+			std::error_code error;
+			if (!std::filesystem::is_directory(*tree_pack_dir, error) || error)
+				return "--tree-pack-dir: " + tree_pack_dir->string() +
+					   " is not a directory.";
+		}
 		if (timeout_ref().count() < 0)
 			return "timeout must not be negative";
 		if (loot_table && !interior)

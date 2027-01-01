@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <set>
 #include <string>
@@ -96,6 +97,7 @@ struct Venue
 	std::optional<std::string> name;
 	Grid grid;
 	std::vector<bool> stand, field;
+	bool level_pitch{false};
 	std::vector<std::uint16_t> front, back;
 	std::pair<double, double> centre{0, 0};
 	std::optional<Frame> field_frame;
@@ -109,6 +111,12 @@ struct Venue
 	double front_radius = 1;
 };
 
+struct PitchLevels
+{
+	std::vector<std::pair<const Venue *, int>> levels;
+	void register_surface(::arnis::world_editor::WorldEditor &) const;
+};
+
 class StadiumPlan
 {
 public:
@@ -116,6 +124,8 @@ public:
 	std::set<Key> suppressed;
 	std::size_t placement_count() const { return venues.size(); }
 	std::vector<std::vector<std::pair<int, int>>> placement_regions() const;
+	PitchLevels pitch_levels(const ::arnis::world_editor::WorldEditor &,
+			const std::function<bool(int, int)> &blocked) const;
 };
 
 std::optional<Sport> sport_of(const tags_t &);
